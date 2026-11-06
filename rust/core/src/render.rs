@@ -2,7 +2,8 @@
 //! rotate by `theta` about the image center, take the `cw×ch` crop whose
 //! center sits `(qcx, qcy)` from the image center (both in ORIGINAL-image px,
 //! the EXIF-oriented, pre-rotate frame), then color. Retouching (stamp, red
-//! eye) comes in a later stage.
+//! eye) runs first, on the uncropped image in that same frame — the order
+//! the Electron export uses.
 
 use crate::color::{self, Adjust};
 use image::RgbImage;
@@ -17,6 +18,19 @@ pub struct Edits {
     pub cw: f64,
     pub ch: f64,
     pub adjust: Option<Adjust>,
+    pub stamp: Option<Vec<crate::stamp::Stroke>>,
+    /// photos saved before the heal → clone-stamp rename
+    pub heal: Option<Vec<crate::stamp::Stroke>>,
+    pub redeye: Option<Vec<crate::stamp::RedEye>>,
+}
+
+impl Edits {
+    pub fn has_retouch(&self) -> bool {
+        self.strokes().is_some_and(|s| !s.is_empty()) || self.redeye.as_ref().is_some_and(|r| !r.is_empty())
+    }
+    fn strokes(&self) -> Option<&Vec<crate::stamp::Stroke>> {
+        self.stamp.as_ref().or(self.heal.as_ref())
+    }
 }
 
 impl Edits {
@@ -34,6 +48,23 @@ impl Edits {
 /// `max_dim`: cap on the output's long edge.
 pub fn render(src: &RgbImage, orig_w: f64, orig_h: f64, edits: Option<&Edits>, max_dim: Option<u32>) -> RgbImage {
     let s0 = src.width() as f64 / orig_w; // src px per original px
+    let retouched;
+    let src = match edits {
+        Some(e) if e.has_retouch() => {
+            let mut b = src.clone();
+            let (w, h) = (b.width() as usize, b.height() as usize);
+            if let Some(st) = e.strokes() {
+                let scaled: Vec<_> = st.iter().map(|s| s.scaled(s0)).collect();
+                crate::stamp::apply(&mut b, w, h, 3, &scaled);
+            }
+            if let Some(r) = &e.redeye {
+                crate::stamp::apply_red_eye(&mut b, w, h, 3, r, s0);
+            }
+            retouched = b;
+            &retouched
+        }
+        _ => src,
+    };
     let e = match edits {
         Some(e) if e.cw > 0.0 && e.ch > 0.0 => e.clone(),
         _ => Edits { cw: orig_w, ch: orig_h, ..edits.cloned().unwrap_or_default() },

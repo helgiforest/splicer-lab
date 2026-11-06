@@ -4,6 +4,9 @@
 
 pub mod cache;
 pub mod color;
+pub mod jsnum;
+pub mod remove;
+pub mod stamp;
 pub mod library;
 pub mod render;
 pub mod wb;
