@@ -59,6 +59,10 @@ pub struct Develop {
     redo: Vec<Option<Value>>,
     pub zoom: f32,
     pub pan: egui::Vec2,
+    /// a double-click zoom-to-fit in flight
+    pub flip: Option<crate::zoom::Flip>,
+    /// the stage size last frame (a resize refits, like the Electron stage)
+    pub stage_size: egui::Vec2,
     pub proxy: Option<Arc<RgbImage>>,
     /// the decoded working pixels, kept across edits of the same photo
     work: Arc<Mutex<Option<(String, Arc<RgbImage>)>>>,
@@ -128,6 +132,8 @@ impl Develop {
             redo: vec![],
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            flip: None,
+            stage_size: egui::Vec2::ZERO,
             proxy: None,
             work: Arc::new(Mutex::new(None)),
             full: FullRes::default(),

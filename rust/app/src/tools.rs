@@ -704,6 +704,10 @@ pub fn redeye_overlay(app: &mut App, ui: &mut egui::Ui, vm: ViewMap, stage: Rect
         if let Some(pos) = resp.interact_pointer_pos() {
             let p = vm.to_image(pos);
             remove = hit(&eyes, p.0, p.1);
+            // no eye under it: the stage's zoom-to-fit (it bubbles in Electron)
+            if remove.is_none() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("stage-fit"), true));
+            }
         }
     } else if del {
         remove = ts.selected_eye;

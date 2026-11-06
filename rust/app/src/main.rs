@@ -12,6 +12,7 @@ mod loader;
 mod theme;
 mod tools;
 mod widgets;
+mod zoom;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions};
 use loader::{Job, Loader};

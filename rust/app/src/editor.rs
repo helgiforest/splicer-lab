@@ -287,49 +287,91 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
         let ed = app.editor.as_ref().unwrap();
         (ed.dev.error.clone(), ed.dev.filling())
     };
-    let app_item_w = {
-        let it = &app.lib.items[idx];
-        splicer_core::render::Edits::from_json(it.edits.as_ref()).map_or(it.w, |e| if e.cw > 0.0 { e.cw } else { it.w }) as f32
-    };
-    let resp = ui.interact(area, egui::Id::new("stage"), if can_pan { Sense::click_and_drag() } else { Sense::hover() });
-    let fit_key = ui.input(|i| i.key_pressed(Key::Num0) && i.modifiers.command);
+    let resp = ui.interact(area, egui::Id::new("stage"), if can_pan { Sense::click_and_drag() } else { Sense::click() });
+    // a double-click the tool overlays left alone (no stroke / eye hit)
+    let fit_req = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("stage-fit"))).unwrap_or(false);
+    let mode = app.editor.as_ref().unwrap().mode;
+    // right-click: export this photo (or the selection it's part of)
+    if resp.secondary_clicked() {
+        let mut ids: Vec<usize> = if app.selected.contains(&idx) { app.selected.iter().copied().collect() } else { vec![idx] };
+        ids.sort();
+        app.ctx_menu = Some(crate::library_ops::Menu { at: resp.interact_pointer_pos().unwrap_or(area.center()), kind: crate::library_ops::Ctx::Export(ids) });
+    }
     let ed = app.editor.as_mut().unwrap();
     ed.view_rect = None;
     let v = &mut ed.dev;
-    if fit_key {
-        v.zoom = 1.0;
-        v.pan = Vec2::ZERO;
-    }
     let Some(tex) = tex.or(placeholder) else {
         let msg = failed.map(|e| format!("Can't open this photo\n{e}")).unwrap_or_else(|| "Loading…".into());
         ui.painter().text(area.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), p.muted);
         return;
     };
     let s = tex.size_vec2();
+    // the base's own size (the texture may be the half-size drag render)
+    let s = if comparing { s } else { v.base.as_ref().map_or(s, |b| vec2(b.img.width() as f32, b.img.height() as f32)) };
     let pad = 36.0;
     let fit_k = ((area.width() - 2.0 * pad) / s.x).min((area.height() - 2.0 * pad) / s.y);
-    let (scroll, pinch, hover) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
-    let factor = pinch * (scroll / 400.0).exp();
-    if resp.hovered() && (factor - 1.0).abs() > 1e-4 {
-        let old = v.zoom;
-        v.zoom = (v.zoom * factor).clamp(0.25, 64.0 / fit_k.max(1e-3));
-        if let Some(p) = hover {
-            let c = area.center() + v.pan;
-            v.pan += (p - c) * (1.0 - v.zoom / old);
+    let now = ui.input(|i| i.time);
+    // the stage resized (window, panels): refit, like the Electron stage —
+    // but not for a tool's HUD appearing or going away
+    let resized = v.stage_size != Vec2::ZERO && (v.stage_size - area.size()).length() > 1.0;
+    let hud_toggle = v.stage_size != Vec2::ZERO && (v.stage_size.x - area.width()).abs() < 1.0 && ((v.stage_size.y - area.height()).abs() - 76.0).abs() < 1.0;
+    if resized && !hud_toggle {
+        v.zoom = 1.0;
+        v.pan = Vec2::ZERO;
+        v.flip = None;
+    }
+    v.stage_size = area.size();
+    // wheel / pinch about the cursor
+    let factor = crate::zoom::wheel_factor(ui);
+    if resp.hovered() && (factor - 1.0).abs() > 1e-5 {
+        v.flip = None;
+        let k = fit_k * v.zoom;
+        let k2 = crate::zoom::clamp_k(k, factor, fit_k);
+        let f = k2 / k;
+        if (f - 1.0).abs() > 1e-6 {
+            if k > fit_k && k2 <= fit_k + 1e-6 {
+                // the floor: the centered fit a double-click gives
+                v.zoom = 1.0;
+                v.pan = Vec2::ZERO;
+            } else {
+                if let Some(m) = ui.input(|i| i.pointer.hover_pos()) {
+                    let c = area.center() + v.pan;
+                    v.pan += (m - c) * (1.0 - f);
+                }
+                v.zoom = k2 / fit_k;
+            }
         }
     }
-    if resp.dragged() {
+    if resp.dragged() && can_pan {
+        v.flip = None;
         v.pan += resp.drag_delta();
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if resp.hovered() && can_pan {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if resp.double_clicked() && can_pan {
-        v.zoom = if v.zoom > 1.01 { 1.0 } else { 1.0 / fit_k };
-        v.pan = Vec2::ZERO;
+    // double-click: zoom to fit (never in) — in the develop view, with the
+    // Space hand tool in a retouch mode, or where an overlay had no hit
+    let dbl = resp.double_clicked() && (can_pan || mode == Mode::Wb);
+    if dbl || fit_req {
+        match crate::zoom::Flip::new(v.zoom, v.pan, now) {
+            Some(f) => v.flip = Some(f),
+            None => {
+                v.zoom = 1.0;
+                v.pan = Vec2::ZERO;
+            }
+        }
+    }
+    if let Some(f) = v.flip {
+        let (z, pn, done) = f.at(now);
+        v.zoom = z;
+        v.pan = pn;
+        if done {
+            v.flip = None;
+        } else {
+            ui.ctx().request_repaint();
+        }
     }
     let k = fit_k * v.zoom;
-    let zoomed = v.zoom > 1.01;
     let r = Rect::from_center_size(area.center() + v.pan, s * k);
     ed.view_rect = Some(r);
     // deep zoom: past the display image's own pixels, the full-resolution
@@ -341,12 +383,6 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     };
     let shown = if want_full { full.unwrap_or(tex) } else { tex };
     ui.painter_at(area).image(shown.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    // zoom as screen px per ORIGINAL px, like the Electron badge
-    let it_w = app_item_w;
-    let real = r.width() / it_w.max(1.0);
-    if zoomed {
-        ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, format!("{:.0}%", real * 100.0), FontId::monospace(11.0), p.faint);
-    }
     // .fill-pill: Remove fills still landing
     if filling {
         let g = ui.painter().layout_no_wrap("Filling…".into(), crate::theme::font(12.0, crate::theme::W_SEMIBOLD), p.text);

@@ -46,6 +46,9 @@ pub struct CropState {
     redo: Vec<(Geo, &'static str, bool)>,
     /// the view: crop-frame px → screen scale, fixed while dragging
     k: Option<f32>,
+    /// the frame center's offset from the stage center (wheel zoom about
+    /// the cursor, zoom-to-whole-photo); zero whenever the view refits
+    off: egui::Vec2,
     drag: Option<(Drag, Geo, f32)>,
     straighten_base: Option<Geo>,
     tex: Option<TextureHandle>,
@@ -60,7 +63,7 @@ impl CropState {
             Some(e) if e.cw > 0.0 && e.ch > 0.0 => Geo { theta: e.theta, qx: e.qcx, qy: e.qcy, cw: e.cw, ch: e.ch },
             _ => Geo { theta: 0.0, qx: 0.0, qy: 0.0, cw: it.w, ch: it.h },
         };
-        CropState { g, start: g, iw: it.w, ih: it.h, aspect: "free", flipped: false, undo: vec![], redo: vec![], k: None, drag: None, straighten_base: None, tex: None, job: None, auto_busy: None }
+        CropState { g, start: g, iw: it.w, ih: it.h, aspect: "free", flipped: false, undo: vec![], redo: vec![], k: None, off: egui::Vec2::ZERO, drag: None, straighten_base: None, tex: None, job: None, auto_busy: None }
     }
 
     fn snapshot(&mut self) {
@@ -302,8 +305,33 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui, area: Rect) -> bool {
     let tex = c.texture(&ctx, &it);
     let p = pal(ui);
     let avail = (area.width() - 2.0 * PAD, area.height() - 2.0 * PAD);
-    let k = *c.k.get_or_insert((avail.0 / c.g.cw as f32).min(avail.1 / c.g.ch as f32));
-    let center = area.center();
+    let k_fit = (avail.0 / c.g.cw as f32).min(avail.1 / c.g.ch as f32);
+    if c.k.is_none() {
+        c.off = egui::Vec2::ZERO;
+    }
+    let mut k = *c.k.get_or_insert(k_fit);
+    // wheel / pinch about the cursor (App.jsx onWheel): between min(k, fit)
+    // and max(k, 20·fit); reaching the fit floor snaps to the centered fit
+    let factor = crate::zoom::wheel_factor(ui);
+    let hovering = ui.rect_contains_pointer(area);
+    if hovering && (factor - 1.0).abs() > 1e-5 && c.drag.is_none() {
+        let k2 = crate::zoom::clamp_k(k, factor, k_fit);
+        let f = k2 / k;
+        if (f - 1.0).abs() > 1e-6 {
+            if k > k_fit && k2 <= k_fit + 1e-6 {
+                c.k = Some(k_fit);
+                c.off = egui::Vec2::ZERO;
+            } else {
+                if let Some(m) = ui.input(|i| i.pointer.hover_pos()) {
+                    let fc = area.center() + c.off;
+                    c.off = (m + (fc - m) * f) - area.center();
+                }
+                c.k = Some(k2);
+            }
+            k = c.k.unwrap();
+        }
+    }
+    let center = area.center() + c.off;
     // image coords → screen: crop frame (u,v) = R(θ)(p − q), screen = center + k·(u,v)
     let (s, co) = c.g.theta.to_radians().sin_cos();
     let to_screen = |px: f64, py: f64, g: &Geo| -> Pos2 {
@@ -396,10 +424,24 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui, area: Rect) -> bool {
         c.straighten_base = None;
         if was_handle {
             c.k = None; // refit the frame to the stage
+            c.off = egui::Vec2::ZERO;
         }
     }
+    // double-click on the frame: fit the frame; outside it: the whole
+    // photo, the frame left as it is (App.jsx zoomToWholePhoto)
     if resp.double_clicked() {
-        c.k = None;
+        let on_frame = resp.interact_pointer_pos().is_some_and(|q| fr.expand(grab).contains(q));
+        if on_frame {
+            c.k = None;
+            c.off = egui::Vec2::ZERO;
+        } else {
+            let kw = (avail.0 / c.iw as f32).min(avail.1 / c.ih as f32);
+            // the image center at the stage center: the frame sits R(θ)q·k off
+            let (sn, cs) = c.g.theta.to_radians().sin_cos();
+            let (u, v) = (cs * c.g.qx - sn * c.g.qy, sn * c.g.qx + cs * c.g.qy);
+            c.k = Some(kw);
+            c.off = vec2(u as f32, v as f32) * kw;
+        }
     }
     false
 }
