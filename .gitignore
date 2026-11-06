@@ -9,3 +9,6 @@ Thumbs.db
 # a local copy here is used in dev only and never packaged
 electron/models/lama_fp32.onnx
 electron/models/*.part
+
+# Rust build output
+rust/target/
