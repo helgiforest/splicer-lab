@@ -17,6 +17,10 @@ use std::path::PathBuf;
 /// `~/Library/Application Support/Splicer Lab` (Electron's userData for the
 /// app; the same folder on every platform's equivalent).
 pub fn data_dir() -> PathBuf {
+    // SPLICER_DATA: another data folder (tests run on a copy)
+    if let Ok(d) = std::env::var("SPLICER_DATA") {
+        return PathBuf::from(d);
+    }
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Splicer Lab")
 }
 

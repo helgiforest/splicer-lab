@@ -79,10 +79,6 @@ impl Loader {
         }
     }
 
-    pub fn is_queued(&self, key: &str) -> bool {
-        self.queue.0.lock().unwrap().queued.contains(key)
-    }
-
     pub fn poll(&self) -> Vec<Loaded> {
         self.rx.try_iter().collect()
     }

@@ -7,4 +7,5 @@ edition.workspace = true
 splicer-core = { path = "../core" }
 eframe = "0.37"
 md5 = "0.8"
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

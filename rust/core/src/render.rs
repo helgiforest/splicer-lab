@@ -47,6 +47,10 @@ impl Edits {
 /// `orig_w/orig_h`: the original's size, the frame the edits are stored in.
 /// `max_dim`: cap on the output's long edge.
 pub fn render(src: &RgbImage, orig_w: f64, orig_h: f64, edits: Option<&Edits>, max_dim: Option<u32>) -> RgbImage {
+    render_inner(src, orig_w, orig_h, edits, max_dim, true)
+}
+
+fn render_inner(src: &RgbImage, orig_w: f64, orig_h: f64, edits: Option<&Edits>, max_dim: Option<u32>, with_color: bool) -> RgbImage {
     let s0 = src.width() as f64 / orig_w; // src px per original px
     let retouched;
     let src = match edits {
@@ -103,11 +107,17 @@ pub fn render(src: &RgbImage, orig_w: f64, orig_h: f64, edits: Option<&Edits>, m
         });
         out
     };
-    if let Some(a) = &e.adjust {
+    if let (Some(a), true) = (&e.adjust, with_color) {
         let (w, h) = (out.width() as usize, out.height() as usize);
         color::apply(&mut out, w, h, 3, a, s, orig_w.hypot(orig_h));
     }
     out
+}
+
+/// everything but color: the editor's base, which the color sliders then
+/// work on (with guides computed once, see color::apply_with)
+pub fn render_base(src: &RgbImage, orig_w: f64, orig_h: f64, edits: Option<&Edits>, max_dim: Option<u32>) -> RgbImage {
+    render_inner(src, orig_w, orig_h, edits, max_dim, false)
 }
 
 /// bilinear when magnifying or close to 1:1; an area average (box over the

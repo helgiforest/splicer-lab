@@ -1,7 +1,9 @@
 //! Splicer Lab — native Rust edition (egui).
-//! Stage 1: the library (folders, grid, ratings) and a photo viewer with
-//! zoom/pan. Reads the Electron app's library.json; writes nothing yet.
+//! The library (folders, grid, ratings) and the editor: develop sliders on
+//! top of the photo's crop/retouch, rating, undo. Reads and writes the
+//! Electron app's library.json.
 
+mod develop;
 mod loader;
 mod theme;
 
@@ -36,8 +38,7 @@ enum Filter {
 
 struct Viewer {
     index: usize, // into App::visible
-    zoom: f32,    // 1 = fit
-    pan: Vec2,    // screen px, from centered
+    dev: develop::Develop,
 }
 
 struct App {
@@ -53,6 +54,9 @@ struct App {
     viewer: Option<Viewer>,
     tile: f32,
     shot: Option<Shot>,
+    /// unsaved library changes since this instant (saved after a pause)
+    dirty: Option<std::time::Instant>,
+    save_error: Option<String>,
 }
 
 /// SPLICER_SHOT=out.png [SPLICER_SHOT_OPEN=n]: after a few seconds save a
@@ -100,6 +104,8 @@ impl App {
             failed: HashMap::new(),
             viewer: None,
             tile: 190.0,
+            dirty: None,
+            save_error: None,
             shot: std::env::var("SPLICER_SHOT").ok().map(|path| Shot {
                 path,
                 open: std::env::var("SPLICER_SHOT_OPEN").ok().and_then(|v| v.parse().ok()),
@@ -284,7 +290,29 @@ impl App {
 
     fn open_viewer(&mut self, slot: usize) {
         self.selected = self.visible.get(slot).copied();
-        self.viewer = Some(Viewer { index: slot, zoom: 1.0, pan: Vec2::ZERO });
+        let Some(&idx) = self.visible.get(slot) else { return };
+        self.viewer = Some(Viewer { index: slot, dev: develop::Develop::new(&self.lib.items[idx]) });
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = Some(std::time::Instant::now());
+    }
+
+    /// writes library.json, plus — for the photo just edited — the small
+    /// preview the Electron app shows in its grid, so it's current there too
+    fn save(&mut self) {
+        self.dirty = None;
+        let path = splicer_core::data_dir().join("library.json");
+        self.save_error = self.lib.save(&path).err();
+        if let Some(v) = &self.viewer {
+            if let (Some(img), Some(&idx)) = (&v.dev.colored, self.visible.get(v.index)) {
+                if let Some(out) = splicer_core::cache::cache_path(Kind::Preview, std::path::Path::new(&self.lib.items[idx].path)) {
+                    let small = image::imageops::thumbnail(img, 560.min(img.width()), (560 * img.height() / img.width().max(1)).max(1).min(img.height()));
+                    let _ = std::fs::create_dir_all(out.parent().unwrap());
+                    let _ = small.save_with_format(&out, image::ImageFormat::Jpeg);
+                }
+            }
+        }
     }
 
     fn viewer_ui(&mut self, root: &mut egui::Ui) {
@@ -323,27 +351,72 @@ impl App {
         }
 
         let _ = (&id, &path);
-        let pkey = Self::item_key("p", &self.lib.items[idx]);
-        let proxy = self.item_texture("p", idx, Kind::Proxy, 0);
-        let thumb = if proxy.is_none() { self.item_texture("t", idx, Kind::Thumb, GRID_TEX_LONG) } else { None };
-        let failed = self.failed.get(&pkey).cloned();
+        // keys: 0-5 rating, ⌘Z / ⇧⌘Z undo/redo
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let (undo, redo, rate) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let z = i.key_pressed(Key::Z);
+            let rate = if cmd || typing { None } else {
+                [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].iter().position(|k| i.key_pressed(*k))
+            };
+            (cmd && z && !i.modifiers.shift, cmd && z && i.modifiers.shift, rate)
+        });
+        let mut changed = false;
+        {
+            let v = self.viewer.as_mut().unwrap();
+            let it = &mut self.lib.items[idx];
+            if undo { changed |= v.dev.undo(it); }
+            if redo { changed |= v.dev.redo(it); }
+            if let Some(r) = rate {
+                // (0 is "fit" when nothing else uses it — rating 0 clears)
+                if it.rating != r as u8 { it.rating = r as u8; changed = true; }
+            }
+        }
+
+        egui::Panel::right("develop").exact_size(280.0).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 8))).show(root, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let v = self.viewer.as_mut().unwrap();
+                let it = &mut self.lib.items[idx];
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for n in 1..=5u8 {
+                        let on = it.rating >= n;
+                        if ui.add(egui::Label::new(egui::RichText::new("★").size(17.0).color(if on { theme::ACCENT } else { theme::FAINT })).sense(Sense::click())).clicked() {
+                            it.rating = if it.rating == n { 0 } else { n };
+                            changed = true;
+                        }
+                    }
+                });
+                changed |= develop::panel(ui, it, &mut v.dev);
+            });
+        });
+
+        let tex = {
+            let v = self.viewer.as_mut().unwrap();
+            v.dev.texture(&ctx, &self.lib.items[idx])
+        };
+        // until the base is ready: whatever the grid already has
+        let placeholder = if tex.is_none() {
+            let k = Self::item_key("t", &self.lib.items[idx]);
+            self.textures.get(&k).cloned()
+        } else { None };
+        let (failed, busy) = { let v = self.viewer.as_ref().unwrap(); (v.dev.error.clone(), v.dev.busy()) };
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CANVAS)).show(root, |ui| {
             let area = ui.max_rect();
             let resp = ui.allocate_rect(area, Sense::click_and_drag());
-            let v = self.viewer.as_mut().unwrap();
-            if fit {
+            let v = &mut self.viewer.as_mut().unwrap().dev;
+            if fit && !typing {
                 v.zoom = 1.0;
                 v.pan = Vec2::ZERO;
             }
-            let Some(tex) = proxy.or(thumb) else {
+            let Some(tex) = tex.or(placeholder) else {
                 let msg = failed.map(|e| format!("Can't open this photo\n{e}")).unwrap_or_else(|| "Loading…".into());
                 ui.painter().text(area.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::MUTED);
                 return;
             };
             let s = tex.size_vec2();
             let fit_k = ((area.width() - 48.0) / s.x).min((area.height() - 48.0) / s.y);
-            // wheel / pinch zoom around the pointer
             let (scroll, pinch, hover) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
             let factor = pinch * (scroll / 400.0).exp();
             if resp.hovered() && (factor - 1.0).abs() > 1e-4 {
@@ -364,23 +437,18 @@ impl App {
             let k = fit_k * v.zoom;
             let r = Rect::from_center_size(area.center() + v.pan, s * k);
             ui.painter_at(area).image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, format!("{:.0}%", k * 100.0 * (s.x / s.x)), FontId::monospace(11.0), theme::FAINT);
+            let note = if busy { "rendering…  ".to_string() } else { String::new() };
+            ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, format!("{note}{:.0}%", k * 100.0), FontId::monospace(11.0), theme::FAINT);
         });
+        if changed {
+            self.mark_dirty();
+        }
 
         if prev && slot > 0 {
             self.open_viewer(slot - 1);
         }
         if next && slot + 1 < self.visible.len() {
             self.open_viewer(slot + 1);
-        }
-        // the neighbours' proxies, so ←/→ is instant
-        for s in [slot + 1, slot.wrapping_sub(1)] {
-            if let Some(&n) = self.visible.get(s) {
-                let k = Self::item_key("p", &self.lib.items[n]);
-                if !self.textures.contains_key(&k) && !self.loader.is_queued(&k) {
-                    let _ = self.item_texture("p", n, Kind::Proxy, 0);
-                }
-            }
         }
     }
 }
@@ -393,6 +461,22 @@ impl App {
         };
         if let Some(n) = open.filter(|&n| n < self.visible.len()) {
             self.open_viewer(n);
+            // SPLICER_SHOT_ADJUST='{"exposure":30,…}': set sliders the way the
+            // panel does (undo snapshot, save) — to test the write path
+            if let Ok(j) = std::env::var("SPLICER_SHOT_ADJUST") {
+                let idx = self.visible[n];
+                let it = &mut self.lib.items[idx];
+                let mut a = develop::adjust_of(it);
+                let patch: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
+                let mut v = serde_json::to_value(&a).unwrap();
+                if let (Some(m), Some(p)) = (v.as_object_mut(), patch.as_object()) {
+                    for (k, x) in p { m.insert(k.clone(), x.clone()); }
+                }
+                a = serde_json::from_value(v).unwrap_or(a);
+                self.viewer.as_mut().unwrap().dev.snapshot(&self.lib.items[idx]);
+                develop::set_adjust(&mut self.lib.items[idx], &a);
+                self.mark_dirty();
+            }
         }
         let shot = self.shot.as_mut().unwrap();
         let t = shot.started.elapsed().as_secs_f32();
@@ -429,10 +513,23 @@ fn side_item(ui: &mut egui::Ui, label: &str, count: usize, on: bool) -> egui::Re
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        if self.dirty.is_some() {
+            self.save();
+        }
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.take_loaded(&ctx);
         self.debug_shot(&ctx);
+        if let Some(t) = self.dirty {
+            if t.elapsed().as_secs_f32() > 0.8 {
+                self.save();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        }
         if self.viewer.is_some() {
             self.viewer_ui(root);
             return;

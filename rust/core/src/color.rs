@@ -511,13 +511,23 @@ pub fn apply(buf: &mut [u8], width: usize, height: usize, channels: usize, adjus
     if adjust.is_default() {
         return;
     }
-    let mut c = compile(adjust);
+    let c = compile(adjust);
     let guides = c.needs_guides().then(|| compute_guides(buf, width, height, channels, scale, orig_diag));
-    if let Some(g) = &guides {
+    apply_with(buf, width, height, channels, adjust, guides.as_ref());
+}
+
+/// the same with guides computed beforehand (they depend only on the
+/// pixels, never on the sliders — the editor computes them once per image)
+pub fn apply_with(buf: &mut [u8], width: usize, height: usize, channels: usize, adjust: &Adjust, guides: Option<&Guides>) {
+    if adjust.is_default() {
+        return;
+    }
+    let mut c = compile(adjust);
+    let guides = if c.needs_guides() { guides } else { None };
+    if let Some(g) = guides {
         c.airlight = g.airlight;
     }
     let c = &c;
-    let guides = guides.as_ref();
     crate::par_rows(buf, width * channels, |y, row| {
         for x in 0..width {
             let o = x * channels;
