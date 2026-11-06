@@ -616,11 +616,40 @@ fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
                         painter.circle_filled(c, 4.5, Color32::from_black_alpha(150));
                         painter.circle_filled(c, 3.0, p.accent);
                     }
-                    if idx == cur {
+                    let sel = app.selected.contains(&idx);
+                    if idx == cur || sel {
                         painter.rect_stroke(rect, 5.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
                     }
-                    if resp.on_hover_text(&it.name).clicked() {
-                        pick = Some(idx);
+                    if sel {
+                        let c = rect.left_top() + vec2(10.0, 10.0);
+                        painter.circle_filled(c, 7.0, p.accent);
+                        crate::widgets::paint_icon(ui, "check", Rect::from_center_size(c, vec2(9.0, 9.0)), p.accent_ink);
+                    }
+                    let resp = resp.on_hover_text(&it.name);
+                    if resp.secondary_clicked() {
+                        let mut ids: Vec<usize> = if sel { app.selected.iter().copied().collect() } else { vec![idx] };
+                        ids.sort();
+                        app.ctx_menu = Some(crate::library_ops::Menu { at: resp.interact_pointer_pos().unwrap_or(rect.center()), kind: crate::library_ops::Ctx::Export(ids) });
+                    }
+                    if resp.clicked() {
+                        let (shift, cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+                        if cmd {
+                            // ⌘-click builds a selection (the open photo is part of it)
+                            app.selected.insert(cur);
+                            if !app.selected.remove(&idx) {
+                                app.selected.insert(idx);
+                            }
+                        } else if shift {
+                            let vis = &app.visible;
+                            if let (Some(a), Some(b)) = (vis.iter().position(|&v| v == cur), vis.iter().position(|&v| v == idx)) {
+                                for s in a.min(b)..=a.max(b) {
+                                    app.selected.insert(vis[s]);
+                                }
+                            }
+                        } else {
+                            app.selected.clear();
+                            pick = Some(idx);
+                        }
                     }
                 }
             });

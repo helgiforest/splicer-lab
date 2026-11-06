@@ -7,6 +7,7 @@ mod crop;
 mod develop;
 mod editor;
 mod export_ui;
+mod library_ops;
 mod loader;
 mod theme;
 mod tools;
@@ -66,6 +67,12 @@ pub struct App {
     pub export_dialog: Option<export_ui::Dialog>,
     pub export_progress: Option<std::sync::Arc<std::sync::Mutex<export_ui::Progress>>>,
     pub export_done_at: Option<std::time::Instant>,
+    pub pending_import: Vec<(std::sync::Arc<std::sync::Mutex<Option<Vec<Item>>>>, Option<(String, usize)>)>,
+    pub ctx_menu: Option<library_ops::Menu>,
+    pub lib_toast: Option<(String, std::time::Instant)>,
+    /// what "Undo" on the remove-folder toast brings back
+    pub undo_remove: Option<(Vec<Item>, Vec<serde_json::Value>)>,
+    focused: bool,
 }
 
 /// SPLICER_SHOT=out.png [SPLICER_SHOT_OPEN=n] [SPLICER_SHOT_AT=secs]
@@ -124,6 +131,11 @@ impl App {
             export_dialog: None,
             export_progress: None,
             export_done_at: None,
+            pending_import: vec![],
+            ctx_menu: None,
+            lib_toast: None,
+            undo_remove: None,
+            focused: false,
             shot: std::env::var("SPLICER_SHOT").ok().map(|path| Shot {
                 path,
                 open: std::env::var("SPLICER_SHOT_OPEN").ok().and_then(|v| v.parse().ok()),
@@ -212,6 +224,11 @@ impl App {
         }
     }
 
+    pub fn toast_lib(&mut self, msg: &str) {
+        self.lib_toast = Some((msg.to_string(), std::time::Instant::now()));
+        self.undo_remove = None;
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = Some(std::time::Instant::now());
     }
@@ -260,7 +277,10 @@ impl App {
                 ui.painter().circle_filled(dot.center(), 3.5, p.accent);
                 ui.add_space(-4.0);
                 brand(ui, p);
-                ghost_icon(ui, "upload", "Import photos or a folder", false);
+                let up = ghost_icon(ui, "upload", "Import photos or a folder", false);
+                if up.clicked() {
+                    self.ctx_menu = Some(library_ops::Menu { at: up.rect.left_bottom() + vec2(0.0, 6.0), kind: library_ops::Ctx::Import });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let dark = p.dark;
@@ -354,7 +374,11 @@ impl App {
                     let depth = label.matches('/').count();
                     let name = label.rsplit('/').next().unwrap_or(&label).to_string();
                     let on = self.filter == Filter::Folder(label.clone());
-                    if side_item(ui, Some("folder"), &name, n, on, depth).on_hover_text(&label).clicked() {
+                    let r = side_item(ui, Some("folder"), &name, n, on, depth).on_hover_text(&label);
+                    if r.secondary_clicked() {
+                        self.ctx_menu = Some(library_ops::Menu { at: r.interact_pointer_pos().unwrap_or(r.rect.left_bottom()), kind: library_ops::Ctx::Folder(label.clone()) });
+                    }
+                    if r.clicked() {
                         pick = Some(Filter::Folder(label));
                     }
                 }
@@ -387,7 +411,24 @@ impl App {
             return;
         }
         if self.lib.items.is_empty() {
-            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Your library is empty").size(17.0).strong()));
+            let mut go = false;
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() / 2.0 - 80.0).max(0.0));
+                let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                paint_icon(ui, "upload", r, p.faint);
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("Your library is empty").size(17.0).strong().color(p.text));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Import photos or a folder, or drop them here").size(13.0).color(p.muted));
+                ui.add_space(16.0);
+                go = widgets::primary_button(ui, Some("upload"), "Import…").clicked();
+            });
+            if go {
+                let ctx = ui.ctx().clone();
+                if let Some(f) = rfd::FileDialog::new().set_title("Import a folder").pick_folder() {
+                    library_ops::import(self, vec![f], &ctx);
+                }
+            }
             return;
         }
         let gap = 6.0;
@@ -405,6 +446,11 @@ impl App {
                     let Some(&idx) = self.visible.get(slot) else { break };
                     let rect = Rect::from_min_size(row_rect.min + vec2(c as f32 * (tile + gap), 0.0), vec2(tile, tile));
                     let resp = ui.interact(rect, ui.scope_id().with(("cell", idx)), Sense::click());
+                    if resp.secondary_clicked() {
+                        let mut ids: Vec<usize> = if self.selected.contains(&idx) { self.selected.iter().copied().collect() } else { vec![idx] };
+                        ids.sort();
+                        self.ctx_menu = Some(library_ops::Menu { at: resp.interact_pointer_pos().unwrap_or(rect.center()), kind: library_ops::Ctx::Export(ids) });
+                    }
                     if resp.clicked() {
                         if self.select_mode || cmd {
                             if !self.selected.remove(&idx) {
@@ -491,6 +537,15 @@ impl App {
                 if let Some(ed) = self.editor.as_mut() {
                     ed.debug_mode(&m, &self.lib.items[idx]);
                 }
+            }
+        }
+        if self.ctx_menu.is_none() && self.editor.is_none() {
+            let at = pos2(420.0, 160.0);
+            match std::env::var("SPLICER_SHOT_MODE").as_deref() {
+                Ok("menu-export") if !self.visible.is_empty() => self.ctx_menu = Some(library_ops::Menu { at, kind: library_ops::Ctx::Export(vec![self.visible[0]]) }),
+                Ok("menu-folder") => self.ctx_menu = Some(library_ops::Menu { at: pos2(120.0, 260.0), kind: library_ops::Ctx::Folder(self.lib.items.first().map(|i| i.folder.clone()).unwrap_or_default()) }),
+                Ok("menu-import") => self.ctx_menu = Some(library_ops::Menu { at: pos2(150.0, 58.0), kind: library_ops::Ctx::Import }),
+                _ => {}
             }
         }
         let shot = self.shot.as_mut().unwrap();
@@ -596,6 +651,17 @@ impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.take_loaded(&ctx);
+        library_ops::poll(self);
+        // watched folders resync at launch and whenever the window regains focus
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.focused && self.load_error.is_none() {
+            library_ops::sync_roots(self, &ctx);
+        }
+        self.focused = focused;
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() && self.editor.is_none() {
+            library_ops::import(self, dropped, &ctx);
+        }
         self.debug_shot(&ctx);
         if let Some(t) = self.dirty {
             if t.elapsed().as_secs_f32() > 0.8 {
@@ -608,6 +674,7 @@ impl eframe::App for App {
             editor::show(self, root);
             export_ui::show(self, &ctx);
             export_ui::progress(self, &ctx);
+            library_ops::menu(self, &ctx);
             return;
         }
         let p = pal(root);
@@ -616,6 +683,9 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::same(18))).show(root, |ui| self.grid(ui));
         export_ui::show(self, &ctx);
         export_ui::progress(self, &ctx);
+        library_ops::menu(self, &ctx);
+        library_ops::drop_hint(&ctx);
+        library_ops::toast(self, &ctx);
         if ctx.input(|i| i.key_pressed(Key::Enter)) && self.export_dialog.is_none() {
             if let Some(c) = self.cursor {
                 self.open_editor(c);

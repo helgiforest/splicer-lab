@@ -7,7 +7,7 @@
 use crate::develop::{adjust_of, set_adjust};
 use crate::editor::Mode;
 use crate::theme::Pal;
-use crate::widgets::{self, glass, paint_icon, pal};
+use crate::widgets::{self, glass, paint_icon};
 use crate::App;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke as PStroke};
 use image::RgbImage;
