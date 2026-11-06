@@ -62,7 +62,7 @@ pub fn adjust_of(it: &Item) -> Adjust {
 }
 
 impl Develop {
-    pub fn new(it: &Item) -> Develop {
+    pub fn new(_it: &Item) -> Develop {
         Develop {
             base_key: String::new(),
             job: None,
