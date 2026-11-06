@@ -4,9 +4,11 @@
 
 pub mod cache;
 pub mod color;
+pub mod exif;
 pub mod jsnum;
 pub mod remove;
 pub mod stamp;
+pub mod straighten;
 pub mod library;
 pub mod neural;
 pub mod render;

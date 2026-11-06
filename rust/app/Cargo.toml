@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 splicer-core = { path = "../core" }
 eframe = "0.37"
+egui_extras = { version = "0.37", features = ["svg", "image"] }
 md5 = "0.8"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

@@ -9,4 +9,5 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 md5 = "0.8"
 dirs = "6"
+kamadak-exif = "0.6"
 ort = { version = "=2.0.0-rc.15", features = ["coreml"] }

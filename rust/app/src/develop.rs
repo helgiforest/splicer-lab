@@ -124,6 +124,14 @@ impl Develop {
         self.tex.clone()
     }
 
+    /// changes whenever the shown image is recolored (for the histogram)
+    pub fn shown_stamp(&self) -> u64 {
+        self.shown.as_ref().map_or(0, |a| {
+            let v = [a.temp, a.tint, a.saturation, a.vibrance, a.exposure, a.contrast, a.highlights, a.shadows, a.white_point, a.black_point, a.texture, a.clarity, a.dehaze];
+            v.iter().enumerate().fold(1469598103934665603u64, |h, (i, x)| (h ^ ((*x as i64 as u64) << (i % 7))).wrapping_mul(1099511628211))
+        })
+    }
+
     /// whether a newer base is still being made (a crop/retouch change)
     pub fn busy(&self) -> bool {
         self.job.is_some()
@@ -220,51 +228,95 @@ fn field<'a>(a: &'a mut Adjust, key: &str) -> &'a mut f64 {
     }
 }
 
-/// the develop sliders; returns true when the edits changed
-pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop) -> bool {
-    use crate::theme;
+/// the develop groups (collapsible, a count badge, a reset per group, the
+/// white-balance picker in Color's header); returns true when edits changed
+pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop, collapsed: &mut [bool; 3]) -> bool {
+    use crate::widgets::{paint_icon, range_track};
+    use eframe::egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
+    let p = crate::theme::pal(ui.ctx());
     let mut a = adjust_of(it);
     let before = a.clone();
     let mut begin = false;
-    for (title, fields) in GROUPS {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(title.to_uppercase()).size(11.0).color(theme::FAINT));
-        ui.add_space(4.0);
+    for (gi, (title, fields)) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            ui.add_space(8.0);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(r, 0.0, p.stroke_soft);
+            ui.add_space(8.0);
+        }
+        // header
+        let (hr, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let count = fields.iter().filter(|(k, _)| *field(&mut a, k) != 0.0).count();
+        let chev = if collapsed[gi] { "›" } else { "⌄" };
+        ui.painter().text(hr.left_center() + vec2(4.0, if collapsed[gi] { 0.0 } else { -2.0 }), Align2::LEFT_CENTER, chev, FontId::proportional(13.0), p.muted);
+        let tg = ui.painter().layout_no_wrap(title.to_string(), FontId::proportional(14.0), p.text);
+        let tx = hr.left() + 21.0;
+        let tw = tg.size().x;
+        ui.painter().galley(pos2(tx, hr.center().y - tg.size().y / 2.0), tg.clone(), p.text);
+        ui.painter().galley(pos2(tx + 0.4, hr.center().y - tg.size().y / 2.0), tg, p.text);
+        if count > 0 {
+            let c = pos2(tx + tw + 14.0, hr.center().y);
+            ui.painter().circle_filled(c, 9.0, p.accent_soft);
+            ui.painter().text(c, Align2::CENTER_CENTER, count.to_string(), FontId::proportional(11.0), p.accent_text);
+        }
+        // right-side icons: reset group, (Color) white balance picker
+        let mut x = hr.right();
+        let mut icon_hit = false;
+        if gi == 0 {
+            let r = Rect::from_center_size(pos2(x - 12.0, hr.center().y), vec2(24.0, 24.0));
+            let resp = ui.interact(r, ui.id().with(("wb", gi)), Sense::click()).on_hover_text("White balance selector (W)");
+            paint_icon(ui, "tool_wb", Rect::from_center_size(r.center(), vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.faint });
+            icon_hit |= resp.hovered();
+            if resp.clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wb-pick"), true));
+            }
+            x -= 30.0;
+        }
+        let r = Rect::from_center_size(pos2(x - 12.0, hr.center().y), vec2(24.0, 24.0));
+        let resp = ui.interact(r, ui.id().with(("greset", gi)), if count > 0 { Sense::click() } else { Sense::hover() });
+        if count > 0 {
+            paint_icon(ui, "reset", Rect::from_center_size(r.center(), vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.faint });
+            icon_hit |= resp.hovered();
+        }
+        if count > 0 && resp.on_hover_text(format!("Reset {title}")).clicked() {
+            begin = true;
+            for (k, _) in fields.iter() {
+                *field(&mut a, k) = 0.0;
+            }
+        }
+        if hresp.clicked() && !icon_hit {
+            collapsed[gi] = !collapsed[gi];
+        }
+        if collapsed[gi] {
+            continue;
+        }
+        ui.add_space(6.0);
         for (key, label) in fields.iter() {
             let v = field(&mut a, key);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(*label).color(theme::MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let txt = if *v == 0.0 { "0".to_string() } else { format!("{:+}", *v as i64) };
-                    ui.label(egui::RichText::new(txt).monospace().size(11.5).color(if *v == 0.0 { theme::FAINT } else { theme::TEXT }));
-                });
-            });
-            ui.spacing_mut().slider_width = ui.available_width();
-            let r = ui.add(egui::Slider::new(v, -100.0..=100.0).step_by(1.0).show_value(false));
+            let (lr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, *label, FontId::proportional(13.0), p.muted);
+            let txt = if *v == 0.0 { "0".to_string() } else if *v > 0.0 { format!("+{}", *v as i64) } else { format!("−{}", (-*v) as i64) };
+            ui.painter().text(lr.right_center(), Align2::RIGHT_CENTER, txt, FontId::proportional(13.0), if *v == 0.0 { p.faint } else { p.accent_text });
+            let grad = match *key {
+                "temp" => Some([Color32::from_rgb(0x4f, 0x8f, 0xd9), Color32::from_rgb(0xe8, 0xb2, 0x3d)]),
+                "tint" => Some([Color32::from_rgb(0x43, 0xb1, 0x6a), Color32::from_rgb(0xd6, 0x51, 0x9b)]),
+                _ => None,
+            };
+            let r = range_track(ui, v, -100.0, 100.0, 0.0, grad);
             if r.drag_started() || (r.changed() && !r.dragged()) {
                 begin = true;
             }
-            // double-click resets, like the Electron sliders
             if r.double_clicked() {
                 begin = true;
                 *v = 0.0;
             }
+            ui.add_space(14.0);
         }
+        let _ = Stroke::NONE;
     }
-    ui.add_space(14.0);
-    let mut reset = false;
-    ui.horizontal(|ui| {
-        if ui.add_enabled(!before.is_default(), egui::Button::new("Reset color")).clicked() {
-            reset = true;
-        }
-        if before.pv.unwrap_or(1) < 2 {
-            ui.label(egui::RichText::new("process v1").size(11.0).color(theme::FAINT))
-                .on_hover_text("This photo was edited with the first process version and keeps rendering with it");
-        }
-    });
-    if reset {
-        begin = true;
-        a = Adjust { pv: before.pv, ..Default::default() };
+    if before.pv.unwrap_or(1) < 2 {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Process version 1 — this photo keeps its original rendering").size(10.5).color(p.faint));
     }
     if a == before {
         return false;
