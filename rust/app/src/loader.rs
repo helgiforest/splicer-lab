@@ -12,8 +12,10 @@ pub struct Job {
     pub key: String,
     pub kind: Kind,
     pub src: PathBuf,
-    /// downscale the decoded image to this long edge (0 = keep)
+    /// downscale the result to this long edge (0 = keep)
     pub max_long: u32,
+    /// apply these edits (stored in the original's frame of `orig` w×h)
+    pub edits: Option<(splicer_core::render::Edits, f64, f64)>,
 }
 
 pub struct Loaded {
@@ -89,7 +91,10 @@ impl Loader {
 fn load(job: &Job) -> Result<eframe::egui::ColorImage, String> {
     let file = cache::ensure(job.kind, &job.src)?;
     let mut img = image::open(&file).map_err(|e| e.to_string())?;
-    if job.max_long > 0 && img.width().max(img.height()) > job.max_long {
+    if let Some((e, ow, oh)) = &job.edits {
+        let max = (job.max_long > 0).then_some(job.max_long);
+        img = image::DynamicImage::ImageRgb8(splicer_core::render::render(&img.to_rgb8(), *ow, *oh, Some(e), max));
+    } else if job.max_long > 0 && img.width().max(img.height()) > job.max_long {
         img = img.thumbnail(job.max_long, job.max_long);
     }
     let rgba = img.to_rgba8();

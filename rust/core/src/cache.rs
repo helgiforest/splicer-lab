@@ -16,6 +16,8 @@ pub const PROXY_LONG: u32 = 3200;
 pub enum Kind {
     Thumb,
     Proxy,
+    /// the Electron app's baked edited preview (≤560 px) — read only
+    Preview,
 }
 
 impl Kind {
@@ -23,17 +25,19 @@ impl Kind {
         match self {
             Kind::Thumb => "t|",
             Kind::Proxy => "px|",
+            Kind::Preview => "pv|",
         }
     }
     fn dir(self) -> PathBuf {
         crate::data_dir().join(match self {
             Kind::Thumb => "thumbs",
             Kind::Proxy => "proxies",
+            Kind::Preview => "previews",
         })
     }
     fn long(self) -> u32 {
         match self {
-            Kind::Thumb => THUMB_LONG,
+            Kind::Thumb | Kind::Preview => THUMB_LONG,
             Kind::Proxy => PROXY_LONG,
         }
     }

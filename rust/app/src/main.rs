@@ -9,6 +9,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Rect, Sense, 
 use loader::{Job, Loader};
 use splicer_core::cache::Kind;
 use splicer_core::library::{Item, Library};
+use splicer_core::render::Edits;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -114,7 +115,21 @@ impl App {
     }
 
     /// a texture by key, asking the loader for it if it isn't there yet
-    fn texture(&mut self, key: &str, kind: Kind, src: &str, max_long: u32) -> Option<TextureHandle> {
+    /// texture key for an item: changes with its edits, so an edit re-renders
+    fn item_key(prefix: &str, it: &Item) -> String {
+        let e = it.edits.as_ref().map(|v| format!("{:x}", md5::compute(v.to_string()))).unwrap_or_default();
+        format!("{prefix}:{}:{e}", it.id)
+    }
+
+    fn item_texture(&mut self, prefix: &str, idx: usize, kind: Kind, max_long: u32) -> Option<TextureHandle> {
+        let it = &self.lib.items[idx];
+        let key = Self::item_key(prefix, it);
+        let edits = Edits::from_json(it.edits.as_ref()).map(|e| (e, it.w, it.h));
+        let path = it.path.clone();
+        self.texture_edited(&key, kind, &path, max_long, edits)
+    }
+
+    fn texture_edited(&mut self, key: &str, kind: Kind, src: &str, max_long: u32, edits: Option<(Edits, f64, f64)>) -> Option<TextureHandle> {
         if let Some(t) = self.textures.get(key) {
             let t = t.clone();
             if let Some(pos) = self.tex_order.iter().position(|k| k == key) {
@@ -124,7 +139,7 @@ impl App {
             return Some(t);
         }
         if !self.failed.contains_key(key) {
-            self.loader.request(Job { key: key.to_string(), kind, src: PathBuf::from(src), max_long });
+            self.loader.request(Job { key: key.to_string(), kind, src: PathBuf::from(src), max_long, edits });
         }
         None
     }
@@ -219,10 +234,10 @@ impl App {
 
     fn cell(&mut self, ui: &egui::Ui, rect: Rect, idx: usize, hovered: bool) {
         let it: &Item = &self.lib.items[idx];
-        let (key, path, rating, edited, name) = (format!("t:{}", it.id), it.path.clone(), it.rating, it.is_edited(), it.name.clone());
+        let (key, rating, edited, name) = (Self::item_key("t", it), it.rating, it.is_edited(), it.name.clone());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, if hovered { theme::HOVER } else { theme::SURFACE });
-        let tex = self.texture(&key, Kind::Thumb, &path, GRID_TEX_LONG);
+        let tex = self.item_texture("t", idx, Kind::Thumb, GRID_TEX_LONG);
         let inner = rect.shrink(8.0);
         match tex {
             Some(t) => {
@@ -293,9 +308,11 @@ impl App {
             return;
         }
 
-        let proxy = self.texture(&format!("p:{id}"), Kind::Proxy, &path, 0);
-        let thumb = if proxy.is_none() { self.texture(&format!("t:{id}"), Kind::Thumb, &path, GRID_TEX_LONG) } else { None };
-        let failed = self.failed.get(&format!("p:{id}")).cloned();
+        let _ = (&id, &path);
+        let pkey = Self::item_key("p", &self.lib.items[idx]);
+        let proxy = self.item_texture("p", idx, Kind::Proxy, 0);
+        let thumb = if proxy.is_none() { self.item_texture("t", idx, Kind::Thumb, GRID_TEX_LONG) } else { None };
+        let failed = self.failed.get(&pkey).cloned();
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CANVAS)).show(root, |ui| {
             let area = ui.max_rect();
@@ -345,10 +362,9 @@ impl App {
         // the neighbours' proxies, so ←/→ is instant
         for s in [slot + 1, slot.wrapping_sub(1)] {
             if let Some(&n) = self.visible.get(s) {
-                let it = &self.lib.items[n];
-                let (k, p) = (format!("p:{}", it.id), it.path.clone());
+                let k = Self::item_key("p", &self.lib.items[n]);
                 if !self.textures.contains_key(&k) && !self.loader.is_queued(&k) {
-                    let _ = self.texture(&k, Kind::Proxy, &p, 0);
+                    let _ = self.item_texture("p", n, Kind::Proxy, 0);
                 }
             }
         }
@@ -390,6 +406,9 @@ fn side_item(ui: &mut egui::Ui, label: &str, count: usize, on: bool) -> egui::Re
     } else if resp.hovered() {
         p.rect_filled(rect, 6.0, theme::HOVER);
     }
+    // leave room for the count: cut a long name with an ellipsis
+    let max = ((rect.width() - 56.0) / 7.2).max(4.0) as usize;
+    let label: String = if label.chars().count() > max { label.chars().take(max - 1).chain(std::iter::once('…')).collect() } else { label.to_string() };
     p.text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), if on { theme::TEXT } else { theme::MUTED });
     p.text(rect.right_center() + vec2(-10.0, 0.0), Align2::RIGHT_CENTER, count.to_string(), FontId::monospace(11.0), theme::FAINT);
     resp
