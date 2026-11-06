@@ -112,6 +112,71 @@ pub fn wb_matrix(inc_temp: f64, inc_tint: f64) -> M3 {
     mul3(&xyz_d50_to_srgb, &mul3(&bradford(xy, d50), &srgb_to_xyz_d50))
 }
 
+pub fn temperature_to_incremental(temp: f64) -> f64 {
+    let t = temp.clamp(1500.0, 50000.0);
+    if t >= 2000.0 {
+        let p = (50000.0 / t).min(25.0);
+        let x = (12.0 - (144.0 - 12.0 * if p < 1.0 { 9.0 } else { 10.0 - p }).sqrt()) / 6.0;
+        return (x * 100.0).clamp(-100.0, 100.0);
+    }
+    let (mut lo, mut hi) = (-150.0, -100.0);
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if incremental_to_temperature(mid) < t { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+pub fn tint_to_incremental(tint: f64) -> f64 {
+    let t = tint.clamp(-150.0, 150.0);
+    let u = (150.0 - (22500.0 + 4.0 * TINT_REF * (TINT_REF - t)).sqrt()) / (2.0 * TINT_REF);
+    if u >= 0.0 { 50.0 * ((1.0 + 8.0 * u).sqrt() - 1.0) } else { -50.0 * ((1.0 - 8.0 * u).sqrt() - 1.0) }
+}
+
+/// inverse Robertson: CIE xy → (temperature K, tint)
+pub fn xy_to_temperature_tint(x: f64, y: f64) -> (f64, f64) {
+    let d0 = 1.5 - x + 6.0 * y;
+    let (u, v) = (2.0 * x / d0, 3.0 * y / d0);
+    let (mut last_dt, mut last_du, mut last_dv) = (0.0, 0.0, 0.0);
+    for k in 1..=30 {
+        let (row, prev) = (ROBERTSON[k], ROBERTSON[k - 1]);
+        let len = 1f64.hypot(row[3]);
+        let (mut du, mut dv) = (1.0 / len, row[3] / len);
+        let mut dt = -(u - row[1]) * dv + (v - row[2]) * du;
+        if dt <= 0.0 || k == 30 {
+            if dt > 0.0 {
+                dt = 0.0;
+            }
+            dt = -dt;
+            let f = if k == 1 { 0.0 } else { dt / (last_dt + dt) };
+            let temperature = 1e6 / (prev[0] * f + row[0] * (1.0 - f));
+            let uu = u - (prev[1] * f + row[1] * (1.0 - f));
+            let vv = v - (prev[2] * f + row[2] * (1.0 - f));
+            du = du * (1.0 - f) + last_du * f;
+            dv = dv * (1.0 - f) + last_dv * f;
+            let l = du.hypot(dv);
+            return (temperature, ((uu * du + vv * dv) / l) * TINT_SCALE);
+        }
+        last_dt = dt;
+        last_du = du;
+        last_dv = dv;
+    }
+    (5000.0, TINT_REF)
+}
+
+/// the incremental sliders that make linear-sRGB `rgb` neutral
+pub fn neutralizing_incrementals(rgb: [f64; 3]) -> (f64, f64) {
+    let d50 = temperature_tint_to_xy(5000.0, TINT_REF);
+    let srgb_to_xyz_d50 = mul3(&bradford([0.3127, 0.3290], d50), &SRGB_TO_XYZ_D65);
+    let [x, y, z] = apply3(&srgb_to_xyz_d50, rgb);
+    let s = x + y + z;
+    if s <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (t, n) = xy_to_temperature_tint(x / s, y / s);
+    (temperature_to_incremental(t), tint_to_incremental(n))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

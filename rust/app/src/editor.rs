@@ -38,6 +38,8 @@ pub struct Editor {
     hist: Option<(u64, [[f32; 256]; 3])>,
     exif: Option<splicer_core::exif::Exif>,
     pub crop: Option<crate::crop::CropState>,
+    pub tools: crate::tools::ToolState,
+    pub view_rect: Option<Rect>,
 }
 
 impl Editor {
@@ -52,6 +54,8 @@ impl Editor {
             hist: None,
             exif: splicer_core::exif::read(std::path::Path::new(&it.path)),
             crop: None,
+            tools: crate::tools::ToolState::new(it.w, it.h),
+            view_rect: None,
         }
     }
 
@@ -63,6 +67,8 @@ impl Editor {
             }
             "info" => self.tab = Tab::Info,
             "remove" => self.mode = Mode::Remove,
+            "clone" => self.mode = Mode::Clone,
+            "redeye" => self.mode = Mode::RedEye,
             _ => {}
         }
     }
@@ -85,7 +91,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     {
         let ed = app.editor.as_mut().unwrap();
         let it = &mut app.lib.items[idx];
-        if ed.mode == Mode::Develop {
+        if ed.mode != Mode::Crop {
             if undo {
                 changed |= ed.dev.undo(it);
             }
@@ -109,21 +115,62 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     right_panel(app, root, p, &mut changed);
 
     // ---- workspace: rail, stage, HUD
-    let crop_mode = app.editor.as_ref().unwrap().mode == Mode::Crop;
+    let mode_now = app.editor.as_ref().unwrap().mode;
+    let space = ctx.input(|i| i.key_down(Key::Space));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.canvas)).show(root, |ui| {
         let full = ui.max_rect();
         let rail_w = 64.0;
-        let hud_h = if crop_mode { 76.0 } else { 0.0 };
+        let hud_h = if mode_now == Mode::Develop { 0.0 } else { 76.0 };
         let stage = Rect::from_min_max(pos2(full.left() + rail_w, full.top()), pos2(full.right(), full.bottom() - hud_h));
-        if crop_mode {
+        let hud = Rect::from_min_max(pos2(full.left() + rail_w, full.bottom() - hud_h), full.right_bottom());
+        if mode_now == Mode::Crop {
             changed |= crate::crop::stage(app, ui, stage);
-            let hud = Rect::from_min_max(pos2(full.left() + rail_w, full.bottom() - hud_h), full.right_bottom());
             changed |= crate::crop::hud(app, ui, hud, p);
         } else {
-            stage_view(app, ui, stage, p);
+            let tool = mode_now != Mode::Develop;
+            stage_view(app, ui, stage, p, !tool || space);
+            if let Some(r) = app.editor.as_ref().unwrap().view_rect {
+                let vm = crate::tools::ViewMap::new(r, &app.lib.items[idx]);
+                match mode_now {
+                    Mode::Clone | Mode::Heal | Mode::Remove => changed |= crate::tools::stamp_overlay(app, ui, vm, stage, space),
+                    Mode::RedEye => changed |= crate::tools::redeye_overlay(app, ui, vm, stage, space),
+                    Mode::Wb => changed |= crate::tools::wb_overlay(app, ui, vm, stage),
+                    _ => {}
+                }
+            }
+            if tool && app.editor.as_ref().unwrap().mode != Mode::Develop {
+                changed |= crate::tools::hud(app, ui, hud, p);
+            }
         }
         rail(app, ui, Rect::from_min_size(full.min, vec2(rail_w, full.height())), p);
+        // toast
+        if let Some((msg, at)) = app.editor.as_ref().unwrap().tools.toast.clone() {
+            if at.elapsed().as_secs_f32() < 2.6 {
+                let g = ui.painter().layout_no_wrap(msg, FontId::proportional(13.0), p.text);
+                let r = Rect::from_center_size(pos2(stage.center().x, stage.top() + 30.0), g.size() + vec2(28.0, 16.0));
+                ui.painter().rect(r, 8.0, p.raised, Stroke::new(1.0, p.stroke), StrokeKind::Inside);
+                ui.painter().galley(r.min + vec2(14.0, 8.0), g, p.text);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
     });
+    // the white-balance picker from the Color group's header, and shortcuts
+    let wb_req = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wb-pick"))).unwrap_or(false);
+    let (ks, ke, kw) = ctx.input(|i| (i.key_pressed(Key::S) && !i.modifiers.command, i.key_pressed(Key::E) && !i.modifiers.command, i.key_pressed(Key::W) && !i.modifiers.command));
+    {
+        let ed = app.editor.as_mut().unwrap();
+        if ed.mode != Mode::Crop && !typing {
+            if wb_req || kw {
+                ed.mode = if ed.mode == Mode::Wb { Mode::Develop } else { Mode::Wb };
+            }
+            if ks {
+                ed.mode = if matches!(ed.mode, Mode::Clone | Mode::Heal | Mode::Remove) { Mode::Develop } else { match ed.tools.stamp_mode { "heal" => Mode::Heal, "remove" => Mode::Remove, _ => Mode::Clone } };
+            }
+            if ke {
+                ed.mode = if ed.mode == Mode::RedEye { Mode::Develop } else { Mode::RedEye };
+            }
+        }
+    }
 
     // ---- leaving / navigating
     let mode = app.editor.as_ref().unwrap().mode;
@@ -138,6 +185,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     }
     if enter && mode == Mode::Crop {
         changed |= crate::crop::commit(app);
+    } else if enter && mode != Mode::Develop {
+        app.editor.as_mut().unwrap().mode = Mode::Develop;
     }
     if mode == Mode::Develop && !typing && (left || right) {
         if let Some(slot) = app.visible.iter().position(|&v| v == idx) {
@@ -196,7 +245,7 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
     });
 }
 
-fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal) {
+fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: bool) {
     let idx = app.editor.as_ref().unwrap().idx;
     let ctx = ui.ctx().clone();
     let comparing = app.editor.as_ref().unwrap().comparing;
@@ -204,28 +253,21 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal) {
         let ed = app.editor.as_mut().unwrap();
         ed.dev.texture(&ctx, &app.lib.items[idx])
     };
-    let tex = if comparing {
-        // the original, uncropped and unretouched
-        let it = &app.lib.items[idx];
-        let k = format!("orig:{}", it.id);
-        app.textures.get(&k).cloned().or_else(|| {
-            let mut o = it.clone();
-            o.edits = None;
-            o.id = format!("orig-{}", it.id);
-            let _ = o;
-            None
-        }).or_else(|| original_texture(app, idx)).or(tex)
-    } else {
-        tex
-    };
+    // compare: the original, uncropped and unretouched
+    let tex = if comparing { original_texture(app, idx).or(tex) } else { tex };
     let placeholder = if tex.is_none() { app.textures.get(&App::item_key("t", &app.lib.items[idx])).cloned() } else { None };
     let (failed, busy) = {
         let ed = app.editor.as_ref().unwrap();
         (ed.dev.error.clone(), ed.dev.busy())
     };
-    let resp = ui.interact(area, egui::Id::new("stage"), Sense::click_and_drag());
+    let app_item_w = {
+        let it = &app.lib.items[idx];
+        splicer_core::render::Edits::from_json(it.edits.as_ref()).map_or(it.w, |e| if e.cw > 0.0 { e.cw } else { it.w }) as f32
+    };
+    let resp = ui.interact(area, egui::Id::new("stage"), if can_pan { Sense::click_and_drag() } else { Sense::hover() });
     let fit_key = ui.input(|i| i.key_pressed(Key::Num0) && i.modifiers.command);
     let ed = app.editor.as_mut().unwrap();
+    ed.view_rect = None;
     let v = &mut ed.dev;
     if fit_key {
         v.zoom = 1.0;
@@ -252,19 +294,23 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal) {
     if resp.dragged() {
         v.pan += resp.drag_delta();
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if resp.hovered() {
+    } else if resp.hovered() && can_pan {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if resp.double_clicked() {
+    if resp.double_clicked() && can_pan {
         v.zoom = if v.zoom > 1.01 { 1.0 } else { 1.0 / fit_k };
         v.pan = Vec2::ZERO;
     }
     let k = fit_k * v.zoom;
     let r = Rect::from_center_size(area.center() + v.pan, s * k);
+    ed.view_rect = Some(r);
     ui.painter_at(area).image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    if busy || (k - 1.0).abs() > 0.01 && v.zoom > 1.01 {
+    // zoom as screen px per ORIGINAL px, like the Electron badge
+    let it_w = app_item_w;
+    let real = r.width() / it_w.max(1.0);
+    if busy || v.zoom > 1.01 {
         let note = if busy { "Rendering…" } else { "" };
-        let txt = format!("{note}{}{:.0}%", if busy { "  " } else { "" }, k * 100.0);
+        let txt = if v.zoom > 1.01 { format!("{note}{}{:.0}%", if busy { "  " } else { "" }, real * 100.0) } else { note.to_string() };
         ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, txt, FontId::monospace(11.0), p.faint);
     }
 }
@@ -327,6 +373,12 @@ fn rail(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) {
             } else if cur != Mode::Crop {
                 let ed = app.editor.as_mut().unwrap();
                 ed.mode = if on { Mode::Develop } else { *mode };
+                match *mode {
+                    Mode::Clone => ed.tools.stamp_mode = "clone",
+                    Mode::Heal => ed.tools.stamp_mode = "heal",
+                    Mode::Remove => ed.tools.stamp_mode = "remove",
+                    _ => {}
+                }
             }
         }
         y += 38.0;

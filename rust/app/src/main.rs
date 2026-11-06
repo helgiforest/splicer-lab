@@ -8,6 +8,7 @@ mod develop;
 mod editor;
 mod loader;
 mod theme;
+mod tools;
 mod widgets;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions};

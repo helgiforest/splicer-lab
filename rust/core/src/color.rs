@@ -135,6 +135,26 @@ impl Compiled {
     }
 }
 
+/// White Balance Selector: the temp/tint values that make the sampled input
+/// color (0-255) neutral, in this process version's white-balance model
+pub fn neutralize_white_balance(rgb: [f64; 3], pv: u32) -> (f64, f64) {
+    let lin = rgb.map(|v| srgb_to_linear(v / 255.0));
+    let c100 = |v: f64| v.clamp(-100.0, 100.0);
+    if pv >= 2 {
+        let (t, n) = crate::wb::neutralizing_incrementals(lin);
+        return (c100(t), c100(n));
+    }
+    let (t, n) = (TEMP_STRENGTH, TINT_STRENGTH);
+    let (lr, lg, lb) = (lin[0], lin[1], lin[2]);
+    let (a11, a12, b1) = (t * lr, 0.3 * n * lr + n * lg, lg - lr);
+    let (a21, a22, b2) = (-t * lb, 0.3 * n * lb + n * lg, lg - lb);
+    let det = a11 * a22 - a12 * a21;
+    if det.abs() <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    (c100((b1 * a22 - a12 * b2) / det * 100.0), c100((a11 * b2 - b1 * a21) / det * 100.0))
+}
+
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)

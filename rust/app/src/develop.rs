@@ -19,6 +19,9 @@ const DISPLAY_LONG: u32 = 2400;
 pub struct Base {
     pub img: RgbImage,
     guides: Guides,
+    /// the untouched proxy — what the tools sample (source picking, red
+    /// eye, the white balance eyedropper)
+    proxy: Arc<RgbImage>,
 }
 
 type Slot = Arc<Mutex<Option<Result<Base, String>>>>;
@@ -36,6 +39,7 @@ pub struct Develop {
     redo: Vec<Option<Value>>,
     pub zoom: f32,
     pub pan: egui::Vec2,
+    pub proxy: Option<Arc<RgbImage>>,
 }
 
 /// the edits that shape the base: everything but `adjust`
@@ -44,7 +48,8 @@ fn base_key(it: &Item) -> String {
     if let Value::Object(m) = &mut v {
         m.remove("adjust");
     }
-    format!("{:x}", md5::compute(v.to_string()))
+    // Remove strokes look different per AI mode
+    format!("{:x}|{:?}", md5::compute(v.to_string()), splicer_core::remove::ai_mode())
 }
 
 /// the photo's color settings as the sliders show them: a stored adjust
@@ -75,6 +80,7 @@ impl Develop {
             redo: vec![],
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            proxy: None,
         }
     }
 
@@ -97,6 +103,7 @@ impl Develop {
             if let Some(r) = done {
                 match r {
                     Ok(b) => {
+                        self.proxy = Some(b.proxy.clone());
                         self.base = Some(Arc::new(b));
                         self.shown = None; // recolor
                         self.error = None;
@@ -167,12 +174,12 @@ impl Develop {
 
 fn make_base(path: &str, w: f64, h: f64, edits: Option<&Edits>) -> Result<Base, String> {
     let file = cache::ensure(Kind::Proxy, std::path::Path::new(path))?;
-    let proxy = image::open(&file).map_err(|e| e.to_string())?.to_rgb8();
+    let proxy = Arc::new(image::open(&file).map_err(|e| e.to_string())?.to_rgb8());
     let img = render_base(&proxy, w, h, edits, Some(DISPLAY_LONG));
     let cw = edits.map(|e| if e.cw > 0.0 { e.cw } else { w }).unwrap_or(w);
     let scale = img.width() as f64 / cw;
     let guides = color::compute_guides(&img, img.width() as usize, img.height() as usize, 3, scale, w.hypot(h));
-    Ok(Base { img, guides })
+    Ok(Base { img, guides, proxy })
 }
 
 /// stores the sliders back into the item's edits
