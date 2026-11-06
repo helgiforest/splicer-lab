@@ -13,3 +13,5 @@ kamadak-exif = "0.6"
 jpeg-encoder = "0.7"
 webp = "0.3"
 ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
+ureq = "2"
+sha2 = "0.10"

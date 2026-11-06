@@ -248,7 +248,7 @@ impl CropState {
     }
 
     /// the stored edits for this geometry (null crop → identity)
-    fn write(&self, it: &mut Item) {
+    pub fn write(&self, it: &mut Item) {
         let g = self.g;
         let m = it.edits_mut();
         let num = |v: f64| serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::from(0));

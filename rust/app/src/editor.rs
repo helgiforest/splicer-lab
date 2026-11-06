@@ -157,6 +157,27 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     // the white-balance picker from the Color group's header, and shortcuts
     let wb_req = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wb-pick"))).unwrap_or(false);
     let (ks, ke, kw) = ctx.input(|i| (i.key_pressed(Key::S) && !i.modifiers.command, i.key_pressed(Key::E) && !i.modifiers.command, i.key_pressed(Key::W) && !i.modifiers.command));
+    // [ / ] quarter turns — in the develop view too, not only in crop
+    let turn = ctx.input(|i| if i.modifiers.command { 0.0 } else if i.key_pressed(Key::CloseBracket) { 1.0 } else if i.key_pressed(Key::OpenBracket) { -1.0 } else { 0.0 });
+    if turn != 0.0 && !typing {
+        let ed = app.editor.as_mut().unwrap();
+        match ed.mode {
+            Mode::Crop => {
+                if let Some(c) = ed.crop.as_mut() {
+                    c.rotate90(turn);
+                }
+            }
+            Mode::Develop | Mode::Wb => {
+                let it = &mut app.lib.items[ed.idx];
+                let mut c = crate::crop::CropState::begin(it);
+                c.rotate90(turn);
+                ed.dev.snapshot(it);
+                c.write(it);
+                app.mark_dirty();
+            }
+            _ => {}
+        }
+    }
     {
         let ed = app.editor.as_mut().unwrap();
         if ed.mode != Mode::Crop && !typing {
@@ -241,7 +262,9 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
                     }
                 }
                 let cmp = ghost_icon(ui, "compare", "Hold to compare with the original", false);
-                app.editor.as_mut().unwrap().comparing = cmp.is_pointer_button_down_on();
+                // hold the button, or \ like Lightroom
+                let held = ui.input(|i| i.key_down(egui::Key::Backslash) && i.focused);
+                app.editor.as_mut().unwrap().comparing = cmp.is_pointer_button_down_on() || held;
             });
         });
     });
@@ -304,15 +327,24 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
         v.pan = Vec2::ZERO;
     }
     let k = fit_k * v.zoom;
+    let zoomed = v.zoom > 1.01;
     let r = Rect::from_center_size(area.center() + v.pan, s * k);
     ed.view_rect = Some(r);
-    ui.painter_at(area).image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    // deep zoom: past the display image's own pixels, the full-resolution
+    // render takes over (made in the background, like Electron's tiles)
+    let want_full = !comparing && k * ui.ctx().pixels_per_point() > 1.15;
+    let full = {
+        let ed = app.editor.as_mut().unwrap();
+        ed.dev.full_texture(&ctx, &app.lib.items[idx], want_full)
+    };
+    let shown = if want_full { full.unwrap_or(tex) } else { tex };
+    ui.painter_at(area).image(shown.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     // zoom as screen px per ORIGINAL px, like the Electron badge
     let it_w = app_item_w;
     let real = r.width() / it_w.max(1.0);
-    if busy || v.zoom > 1.01 {
+    if busy || zoomed {
         let note = if busy { "Rendering…" } else { "" };
-        let txt = if v.zoom > 1.01 { format!("{note}{}{:.0}%", if busy { "  " } else { "" }, real * 100.0) } else { note.to_string() };
+        let txt = if zoomed { format!("{note}{}{:.0}%", if busy { "  " } else { "" }, real * 100.0) } else { note.to_string() };
         ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, txt, FontId::monospace(11.0), p.faint);
     }
 }

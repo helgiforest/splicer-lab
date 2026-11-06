@@ -609,7 +609,7 @@ pub fn stamp_overlay(app: &mut App, ui: &mut egui::Ui, vm: ViewMap, stage: Rect,
         changed = true;
     }
     // [ / ] brush size
-    let (grow, shrink) = ui.input(|i| (i.key_pressed(egui::Key::CloseBracket), i.key_pressed(egui::Key::OpenBracket)));
+    let (grow, shrink) = ui.input(|i| (i.key_pressed(egui::Key::CloseBracket) || i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus), i.key_pressed(egui::Key::OpenBracket) || i.key_pressed(egui::Key::Minus)));
     let (mn, mx) = brush_limits(vm.iw, vm.ih);
     if grow {
         ts.brush_radius = (ts.brush_radius * 1.15).round().clamp(mn, mx);
@@ -956,22 +956,58 @@ fn field(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, sel: bool, v: 
 /// "AI fill" — Off / Fast / Max (the Electron aiMode setting)
 fn ai_field(app: &mut App, ui: &mut egui::Ui, p: Pal) -> bool {
     use splicer_core::remove::{ai_mode, set_ai_mode, AiMode};
+    use splicer_core::neural::{self, Download};
     let cur = ai_mode();
+    let mut changed = false;
+    // LaMa arriving: its fills replace MI-GAN's
+    if let Some(res) = neural::take_download_result() {
+        let msg = match res {
+            Ok(()) => {
+                changed = true;
+                if ai_mode() == AiMode::Max {
+                    std::thread::spawn(|| neural::warm(neural::Engine::Lama));
+                }
+                "LaMa downloaded — Max quality is on".to_string()
+            }
+            Err(e) => format!("Couldn't download LaMa ({e}) — using Fast until it's in. Click Max to retry."),
+        };
+        if let Some(ed) = app.editor.as_mut() {
+            ed.tools.toast = Some((msg, std::time::Instant::now()));
+        }
+    }
+    let dl = neural::download_state();
+    let lama = neural::lama_available();
+    if matches!(dl, Download::Running(_)) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
     let (r, _) = ui.allocate_exact_size(vec2(64.0, 40.0), Sense::hover());
     ui.painter().text(r.left_center() + vec2(6.0, -6.0), Align2::LEFT_CENTER, "✦ AI fill", FontId::proportional(13.0), p.text);
-    let sub = match cur { AiMode::Max => if splicer_core::neural::lama_available() { "LaMa" } else { "MI-GAN" }, AiMode::Fast => "MI-GAN", AiMode::Off => "plain fill" };
+    let sub = match (&dl, cur) {
+        (Download::Running(pct), _) => format!("LaMa {pct}%"),
+        (_, AiMode::Max) => (if lama { "LaMa" } else { "MI-GAN" }).to_string(),
+        (_, AiMode::Fast) => "MI-GAN".into(),
+        _ => "plain fill".into(),
+    };
     ui.painter().text(r.left_center() + vec2(20.0, 9.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.5), p.muted);
     let (seg, _) = ui.allocate_exact_size(vec2(150.0, 38.0), Sense::hover());
     ui.painter().rect_filled(seg, 10.0, if p.dark { Color32::from_black_alpha(71) } else { Color32::from_rgba_unmultiplied(18, 20, 26, 15) });
-    let mut changed = false;
+    let lama_mb = (neural::LAMA_BYTES as f64 / 1048576.0).round();
     for (i, (m, label, tip)) in [(AiMode::Off, "Off", "No AI — content-aware fill only"), (AiMode::Fast, "Fast", "MI-GAN — quick neural fill, included"), (AiMode::Max, "Max", "LaMa for big objects — best structure, slower")].iter().enumerate() {
         let br = Rect::from_min_size(seg.min + vec2(3.0 + i as f32 * 48.0, 3.0), vec2(48.0, 32.0));
-        let resp = ui.interact(br, egui::Id::new(("ai", i)), Sense::click()).on_hover_text(*tip);
+        let needs_dl = *m == AiMode::Max && !lama;
+        let tip = if needs_dl { format!("{tip} · downloads {lama_mb} MB once") } else { tip.to_string() };
+        let resp = ui.interact(br, egui::Id::new(("ai", i)), Sense::click()).on_hover_text(tip);
         let on = cur == *m;
         if on {
             ui.painter().rect_filled(br, 7.0, p.seg_on);
         }
-        ui.painter().text(br.center(), Align2::CENTER_CENTER, *label, FontId::proportional(12.0), if on { p.text } else { p.muted });
+        let label = if needs_dl && dl == Download::Idle { format!("{label} ↓") } else { label.to_string() };
+        ui.painter().text(br.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if on { p.text } else { p.muted });
+        // "Max" without LaMa: the click is the go-ahead for its download
+        // (MI-GAN covers every hole until it's in); clicking it again retries
+        if resp.clicked() && needs_dl {
+            neural::download_lama();
+        }
         if resp.clicked() && !on {
             set_ai_mode(*m);
             let key = match m { AiMode::Off => "off", AiMode::Fast => "fast", AiMode::Max => "max" };

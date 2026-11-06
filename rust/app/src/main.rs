@@ -32,7 +32,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Splicer Lab")
             .with_inner_size([1440.0, 920.0])
-            .with_min_inner_size([900.0, 560.0]),
+            .with_min_inner_size([900.0, 560.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../build/icon.png")).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native("Splicer Lab", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -529,6 +530,9 @@ impl App {
                 self.editor.as_mut().unwrap().dev.snapshot(&self.lib.items[idx]);
                 develop::set_adjust(&mut self.lib.items[idx], &a);
                 self.mark_dirty();
+            }
+            if let Some(z) = std::env::var("SPLICER_SHOT_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()) {
+                self.editor.as_mut().unwrap().dev.zoom = z;
             }
             if std::env::var("SPLICER_SHOT_MODE").as_deref() == Ok("export") {
                 self.export_dialog = Some(export_ui::Dialog::new(export_ui::items_for(self, &[idx])));

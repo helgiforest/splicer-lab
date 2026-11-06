@@ -34,6 +34,8 @@ fn model_dirs() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             v.push(d.join("models"));
+            // Splicer Lab.app/Contents/Resources/models
+            v.push(d.join("../Resources/models"));
         }
     }
     v
@@ -256,4 +258,85 @@ fn lama_square(rgb: &[u8], hole: &[u8], w: usize, h: usize) -> Result<Vec<u8>, S
         }
     }
     Ok(result)
+}
+
+// ---------------------------------------------------------------- download
+
+/// electron/main.cjs's LAMA_MODEL: pinned upstream revision, size and hash
+const LAMA_URL: &str = "https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx";
+pub const LAMA_BYTES: u64 = 208_044_816;
+const LAMA_SHA256: &str = "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Download {
+    Idle,
+    Running(u32),
+    Done(Result<(), String>),
+}
+
+static DL: Mutex<Download> = Mutex::new(Download::Idle);
+
+pub fn download_state() -> Download {
+    DL.lock().map(|d| d.clone()).unwrap_or(Download::Idle)
+}
+/// takes a finished result (Done → Idle)
+pub fn take_download_result() -> Option<Result<(), String>> {
+    let mut d = DL.lock().ok()?;
+    if let Download::Done(r) = &*d {
+        let r = r.clone();
+        *d = Download::Idle;
+        return Some(r);
+    }
+    None
+}
+
+/// `downloadLama`: into data_dir/models via .part, SHA-256 checked, in the
+/// background; progress in `download_state()`
+pub fn download_lama() {
+    {
+        let mut d = DL.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*d, Download::Running(_)) || lama_available() {
+            return;
+        }
+        *d = Download::Running(0);
+    }
+    std::thread::spawn(|| {
+        let r = fetch_lama();
+        *DL.lock().unwrap_or_else(|e| e.into_inner()) = Download::Done(r);
+    });
+}
+
+pub fn fetch_lama() -> Result<(), String> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    let dest = crate::data_dir().join("models").join("lama_fp32.onnx");
+    let tmp = dest.with_extension("onnx.part");
+    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+    let resp = ureq::get(LAMA_URL).call().map_err(|e| e.to_string())?;
+    let mut body = resp.into_reader();
+    let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut hash = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got: u64 = 0;
+    loop {
+        let n = body.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        got += n as u64;
+        if let Ok(mut d) = DL.lock() {
+            *d = Download::Running(((got * 100) / LAMA_BYTES).min(100) as u32);
+        }
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != LAMA_BYTES || hex != LAMA_SHA256 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("the downloaded model failed its checksum".into());
+    }
+    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    Ok(())
 }

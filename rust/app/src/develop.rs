@@ -40,6 +40,23 @@ pub struct Develop {
     pub zoom: f32,
     pub pan: egui::Vec2,
     pub proxy: Option<Arc<RgbImage>>,
+    /// deep zoom: the same render from the original (long edge ≤ FULL_LONG),
+    /// colored in the background once the sliders rest
+    full: FullRes,
+}
+
+/// the deep-zoom texture's long-edge cap (GPU texture limits, memory)
+const FULL_LONG: u32 = 8192;
+
+#[derive(Default)]
+struct FullRes {
+    key: String,
+    job: Option<Slot>,
+    base: Option<Arc<Base>>,
+    color_job: Option<Arc<Mutex<Option<(Adjust, RgbImage)>>>>,
+    tex: Option<TextureHandle>,
+    shown: Option<Adjust>,
+    seen: Option<(Adjust, std::time::Instant)>,
 }
 
 /// the edits that shape the base: everything but `adjust`
@@ -49,7 +66,7 @@ fn base_key(it: &Item) -> String {
         m.remove("adjust");
     }
     // Remove strokes look different per AI mode
-    format!("{:x}|{:?}", md5::compute(v.to_string()), splicer_core::remove::ai_mode())
+    format!("{:x}|{:?}|{}", md5::compute(v.to_string()), splicer_core::remove::ai_mode(), splicer_core::neural::lama_available())
 }
 
 /// the photo's color settings as the sliders show them: a stored adjust
@@ -81,7 +98,82 @@ impl Develop {
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             proxy: None,
+            full: FullRes::default(),
         }
+    }
+
+    /// the full-resolution texture for deep zoom, when it's current; asks
+    /// for it to be made otherwise (`want` = the view needs more pixels
+    /// than the display image has)
+    pub fn full_texture(&mut self, ctx: &egui::Context, it: &Item, want: bool) -> Option<TextureHandle> {
+        let f = &mut self.full;
+        let key = base_key(it);
+        if !want && f.key != key {
+            return None;
+        }
+        if f.key != key {
+            f.key = key;
+            f.base = None;
+            f.shown = None;
+            f.color_job = None;
+            let slot: Slot = Arc::new(Mutex::new(None));
+            f.job = Some(slot.clone());
+            let (path, w, h, edits, ctx2) = (it.path.clone(), it.w, it.h, Edits::from_json(it.edits.as_ref()), ctx.clone());
+            std::thread::spawn(move || {
+                let r = (|| {
+                    let orig = cache::decode_oriented(std::path::Path::new(&path))?.to_rgb8();
+                    let (ow, oh) = (orig.width() as f64, orig.height() as f64);
+                    let _ = (w, h);
+                    let img = render_base(&orig, ow, oh, edits.as_ref(), Some(FULL_LONG));
+                    let cw = edits.as_ref().map(|e| if e.cw > 0.0 { e.cw } else { ow }).unwrap_or(ow);
+                    let guides = color::compute_guides(&img, img.width() as usize, img.height() as usize, 3, img.width() as f64 / cw, ow.hypot(oh));
+                    Ok(Base { img, guides, proxy: Arc::new(RgbImage::new(1, 1)) })
+                })();
+                *slot.lock().unwrap() = Some(r);
+                ctx2.request_repaint();
+            });
+        }
+        if let Some(r) = f.job.as_ref().and_then(|s| s.lock().unwrap().take()) {
+            f.job = None;
+            f.base = r.ok().map(Arc::new);
+        }
+        let adjust = adjust_of(it);
+        // a finished coloring lands as the texture
+        if let Some(done) = f.color_job.as_ref().and_then(|j| j.lock().unwrap().take()) {
+            f.color_job = None;
+            let (a, img) = done;
+            let ci = ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+            let opts = TextureOptions { magnification: egui::TextureFilter::Linear, minification: egui::TextureFilter::Linear, mipmap_mode: Some(egui::TextureFilter::Linear), ..Default::default() };
+            match &mut f.tex {
+                Some(t) if t.size() == ci.size => t.set(ci, opts),
+                _ => f.tex = Some(ctx.load_texture("develop-full", ci, opts)),
+            }
+            f.shown = Some(a);
+        }
+        // recolor once the sliders have rested a moment
+        if f.seen.as_ref().map(|s| &s.0) != Some(&adjust) {
+            f.seen = Some((adjust.clone(), std::time::Instant::now()));
+        }
+        let rested = f.seen.as_ref().is_some_and(|s| s.1.elapsed().as_millis() > 180);
+        if want && f.color_job.is_none() && f.shown.as_ref() != Some(&adjust) {
+            if let Some(base) = f.base.clone() {
+                if rested {
+                    let job = Arc::new(Mutex::new(None));
+                    f.color_job = Some(job.clone());
+                    let (a, ctx2) = (adjust.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        let mut img = base.img.clone();
+                        let (w, h) = (img.width() as usize, img.height() as usize);
+                        color::apply_with(&mut img, w, h, 3, &a, Some(&base.guides));
+                        *job.lock().unwrap() = Some((a, img));
+                        ctx2.request_repaint();
+                    });
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        (f.shown.as_ref() == Some(&adjust)).then(|| f.tex.clone()).flatten()
     }
 
     /// the texture to show (None while the base is being made)
