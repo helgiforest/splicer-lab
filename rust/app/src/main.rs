@@ -73,6 +73,20 @@ impl App {
             Ok(l) => (l, None),
             Err(e) => (Library::default(), Some(e)),
         };
+        // AI fill: the Electron app's own setting; the networks load in the
+        // background (LaMa takes ~15 s), so the first Remove stroke on screen
+        // doesn't pay for it
+        use splicer_core::remove::{set_ai_mode, AiMode};
+        let mode = AiMode::from_setting(lib.settings.get("aiMode").and_then(|v| v.as_str()));
+        set_ai_mode(mode);
+        if mode != AiMode::Off {
+            std::thread::spawn(move || {
+                splicer_core::neural::warm(splicer_core::neural::Engine::Migan);
+                if mode == AiMode::Max {
+                    splicer_core::neural::warm(splicer_core::neural::Engine::Lama);
+                }
+            });
+        }
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6);
         let mut app = App {
             lib,
@@ -382,7 +396,7 @@ impl App {
         }
         let shot = self.shot.as_mut().unwrap();
         let t = shot.started.elapsed().as_secs_f32();
-        if t > 6.0 && !shot.requested {
+        if t > std::env::var("SPLICER_SHOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0) && !shot.requested {
             shot.requested = true;
             let path = shot.path.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {

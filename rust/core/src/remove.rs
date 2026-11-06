@@ -4,8 +4,8 @@
 //! (f32 storage, f64 arithmetic), rounding and random sequences follow the
 //! JS exactly, so a stroke fills identically in both apps. See the JS
 //! module for why each step is the way it is.
-//! The neural engines (MI-GAN / LaMa) are not ported yet: every fill here is
-//! the PatchMatch one ("AI fill: Off").
+//! With AI fill on (set_ai_mode), the PatchMatch-filled crop goes through a
+//! network (neural.rs) and the texture transfer rebuilds its detail.
 
 use crate::jsnum::{clamped_u8, imul, kth_smallest, robust_sigma, round, seed_of, Rng};
 
@@ -32,6 +32,52 @@ const TT_BOOST_UNTIL: f64 = 0.9;
 const TT_BOOST_MAX: f64 = 1.6;
 const TT_DISPS: usize = 12;
 const OWN_PENALTY: f64 = 2.0;
+const LAMA_HOLE_FRACTION: f64 = 0.002;
+
+/// the user's "AI fill" choice — the Electron app's settings.aiMode
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AiMode {
+    Off,
+    Fast,
+    Max,
+}
+static AI_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_ai_mode(m: AiMode) {
+    AI_MODE.store(m as u8, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn ai_mode() -> AiMode {
+    match AI_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => AiMode::Fast,
+        2 => AiMode::Max,
+        _ => AiMode::Off,
+    }
+}
+impl AiMode {
+    pub fn from_setting(v: Option<&str>) -> AiMode {
+        match v {
+            Some("fast") => AiMode::Fast,
+            Some("max") => AiMode::Max,
+            _ => AiMode::Off,
+        }
+    }
+}
+fn engine_for(hole_px: usize, buffer_px: usize) -> Option<crate::neural::Engine> {
+    use crate::neural::{lama_available, migan_available, Engine};
+    let e = match ai_mode() {
+        AiMode::Off => return None,
+        AiMode::Fast => Engine::Migan,
+        AiMode::Max if lama_available() && hole_px as f64 / buffer_px as f64 > LAMA_HOLE_FRACTION => Engine::Lama,
+        AiMode::Max => Engine::Migan,
+    };
+    (e == Engine::Lama || migan_available()).then_some(e)
+}
+
+/// the network's blur scale, in buffer px (its 512² cells)
+fn net_sigma(hole_w: f64, hole_h: f64, w: usize, h: usize, s: f64) -> f64 {
+    let side = (w.max(h) as f64).min(round(hole_w.max(hole_h) * s * 1.3) + 32.0);
+    let per_cell = side.max(1.0) / 512.0 / s;
+    4f64.min(1.5f64.max(1.1 * per_cell))
+}
 
 // ------------------------------------------------------------------ PatchMatch
 
@@ -1137,16 +1183,25 @@ pub fn remove_fill(buf: &[u8], width: usize, height: usize, channels: usize, hol
     let w = (round(fw as f64 * s) as usize).max(1);
     let h = (round(fh as f64 * s) as usize).max(1);
     let (img, hole) = fill_crop(buf, width, channels, hole_keys, (cx0, cy0, cx1, cy1), s, w, h);
-    let filled = inpaint(img, w, h, hole, seed_of(&key));
+    let filled = inpaint(img, w, h, hole.clone(), seed_of(&key));
     let pm: Vec<u8> = filled.iter().map(|&v| clamped_u8(v as f64)).collect();
+    // the network gets the PatchMatch-filled crop (see the JS for why)
+    let nn = engine_for(hole_keys.len(), width * height).and_then(|e| crate::neural::inpaint(&pm, &hole, w, h, e).ok());
+    let src = nn.as_deref().unwrap_or(&pm);
 
     let mut base = vec![0f32; hole_keys.len() * 3];
     for (idx, &k) in hole_keys.iter().enumerate() {
         let (x, y) = ((k % width) as f64, (k / width) as f64);
-        let px = sample_bilinear(&pm, w, h, (x - cx0 as f64 + 0.5) * s - 0.5, (y - cy0 as f64 + 0.5) * s - 0.5);
+        let px = sample_bilinear(src, w, h, (x - cx0 as f64 + 0.5) * s - 0.5, (y - cy0 as f64 + 0.5) * s - 0.5);
         base[idx * 3..idx * 3 + 3].copy_from_slice(&px);
     }
-    let sigma = if s < 0.9 { 4f64.min(1.5f64.max(1.1 / s)) } else { 0.0 };
+    let sigma = if nn.is_some() {
+        net_sigma((x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64, w, h, s)
+    } else if s < 0.9 {
+        4f64.min(1.5f64.max(1.1 / s))
+    } else {
+        0.0
+    };
     let done = texture_fill(buf, width, height, channels, hole_keys, &base, &key, if sigma != 0.0 { sigma } else { 1.5 }, band, sigma != 0.0)
         .unwrap_or(Fill { rgb: base.clone(), alpha: None });
     (0..hole_keys.len())

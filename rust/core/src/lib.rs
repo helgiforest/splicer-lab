@@ -8,6 +8,7 @@ pub mod jsnum;
 pub mod remove;
 pub mod stamp;
 pub mod library;
+pub mod neural;
 pub mod render;
 pub mod wb;
 

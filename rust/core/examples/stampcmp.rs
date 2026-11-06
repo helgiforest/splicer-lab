@@ -26,6 +26,7 @@ fn main() {
     std::fs::write(format!("{}_stamp.json", a[2]), serde_json::to_string(&js).unwrap()).unwrap();
     img.save(format!("{}_in.png", a[2])).unwrap();
     let (w, h) = (img.width() as usize, img.height() as usize);
+    splicer_core::remove::set_ai_mode(splicer_core::remove::AiMode::from_setting(std::env::var("AI").ok().as_deref()));
     let t0 = std::time::Instant::now();
     apply(&mut img, w, h, 3, &strokes);
     println!("{} strokes, {} ms", strokes.len(), t0.elapsed().as_millis());
