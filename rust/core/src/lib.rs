@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod color;
 pub mod exif;
+pub mod export;
 pub mod jsnum;
 pub mod remove;
 pub mod stamp;

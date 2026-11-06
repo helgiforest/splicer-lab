@@ -80,7 +80,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     let idx = app.editor.as_ref().unwrap().idx;
 
     // ---- keys
-    let typing = ctx.memory(|m| m.focused().is_some());
+    let typing = ctx.memory(|m| m.focused().is_some()) || app.export_dialog.is_some();
     let (esc, left, right, undo, redo, rate, enter) = ctx.input(|i| {
         let cmd = i.modifiers.command;
         let z = i.key_pressed(Key::Z);
@@ -222,7 +222,9 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
             ui.label(egui::RichText::new(&it.name).size(14.0).color(p.text).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                widgets::primary_button(ui, Some("export"), "Export");
+                if widgets::primary_button(ui, Some("export"), "Export").clicked() {
+                    app.export_dialog = Some(crate::export_ui::Dialog::new(crate::export_ui::items_for(app, &[idx])));
+                }
                 ui.add_space(8.0);
                 let dark = p.dark;
                 if ghost_icon(ui, if dark { "sun" } else { "moon" }, "Toggle theme", false).clicked() {

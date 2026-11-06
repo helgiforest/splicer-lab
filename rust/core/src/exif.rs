@@ -46,3 +46,14 @@ pub fn read(path: &std::path::Path) -> Option<Exif> {
         }),
     })
 }
+
+/// the fields an export keeps with "Keep EXIF" (Make, Model, LensModel,
+/// DateTimeOriginal — the Electron exifMetaFor set)
+pub fn read_raw(path: &std::path::Path) -> Option<Vec<exif::Field>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut r = std::io::BufReader::new(file);
+    let ex = exif::Reader::new().read_from_container(&mut r).ok()?;
+    use exif::{In, Tag};
+    let fields: Vec<exif::Field> = [Tag::Make, Tag::Model, Tag::LensModel, Tag::DateTimeOriginal].iter().filter_map(|t| ex.get_field(*t, In::PRIMARY).cloned()).collect();
+    (!fields.is_empty()).then_some(fields)
+}

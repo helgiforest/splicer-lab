@@ -6,6 +6,7 @@
 mod crop;
 mod develop;
 mod editor;
+mod export_ui;
 mod loader;
 mod theme;
 mod tools;
@@ -62,6 +63,9 @@ pub struct App {
     dirty: Option<std::time::Instant>,
     pub save_error: Option<String>,
     shot: Option<Shot>,
+    pub export_dialog: Option<export_ui::Dialog>,
+    pub export_progress: Option<std::sync::Arc<std::sync::Mutex<export_ui::Progress>>>,
+    pub export_done_at: Option<std::time::Instant>,
 }
 
 /// SPLICER_SHOT=out.png [SPLICER_SHOT_OPEN=n] [SPLICER_SHOT_AT=secs]
@@ -117,6 +121,9 @@ impl App {
             thumb,
             dirty: None,
             save_error: None,
+            export_dialog: None,
+            export_progress: None,
+            export_done_at: None,
             shot: std::env::var("SPLICER_SHOT").ok().map(|path| Shot {
                 path,
                 open: std::env::var("SPLICER_SHOT_OPEN").ok().and_then(|v| v.parse().ok()),
@@ -262,7 +269,11 @@ impl App {
                         self.toggle_theme(&ctx);
                     }
                     if !self.selected.is_empty() {
-                        ghost_icon(ui, "export", &format!("Export {} selected photos", self.selected.len()), false);
+                        if ghost_icon(ui, "export", &format!("Export {} selected photos", self.selected.len()), false).clicked() {
+                            let mut idxs: Vec<usize> = self.selected.iter().copied().collect();
+                            idxs.sort();
+                            self.export_dialog = Some(export_ui::Dialog::new(export_ui::items_for(self, &idxs)));
+                        }
                         if ghost_icon(ui, "reset", "Reset all edits on the selected photos", false).clicked() {
                             for &i in &self.selected {
                                 self.lib.items[i].edits = None;
@@ -473,6 +484,9 @@ impl App {
                 develop::set_adjust(&mut self.lib.items[idx], &a);
                 self.mark_dirty();
             }
+            if std::env::var("SPLICER_SHOT_MODE").as_deref() == Ok("export") {
+                self.export_dialog = Some(export_ui::Dialog::new(export_ui::items_for(self, &[idx])));
+            }
             if let Ok(m) = std::env::var("SPLICER_SHOT_MODE") {
                 if let Some(ed) = self.editor.as_mut() {
                     ed.debug_mode(&m, &self.lib.items[idx]);
@@ -592,13 +606,17 @@ impl eframe::App for App {
         }
         if self.editor.is_some() {
             editor::show(self, root);
+            export_ui::show(self, &ctx);
+            export_ui::progress(self, &ctx);
             return;
         }
         let p = pal(root);
         self.topbar(root);
         self.sidebar(root);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::same(18))).show(root, |ui| self.grid(ui));
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        export_ui::show(self, &ctx);
+        export_ui::progress(self, &ctx);
+        if ctx.input(|i| i.key_pressed(Key::Enter)) && self.export_dialog.is_none() {
             if let Some(c) = self.cursor {
                 self.open_editor(c);
             }
