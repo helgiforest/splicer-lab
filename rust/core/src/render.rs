@@ -156,3 +156,26 @@ fn sample(raw: &[u8], w: usize, h: usize, fx: f64, fy: f64, footprint: f64) -> [
         (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8
     })
 }
+
+/// just the retouching (strokes, red eye) on `src` — the photo at any
+/// scale, in the original's frame — or None when there's none
+pub fn retouch(src: &RgbImage, orig_w: f64, edits: Option<&Edits>) -> Option<RgbImage> {
+    let e = edits.filter(|e| e.has_retouch())?;
+    let s0 = src.width() as f64 / orig_w;
+    let mut b = src.clone();
+    let (w, h) = (b.width() as usize, b.height() as usize);
+    if let Some(st) = e.strokes() {
+        let scaled: Vec<_> = st.iter().map(|s| s.scaled(s0)).collect();
+        crate::stamp::apply(&mut b, w, h, 3, &scaled);
+    }
+    if let Some(r) = &e.redeye {
+        crate::stamp::apply_red_eye(&mut b, w, h, 3, r, s0);
+    }
+    Some(b)
+}
+
+/// rotate + crop (+ the max_dim cap) of an already retouched image, no color
+pub fn geometry(retouched: &RgbImage, orig_w: f64, orig_h: f64, edits: Option<&Edits>, max_dim: Option<u32>) -> RgbImage {
+    let bare = edits.map(|e| Edits { stamp: None, heal: None, redeye: None, ..e.clone() });
+    render_inner(retouched, orig_w, orig_h, bare.as_ref(), max_dim, false)
+}

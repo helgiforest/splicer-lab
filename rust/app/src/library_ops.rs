@@ -194,7 +194,14 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
                 ui.label(RichText::new(&msg).size(13.0).color(p.text));
                 if app.undo_remove.is_some() {
                     ui.add_space(8.0);
-                    if ui.add(egui::Label::new(RichText::new("Undo").size(13.0).strong().color(p.accent)).sense(Sense::click())).clicked() {
+                    // .toast-act: 13px 600, uppercase, letter-spacing .05em
+                    let g = crate::widgets::spaced(ui, "UNDO", crate::theme::font(13.0, crate::theme::W_SEMIBOLD), p.accent, 0.65);
+                    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::click());
+                    ui.painter().galley(r.min, g, p.accent);
+                    if resp.hovered() {
+                        ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.accent));
+                    }
+                    if resp.clicked() {
                         undo = true;
                     }
                 }
@@ -217,7 +224,14 @@ pub fn drop_hint(ctx: &egui::Context) {
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
     painter.rect_filled(r, 14.0, p.bg.gamma_multiply(0.85));
     painter.rect_stroke(r, 14.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-    painter.text(r.center(), egui::Align2::CENTER_CENTER, "Drop photos or folders to import", FontId::proportional(17.0), p.text);
+    painter.text(r.center(), egui::Align2::CENTER_CENTER, "Drop photos or folders to import", crate::theme::font(17.0, crate::theme::W_SEMIBOLD), p.text);
+}
+
+/// .cm-title: 10px, letter-spacing .1em, uppercase, faint
+fn cm_title(ui: &mut egui::Ui, t: &str, p: crate::theme::Pal) {
+    let g = crate::widgets::spaced(ui, &t.to_uppercase(), FontId::proportional(10.0), p.faint, 1.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y + 10.0), Sense::hover());
+    ui.painter().galley(r.min + vec2(10.0, 6.0), g, p.faint);
 }
 
 /// the right-click menu
@@ -240,7 +254,7 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.painter().text(r.left_top() + vec2(10.0, 7.0), egui::Align2::LEFT_TOP, name, FontId::proportional(13.0), if danger { p.danger } else { p.text });
                 if !sub.is_empty() {
-                    ui.painter().text(r.left_bottom() + vec2(10.0, -6.0), egui::Align2::LEFT_BOTTOM, sub, FontId::proportional(11.0), p.muted);
+                    ui.painter().text(r.left_bottom() + vec2(10.0, -6.0), egui::Align2::LEFT_BOTTOM, sub, FontId::monospace(10.5), p.faint);
                 }
                 resp.clicked()
             };
@@ -260,7 +274,7 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
                     }
                 }
                 Ctx::Folder(label) => {
-                    ui.label(RichText::new(label.rsplit('/').next().unwrap_or(label)).size(11.0).color(p.faint));
+                    cm_title(ui, label.rsplit('/').next().unwrap_or(label), p);
                     if item(ui, "Remove folder from library", "files stay on disk", true) {
                         let l = label.clone();
                         remove_folder(app, &l);
@@ -268,7 +282,7 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
                     }
                 }
                 Ctx::Export(ids) => {
-                    ui.label(RichText::new(if ids.len() > 1 { format!("Export {} photos", ids.len()) } else { "Export photo".into() }).size(11.0).color(p.faint));
+                    cm_title(ui, &if ids.len() > 1 { format!("Export {} photos", ids.len()) } else { "Export photo".into() }, p);
                     for (pi, pr) in presets.iter().enumerate() {
                         let sub = format!("≤{} MB · {} · {}% → {}", pr.get("targetMB").and_then(|v| v.as_f64()).unwrap_or(2.0), pr.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg").to_uppercase(), pr.get("scale").and_then(|v| v.as_u64()).unwrap_or(100), pr.get("dir").and_then(|v| v.as_str()).unwrap_or("").rsplit('/').next().unwrap_or(""));
                         let top = ui.cursor().top();

@@ -118,7 +118,7 @@ fn seg(ui: &mut egui::Ui, options: &[(&str, bool)], p: Pal) -> Option<usize> {
         if *on {
             ui.painter().rect_filled(br, 6.0, p.seg_on);
         }
-        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, *label, FontId::proportional(12.5), if *on { p.text } else { p.muted });
+        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, *label, crate::theme::font(12.5, if *on { crate::theme::W_SEMIBOLD } else { 400 }), if *on { p.text } else { p.muted });
         if resp.clicked() {
             out = Some(i);
         }
@@ -164,7 +164,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let presets: Vec<Value> = app.lib.settings.get("exportPresets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let modal = egui::Modal::new(egui::Id::new("export-dialog")).frame(egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.stroke)).corner_radius(14.0).inner_margin(egui::Margin::same(22))).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(RichText::new("Export").size(17.0).strong().color(p.text));
+        ui.label(RichText::new("Export").size(16.0).family(crate::theme::family(crate::theme::W_SEMIBOLD)).color(p.text));
         ui.label(RichText::new(if single { d.items[0].name.clone() } else { format!("{} photos selected", d.items.len()) }).size(12.5).color(p.muted));
         ui.add_space(14.0);
         let label = |ui: &mut egui::Ui, t: &str| {
@@ -179,7 +179,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let sub = format!("≤{} MB · {} · {}% → {}", pr.get("targetMB").and_then(|v| v.as_f64()).unwrap_or(2.0), pr.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg").to_uppercase(), pr.get("scale").and_then(|v| v.as_u64()).unwrap_or(100), dir.rsplit('/').next().unwrap_or(dir));
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                 ui.painter().rect(r, 8.0, if resp.hovered() { p.hover } else { p.raised }, Stroke::new(1.0, p.stroke), egui::StrokeKind::Inside);
-                ui.painter().text(r.left_top() + vec2(12.0, 8.0), egui::Align2::LEFT_TOP, name, FontId::proportional(13.0), p.text);
+                ui.painter().text(r.left_top() + vec2(12.0, 8.0), egui::Align2::LEFT_TOP, name, crate::theme::font(13.0, crate::theme::W_MEDIUM), p.text);
                 ui.painter().text(r.left_bottom() + vec2(12.0, -8.0), egui::Align2::LEFT_BOTTOM, sub, FontId::proportional(11.0), p.muted);
                 if resp.clicked() {
                     let o = preset_opts(pr);

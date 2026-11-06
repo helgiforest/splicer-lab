@@ -800,7 +800,7 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     let ico = Rect::from_min_size(chip.min + vec2(8.0, 6.0), vec2(28.0, 28.0));
     ui.painter().rect_filled(ico, 8.0, p.accent_soft);
     paint_icon(ui, icon, Rect::from_center_size(ico.center(), vec2(16.0, 16.0)), p.accent_text);
-    ui.painter().text(pos2(ico.right() + 9.0, chip.center().y - if stamp { 5.0 } else { 0.0 }), Align2::LEFT_CENTER, name, FontId::proportional(13.5), p.text);
+    ui.painter().text(pos2(ico.right() + 9.0, chip.center().y - if stamp { 5.0 } else { 0.0 }), Align2::LEFT_CENTER, name, crate::theme::font(13.0, crate::theme::W_650), p.text);
     let key_h = ui.input(|i| i.key_pressed(egui::Key::H) && !i.modifiers.command);
     if stamp {
         let modes = [Mode::Clone, Mode::Heal, Mode::Remove];
@@ -847,8 +847,8 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
             let remove_mode = sel_stroke.as_ref().map_or(mode == Mode::Remove, |s| s.mode.as_deref() == Some("remove"));
             if remove_mode {
                 let (r, _) = ui.allocate_exact_size(vec2(80.0, 40.0), Sense::hover());
-                ui.painter().text(r.left_center() + vec2(10.0, -6.0), Align2::LEFT_CENTER, "Edge", FontId::proportional(13.0), p.text);
-                ui.painter().text(r.left_center() + vec2(10.0, 9.0), Align2::LEFT_CENTER, "Auto", FontId::proportional(10.5), p.muted);
+                ui.painter().text(r.left_center() + vec2(10.0, -6.0), Align2::LEFT_CENTER, "Edge", crate::theme::font(13.0, crate::theme::W_650), p.text);
+                ui.painter().text(r.left_center() + vec2(10.0, 9.0), Align2::LEFT_CENTER, "Auto", crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
             } else {
                 let mut f = sel_stroke.as_ref().and_then(|s| s.feather).unwrap_or(ts.feather) * 100.0;
                 let r = field(ui, "Feather", &format!("{}", f.round() as i64), "%", sel.is_some(), &mut f, 0.0, 80.0, 0.0, p);
@@ -913,13 +913,13 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
         }
         _ => {
             let (r, _) = ui.allocate_exact_size(vec2(160.0, 40.0), Sense::hover());
-            ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, "Click something neutral", FontId::proportional(12.5), p.muted);
+            ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, "Click something neutral", crate::theme::font(12.5, crate::theme::W_550), p.muted);
         }
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(88.0, 40.0), Sense::click());
         ui.painter().rect_filled(r, 10.0, if resp.hovered() { Color32::from_rgb(0xf8, 0xcf, 0x6e) } else { p.accent });
-        ui.painter().text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, "Done", FontId::proportional(14.0), p.accent_ink);
+        ui.painter().text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, "Done", crate::theme::font(13.0, crate::theme::W_650), p.accent_ink);
         let kb = Rect::from_center_size(r.right_center() - vec2(22.0, 0.0), vec2(20.0, 18.0));
         ui.painter().rect(kb, 5.0, Color32::from_black_alpha(25), PStroke::new(1.0, Color32::from_black_alpha(40)), egui::StrokeKind::Inside);
         ui.painter().text(kb.center(), Align2::CENTER_CENTER, "⏎", FontId::monospace(10.5), p.accent_ink);
@@ -944,11 +944,11 @@ fn field(ui: &mut egui::Ui, label: &str, value: &str, unit: &str, sel: bool, v: 
         ui.painter().circle_filled(pos2(x + 2.5, r.top() + 10.0), 2.5, p.accent);
         x += 9.0;
     }
-    ui.painter().text(pos2(x, r.top() + 10.0), Align2::LEFT_CENTER, label, FontId::proportional(10.5), p.muted);
-    let ug = ui.painter().layout_no_wrap(unit.to_string(), FontId::proportional(10.5), p.muted);
+    ui.painter().text(pos2(x, r.top() + 10.0), Align2::LEFT_CENTER, label, crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
+    let ug = ui.painter().layout_no_wrap(unit.to_string(), crate::theme::font(10.5, crate::theme::W_MEDIUM), p.muted);
     let uw = ug.size().x;
     ui.painter().galley(pos2(r.right() - 10.0 - uw, r.top() + 4.0), ug, p.muted);
-    ui.painter().text(pos2(r.right() - 11.0 - uw, r.top() + 10.0), Align2::RIGHT_CENTER, value, FontId::proportional(12.5), p.text);
+    ui.painter().text(pos2(r.right() - 11.0 - uw, r.top() + 10.0), Align2::RIGHT_CENTER, value, crate::theme::font(12.5, crate::theme::W_650), p.text);
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(r.min + vec2(10.0, 19.0), r.max - vec2(10.0, 0.0))));
     widgets::range_track(&mut c, v, min, max, origin, None)
 }
@@ -981,14 +981,14 @@ fn ai_field(app: &mut App, ui: &mut egui::Ui, p: Pal) -> bool {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     let (r, _) = ui.allocate_exact_size(vec2(64.0, 40.0), Sense::hover());
-    ui.painter().text(r.left_center() + vec2(6.0, -6.0), Align2::LEFT_CENTER, "✦ AI fill", FontId::proportional(13.0), p.text);
+    ui.painter().text(r.left_center() + vec2(6.0, -6.0), Align2::LEFT_CENTER, "✦ AI fill", crate::theme::font(13.0, crate::theme::W_650), p.text);
     let sub = match (&dl, cur) {
         (Download::Running(pct), _) => format!("LaMa {pct}%"),
         (_, AiMode::Max) => (if lama { "LaMa" } else { "MI-GAN" }).to_string(),
         (_, AiMode::Fast) => "MI-GAN".into(),
         _ => "plain fill".into(),
     };
-    ui.painter().text(r.left_center() + vec2(20.0, 9.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.5), p.muted);
+    ui.painter().text(r.left_center() + vec2(20.0, 9.0), Align2::LEFT_CENTER, sub, crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
     let (seg, _) = ui.allocate_exact_size(vec2(150.0, 38.0), Sense::hover());
     ui.painter().rect_filled(seg, 10.0, if p.dark { Color32::from_black_alpha(71) } else { Color32::from_rgba_unmultiplied(18, 20, 26, 15) });
     let lama_mb = (neural::LAMA_BYTES as f64 / 1048576.0).round();
@@ -1002,7 +1002,7 @@ fn ai_field(app: &mut App, ui: &mut egui::Ui, p: Pal) -> bool {
             ui.painter().rect_filled(br, 7.0, p.seg_on);
         }
         let label = if needs_dl && dl == Download::Idle { format!("{label} ↓") } else { label.to_string() };
-        ui.painter().text(br.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if on { p.text } else { p.muted });
+        ui.painter().text(br.center(), Align2::CENTER_CENTER, label, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if on { p.text } else { p.muted });
         // "Max" without LaMa: the click is the go-ahead for its download
         // (MI-GAN covers every hole until it's in); clicking it again retries
         if resp.clicked() && needs_dl {

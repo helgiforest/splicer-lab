@@ -505,7 +505,7 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     let ico = Rect::from_min_size(chip.min + vec2(8.0, 6.0), vec2(28.0, 28.0));
     ui.painter().rect_filled(ico, 8.0, p.accent_soft);
     paint_icon(ui, "tool_crop", Rect::from_center_size(ico.center(), vec2(16.0, 16.0)), p.accent_text);
-    ui.painter().text(pos2(ico.right() + 9.0, chip.center().y), Align2::LEFT_CENTER, "Crop", FontId::proportional(13.5), p.text);
+    ui.painter().text(pos2(ico.right() + 9.0, chip.center().y), Align2::LEFT_CENTER, "Crop", crate::theme::font(13.0, crate::theme::W_650), p.text);
     sep(ui, p);
     // aspect segmented control
     let seg_w: f32 = ASPECTS.iter().map(|a| if a.0 == "orig" { 66.0 } else if a.0 == "free" { 44.0 } else { 40.0 }).sum::<f32>() + 6.0;
@@ -523,7 +523,7 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
             ui.painter().rect_filled(br, 7.0, p.glass_hover);
         }
         let lab = if c.flipped && key.contains(':') && key != "1:1" { let v: Vec<&str> = label.split(':').collect(); format!("{}:{}", v[1], v[0]) } else { label.to_string() };
-        ui.painter().text(br.center(), Align2::CENTER_CENTER, lab, FontId::proportional(12.0), if on { p.text } else { p.muted });
+        ui.painter().text(br.center(), Align2::CENTER_CENTER, lab, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if on { p.text } else { p.muted });
         if r.clicked() {
             c.pick_aspect(key);
         }
@@ -544,8 +544,8 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     // Straighten
     let (f, _) = ui.allocate_exact_size(vec2(170.0, 40.0), Sense::hover());
     let fine = c.fine_angle();
-    ui.painter().text(f.left_top() + vec2(10.0, 5.0), Align2::LEFT_TOP, "Straighten", FontId::proportional(10.5), p.muted);
-    ui.painter().text(f.right_top() + vec2(-10.0, 3.0), Align2::RIGHT_TOP, format!("{:.1}°", fine), FontId::proportional(12.5), if fine.abs() < 0.05 { p.faint } else { p.text });
+    ui.painter().text(f.left_top() + vec2(10.0, 5.0), Align2::LEFT_TOP, "Straighten", crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
+    ui.painter().text(f.right_top() + vec2(-10.0, 3.0), Align2::RIGHT_TOP, format!("{:.1}°", fine), crate::theme::font(12.5, crate::theme::W_650), if fine.abs() < 0.05 { p.faint } else { p.text });
     let mut child2 = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(f.min + vec2(10.0, 19.0), f.max - vec2(10.0, 0.0))));
     let mut v = (fine * 10.0).round() / 10.0;
     let r = widgets::range_track(&mut child2, &mut v, -45.0, 45.0, 0.0, None);
@@ -574,7 +574,7 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
         ui.painter().rect_filled(ar, 8.0, p.glass_hover);
     }
     paint_icon(ui, "tool_level", Rect::from_center_size(ar.left_center() + vec2(16.0, 0.0), vec2(16.0, 16.0)), p.muted);
-    ui.painter().text(ar.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, if busy { "…" } else { "Auto" }, FontId::proportional(13.0), p.muted);
+    ui.painter().text(ar.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, if busy { "…" } else { "Auto" }, crate::theme::font(13.0, crate::theme::W_550), p.muted);
     if aresp.on_hover_text("Auto straighten (Lightroom-style)").clicked() && !busy {
         let slot = Arc::new(Mutex::new(None));
         c.auto_busy = Some(slot.clone());
@@ -635,7 +635,7 @@ fn hud_icon(ui: &mut egui::Ui, name: &str, tip: &str, enabled: bool, p: Pal) -> 
 fn done_button(ui: &mut egui::Ui, p: Pal) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(88.0, 40.0), Sense::click());
     ui.painter().rect_filled(r, 10.0, if resp.hovered() { Color32::from_rgb(0xf8, 0xcf, 0x6e) } else { p.accent });
-    ui.painter().text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, "Done", FontId::proportional(14.0), p.accent_ink);
+    ui.painter().text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, "Done", crate::theme::font(13.0, crate::theme::W_650), p.accent_ink);
     let k = Rect::from_center_size(r.right_center() - vec2(22.0, 0.0), vec2(20.0, 18.0));
     ui.painter().rect(k, 5.0, Color32::from_black_alpha(25), Stroke::new(1.0, Color32::from_black_alpha(40)), egui::StrokeKind::Inside);
     ui.painter().text(k.center(), Align2::CENTER_CENTER, "⏎", FontId::monospace(10.5), p.accent_ink);

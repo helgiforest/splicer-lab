@@ -351,44 +351,84 @@ pub struct Guides {
     pub airlight: f64,
 }
 
+/// runs `f` over `0..n` split into contiguous bands, one per core
+fn par_bands<F: Fn(std::ops::Range<usize>) + Sync>(n: usize, f: F) {
+    let t = std::thread::available_parallelism().map_or(4, |v| v.get()).min(n.max(1));
+    let step = n.div_ceil(t.max(1)).max(1);
+    std::thread::scope(|s| {
+        for lo in (0..n).step_by(step) {
+            let f = &f;
+            s.spawn(move || f(lo..(lo + step).min(n)));
+        }
+    });
+}
+
+/// a shared output buffer each band writes its own disjoint part of
+struct Out(*mut f32);
+unsafe impl Sync for Out {}
+unsafe impl Send for Out {}
+impl Out {
+    /// SAFETY: callers write disjoint indices only
+    unsafe fn set(&self, i: usize, v: f32) {
+        unsafe { *self.0.add(i) = v }
+    }
+}
+
+/// the same sums in the same order as a straight row/column pass (results
+/// are bit-identical), rows and column bands in parallel, the vertical
+/// pass walking rows so memory is read in order
 fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut tmp = vec![0f32; w * h];
     let mut out = vec![0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
-        let mut s = 0f64;
-        for x in 0..=r.min(w - 1) {
-            s += src[row + x] as f64;
-        }
-        for x in 0..w {
-            let lo = x.saturating_sub(r);
-            let hi = (x + r).min(w - 1);
-            tmp[row + x] = (s / (hi - lo + 1) as f64) as f32;
-            if x + r + 1 < w {
-                s += src[row + x + r + 1] as f64;
+    let tp = Out(tmp.as_mut_ptr());
+    par_bands(h, |rows| {
+        let tp = &tp;
+        for y in rows {
+            let row = y * w;
+            let mut s = 0f64;
+            for x in 0..=r.min(w - 1) {
+                s += src[row + x] as f64;
             }
-            if x >= r {
-                s -= src[row + x - r] as f64;
+            for x in 0..w {
+                let lo = x.saturating_sub(r);
+                let hi = (x + r).min(w - 1);
+                unsafe { tp.set(row + x, (s / (hi - lo + 1) as f64) as f32) };
+                if x + r + 1 < w {
+                    s += src[row + x + r + 1] as f64;
+                }
+                if x >= r {
+                    s -= src[row + x - r] as f64;
+                }
             }
         }
-    }
-    for x in 0..w {
-        let mut s = 0f64;
+    });
+    let tmp = &tmp;
+    let op = Out(out.as_mut_ptr());
+    par_bands(w, |cols| {
+        let op = &op;
+        let (c0, cw) = (cols.start, cols.len());
+        let mut s = vec![0f64; cw];
         for y in 0..=r.min(h - 1) {
-            s += tmp[y * w + x] as f64;
+            for (j, sj) in s.iter_mut().enumerate() {
+                *sj += tmp[y * w + c0 + j] as f64;
+            }
         }
         for y in 0..h {
             let lo = y.saturating_sub(r);
             let hi = (y + r).min(h - 1);
-            out[y * w + x] = (s / (hi - lo + 1) as f64) as f32;
-            if y + r + 1 < h {
-                s += tmp[(y + r + 1) * w + x] as f64;
-            }
-            if y >= r {
-                s -= tmp[(y - r) * w + x] as f64;
+            let d = (hi - lo + 1) as f64;
+            for (j, sj) in s.iter_mut().enumerate() {
+                let x = c0 + j;
+                unsafe { op.set(y * w + x, (*sj / d) as f32) };
+                if y + r + 1 < h {
+                    *sj += tmp[(y + r + 1) * w + x] as f64;
+                }
+                if y >= r {
+                    *sj -= tmp[(y - r) * w + x] as f64;
+                }
             }
         }
-    }
+    });
     out
 }
 
@@ -454,30 +494,50 @@ pub fn compute_guides(buf: &[u8], width: usize, height: usize, channels: usize, 
     let n = gw * gh;
     let mut l = vec![0f32; n];
     let mut d = vec![0f32; n];
-    let mut cnt = vec![0f32; n];
-    for y in 0..height {
-        let gy = ((y * gh) / height).min(gh - 1);
-        for x in 0..width {
-            let gx = ((x * gw) / width).min(gw - 1);
-            let o = (y * width + x) * channels;
-            let q = gy * gw + gx;
-            let (r, g, b) = (buf[o], buf[o + 1], buf[o + 2]);
-            l[q] = (l[q] as f64 + (0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize])) as f32;
-            d[q] = (d[q] as f64 + lut[r.min(g).min(b) as usize]) as f32;
-            cnt[q] += 1.0;
+    // each guide row from its own source rows, in the original order
+    let (lp, dp) = (Out(l.as_mut_ptr()), Out(d.as_mut_ptr()));
+    par_bands(gh, |grows| {
+        let (lp, dp) = (&lp, &dp);
+        let mut lr = vec![0f32; gw];
+        let mut dr = vec![0f32; gw];
+        let mut cr = vec![0f32; gw];
+        let mut y = (grows.start * height).div_ceil(gh);
+        for gy in grows {
+            lr.iter_mut().for_each(|v| *v = 0.0);
+            dr.iter_mut().for_each(|v| *v = 0.0);
+            cr.iter_mut().for_each(|v| *v = 0.0);
+            while y < height && ((y * gh) / height).min(gh - 1) == gy {
+                for x in 0..width {
+                    let gx = ((x * gw) / width).min(gw - 1);
+                    let o = (y * width + x) * channels;
+                    let (r, g, b) = (buf[o], buf[o + 1], buf[o + 2]);
+                    lr[gx] = (lr[gx] as f64 + (0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize])) as f32;
+                    dr[gx] = (dr[gx] as f64 + lut[r.min(g).min(b) as usize]) as f32;
+                    cr[gx] += 1.0;
+                }
+                y += 1;
+            }
+            for gx in 0..gw {
+                let k = if cr[gx] > 0.0 { cr[gx] } else { 1.0 };
+                unsafe {
+                    lp.set(gy * gw + gx, linear_to_srgb(lr[gx] as f64 / k as f64) as f32);
+                    dp.set(gy * gw + gx, linear_to_srgb(dr[gx] as f64 / k as f64) as f32);
+                }
+            }
         }
-    }
-    for q in 0..n {
-        let k = if cnt[q] > 0.0 { cnt[q] } else { 1.0 };
-        l[q] = linear_to_srgb(l[q] as f64 / k as f64) as f32;
-        d[q] = linear_to_srgb(d[q] as f64 / k as f64) as f32;
-    }
+    });
     let px = |frac: f64| ((frac * orig_diag * scale * gs).round() as usize).max(1);
-    let fine = guided_filter(&l, None, gw, gh, px(GUIDE_R_FINE), GUIDE_EPS_FINE);
-    let mid = guided_filter(&l, None, gw, gh, px(GUIDE_R_MID), GUIDE_EPS_MID);
-    let coarse = guided_filter(&l, None, gw, gh, px(GUIDE_R_COARSE), GUIDE_EPS_COARSE);
-    let dmin = min_filter(&d, gw, gh, px(GUIDE_R_DARK_PATCH));
-    let dark = guided_filter(&l, Some(&dmin), gw, gh, px(GUIDE_R_DARK_SMOOTH), GUIDE_EPS_DARK);
+    let (fine, mid, coarse, dark) = std::thread::scope(|s| {
+        let (l, d) = (&l, &d);
+        let fine = s.spawn(move || guided_filter(l, None, gw, gh, px(GUIDE_R_FINE), GUIDE_EPS_FINE));
+        let mid = s.spawn(move || guided_filter(l, None, gw, gh, px(GUIDE_R_MID), GUIDE_EPS_MID));
+        let coarse = s.spawn(move || guided_filter(l, None, gw, gh, px(GUIDE_R_COARSE), GUIDE_EPS_COARSE));
+        let dark = s.spawn(move || {
+            let dmin = min_filter(d, gw, gh, px(GUIDE_R_DARK_PATCH));
+            guided_filter(l, Some(&dmin), gw, gh, px(GUIDE_R_DARK_SMOOTH), GUIDE_EPS_DARK)
+        });
+        (fine.join().unwrap(), mid.join().unwrap(), coarse.join().unwrap(), dark.join().unwrap())
+    });
 
     let mut hist = [0u32; 1024];
     for &v in &dark {

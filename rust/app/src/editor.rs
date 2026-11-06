@@ -7,7 +7,7 @@ use crate::develop::{self, Develop};
 use crate::theme::Pal;
 use crate::widgets::{self, ghost_icon, glass, paint_icon, pal};
 use crate::{App, GRID_TEX_LONG};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use splicer_core::cache::Kind;
 use splicer_core::library::Item;
 
@@ -35,7 +35,7 @@ pub struct Editor {
     pub tab: Tab,
     pub collapsed: [bool; 3],
     comparing: bool,
-    hist: Option<(u64, [[f32; 256]; 3])>,
+    hist: Option<(u64, egui::TextureHandle)>,
     exif: Option<splicer_core::exif::Exif>,
     pub crop: Option<crate::crop::CropState>,
     pub tools: crate::tools::ToolState,
@@ -201,6 +201,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
         } else if mode != Mode::Develop {
             app.editor.as_mut().unwrap().mode = Mode::Develop;
         } else {
+            app.flush_preview();
             app.editor = None;
         }
     }
@@ -230,6 +231,7 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
         ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.stroke_soft));
         ui.horizontal_centered(|ui| {
             if ghost_icon(ui, "back", "Back to Library", false).clicked() {
+                app.flush_preview();
                 app.editor = None;
                 return;
             }
@@ -237,13 +239,13 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
             let folder = it.folder.rsplit('/').next().unwrap_or("").to_string();
             ui.add_space(4.0);
             if !folder.is_empty() {
-                ui.label(egui::RichText::new(folder).size(14.0).color(p.muted));
-                ui.label(egui::RichText::new("/").size(14.0).color(p.faint));
+                ui.label(egui::RichText::new(folder).size(13.0).color(p.muted));
+                ui.label(egui::RichText::new("/").size(13.0).color(p.faint));
             }
-            ui.label(egui::RichText::new(&it.name).size(14.0).color(p.text).strong());
+            ui.label(egui::RichText::new(&it.name).size(13.0).family(crate::theme::family(crate::theme::W_SEMIBOLD)).color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if widgets::primary_button(ui, Some("export"), "Export").clicked() {
+                if widgets::primary_button_w(ui, Some("export"), "Export", crate::theme::W_650).clicked() {
                     app.export_dialog = Some(crate::export_ui::Dialog::new(crate::export_ui::items_for(app, &[idx])));
                 }
                 ui.add_space(8.0);
@@ -281,9 +283,9 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     // compare: the original, uncropped and unretouched
     let tex = if comparing { original_texture(app, idx).or(tex) } else { tex };
     let placeholder = if tex.is_none() { app.textures.get(&App::item_key("t", &app.lib.items[idx])).cloned() } else { None };
-    let (failed, busy) = {
+    let (failed, filling) = {
         let ed = app.editor.as_ref().unwrap();
-        (ed.dev.error.clone(), ed.dev.busy())
+        (ed.dev.error.clone(), ed.dev.filling())
     };
     let app_item_w = {
         let it = &app.lib.items[idx];
@@ -342,10 +344,22 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     // zoom as screen px per ORIGINAL px, like the Electron badge
     let it_w = app_item_w;
     let real = r.width() / it_w.max(1.0);
-    if busy || zoomed {
-        let note = if busy { "Rendering…" } else { "" };
-        let txt = if zoomed { format!("{note}{}{:.0}%", if busy { "  " } else { "" }, real * 100.0) } else { note.to_string() };
-        ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, txt, FontId::monospace(11.0), p.faint);
+    if zoomed {
+        ui.painter().text(area.right_bottom() + vec2(-14.0, -12.0), Align2::RIGHT_BOTTOM, format!("{:.0}%", real * 100.0), FontId::monospace(11.0), p.faint);
+    }
+    // .fill-pill: Remove fills still landing
+    if filling {
+        let g = ui.painter().layout_no_wrap("Filling…".into(), crate::theme::font(12.0, crate::theme::W_SEMIBOLD), p.text);
+        let pill = Rect::from_min_size(pos2(area.center().x - (g.size().x + 44.0) / 2.0, area.top() + 14.0), vec2(g.size().x + 44.0, 30.0));
+        crate::widgets::glass(ui, pill, 15.0);
+        let c = pos2(pill.left() + 17.0, pill.center().y);
+        let t = ui.input(|i| i.time) as f32;
+        ui.painter().circle_stroke(c, 5.0, Stroke::new(2.0, p.faint));
+        let a0 = t * std::f32::consts::TAU / 0.8;
+        let pts: Vec<Pos2> = (0..=12).map(|i| { let a = a0 + i as f32 / 12.0 * std::f32::consts::FRAC_PI_2; c + vec2(a.cos(), a.sin()) * 5.0 }).collect();
+        ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, p.accent)));
+        ui.painter().galley(pos2(pill.left() + 30.0, pill.center().y - g.size().y / 2.0), g, p.text);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -424,17 +438,17 @@ fn right_panel(app: &mut App, root: &mut egui::Ui, p: Pal, changed: &mut bool) {
         let r = ui.max_rect().expand2(vec2(16.0, 16.0));
         ui.painter().vline(r.left(), r.y_range(), Stroke::new(1.0, p.stroke_soft));
         // Develop / Info segmented tabs
-        let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
         ui.painter().rect_filled(tabs, 9.0, p.raised);
         let half = tabs.width() / 2.0;
         for (i, (t, label)) in [(Tab::Develop, "Develop"), (Tab::Info, "Info")].iter().enumerate() {
-            let tr = Rect::from_min_size(tabs.min + vec2(i as f32 * half, 0.0), vec2(half, 34.0)).shrink(3.0);
+            let tr = Rect::from_min_size(tabs.min + vec2(i as f32 * half, 0.0), vec2(half, 32.0)).shrink(2.0);
             let resp = ui.interact(tr, egui::Id::new(("tab", i)), Sense::click());
             let on = app.editor.as_ref().unwrap().tab == *t;
             if on {
                 ui.painter().rect_filled(tr, 7.0, p.seg_on);
             }
-            ui.painter().text(tr.center(), Align2::CENTER_CENTER, *label, FontId::proportional(13.0), if on { p.text } else { p.muted });
+            ui.painter().text(tr.center(), Align2::CENTER_CENTER, *label, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if on { p.text } else { p.muted });
             if resp.clicked() {
                 app.editor.as_mut().unwrap().tab = *t;
             }
@@ -443,6 +457,7 @@ fn right_panel(app: &mut App, root: &mut egui::Ui, p: Pal, changed: &mut bool) {
         let tab = app.editor.as_ref().unwrap().tab;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match tab {
             Tab::Develop => {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 histogram(app, ui, p);
                 let idx = app.editor.as_ref().unwrap().idx;
                 let ed = app.editor.as_mut().unwrap();
@@ -453,60 +468,107 @@ fn right_panel(app: &mut App, root: &mut egui::Ui, p: Pal, changed: &mut bool) {
     });
 }
 
+/// App.jsx Histogram: bins of the shown image, Gaussian-smoothed
+/// (σ 2.2, r 6, edge-clamped), √-scaled to the tallest bin, R/G/B filled
+/// with "lighter" (additive) compositing on a 232×84 canvas stretched over
+/// the 88px box; red bars when ≥0.4% of the pixels clip at 0 or 255
 fn histogram(app: &mut App, ui: &mut egui::Ui, p: Pal) {
     let ed = app.editor.as_mut().unwrap();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
-    ui.painter().rect(rect, 8.0, Color32::from_rgb(0x0E, 0x10, 0x14), Stroke::new(1.0, p.stroke_soft), StrokeKind::Inside);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
+    ui.painter().rect(rect, 10.0, Color32::from_rgb(0x0F, 0x11, 0x15), Stroke::new(1.0, p.stroke_soft), StrokeKind::Inside);
     let Some(img) = &ed.dev.colored else { return };
     let stamp = img.as_raw().as_ptr() as u64 ^ img.as_raw().len() as u64 ^ ed.dev.shown_stamp();
     if ed.hist.as_ref().map(|h| h.0) != Some(stamp) {
+        const CW: usize = 232;
+        const CH: usize = 84;
+        // ~480px-long sample, like HIST_SAMPLE_DIM
+        let step = ((img.width().max(img.height()) as f32 / 480.0).floor() as usize).max(1);
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let raw = img.as_raw();
         let mut bins = [[0u32; 256]; 3];
-        for px in img.as_raw().chunks_exact(3).step_by(7) {
-            for c in 0..3 {
-                bins[c][px[c] as usize] += 1;
-            }
-        }
-        let mut out = [[0f32; 256]; 3];
-        // scale by a high percentile, not the max: one clipped spike would
-        // flatten everything else (same as the Electron histogram)
-        let mut all: Vec<u32> = bins.iter().flat_map(|b| b.iter().copied()).collect();
-        all.sort_unstable();
-        let top = (all[(all.len() as f32 * 0.995) as usize].max(1)) as f32;
-        for c in 0..3 {
-            for i in 0..256 {
-                out[c][i] = (bins[c][i] as f32 / top).min(1.0);
-            }
-        }
-        ed.hist = Some((stamp, out));
-    }
-    let h = &ed.hist.as_ref().unwrap().1;
-    let inner = rect.shrink2(vec2(2.0, 4.0));
-    // additive R/G/B like the Electron canvas ("lighter"): where all three
-    // overlap it's white, two give cyan/magenta/yellow, one its own color
-    let col = |m: [bool; 3]| {
-        let a = 150u8;
-        Color32::from_rgba_unmultiplied(if m[0] { 255 } else { 60 }, if m[1] { 235 } else { 60 }, if m[2] { 255 } else { 60 }, a)
-    };
-    let painter = ui.painter_at(rect);
-    let bw = inner.width() / 256.0;
-    for i in 0..256 {
-        let x = inner.left() + i as f32 * bw;
-        let mut lv: Vec<(f32, usize)> = (0..3).map(|c| (h[c][i], c)).collect();
-        lv.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        let mut prev = 0.0;
-        for (k, &(v, _)) in lv.iter().enumerate() {
-            if v > prev {
-                let mut m = [false; 3];
-                for &(_, c) in &lv[k..] {
-                    m[c] = true;
+        let mut total = 0u32;
+        for y in (0..h).step_by(step) {
+            for x in (0..w).step_by(step) {
+                let o = (y * w + x) * 3;
+                for c in 0..3 {
+                    bins[c][raw[o + c] as usize] += 1;
                 }
-                let r = Rect::from_min_max(pos2(x, inner.bottom() - v * inner.height()), pos2(x + bw + 0.5, inner.bottom() - prev * inner.height()));
-                painter.rect_filled(r, 0.0, col(m));
-                prev = v;
+                total += 1;
             }
         }
+        let kernel: Vec<f64> = {
+            let (sigma, r) = (2.2f64, 6i32);
+            let k: Vec<f64> = (-r..=r).map(|i| (-((i * i) as f64) / (2.0 * sigma * sigma)).exp()).collect();
+            let sum: f64 = k.iter().sum();
+            k.into_iter().map(|v| v / sum).collect()
+        };
+        let smooth = |arr: &[u32; 256]| -> [f64; 256] {
+            let mut out = [0f64; 256];
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = (-6i32..=6).map(|j| arr[(i as i32 + j).clamp(0, 255) as usize] as f64 * kernel[(j + 6) as usize]).sum();
+            }
+            out
+        };
+        let sm = [smooth(&bins[0]), smooth(&bins[1]), smooth(&bins[2])];
+        let max = sm.iter().flat_map(|a| a.iter().copied()).fold(1f64, f64::max);
+        // premultiplied RGBA accumulation ("lighter": plain addition)
+        let mut acc = vec![[0f32; 4]; CW * CH];
+        let colors = [[255.0, 90.0, 90.0], [70.0, 220.0, 120.0], [90.0, 150.0, 255.0]];
+        for c in 0..3 {
+            let col = colors[c];
+            for x in 0..CW {
+                // the path's height at this pixel column's center
+                let fx = (x as f64 + 0.5) / CW as f64 * 255.0;
+                let i0 = fx.floor().min(254.0) as usize;
+                let t = fx - i0 as f64;
+                let v = |i: usize| (sm[c][i] / max).sqrt();
+                let hgt = ((v(i0) * (1.0 - t) + v(i0 + 1) * t) * CH as f64) as f32;
+                for y in 0..CH {
+                    // coverage of this pixel row under the curve
+                    let top = CH as f32 - hgt;
+                    let cov = ((y as f32 + 1.0) - top).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let a = 0.75 * cov;
+                    let px = &mut acc[y * CW + x];
+                    for k in 0..3 {
+                        px[k] = (px[k] + col[k] / 255.0 * a).min(1.0);
+                    }
+                    px[3] = (px[3] + a).min(1.0);
+                }
+            }
+        }
+        let clip = |i: usize| bins[0][i] + bins[1][i] + bins[2][i] > (total as f32 * 0.004) as u32;
+        let bar = 3usize.max((CW as f32 * 0.015) as usize);
+        for (lo, hi, on) in [(0, bar, clip(0)), (CW - bar, CW, clip(255))] {
+            if on {
+                for y in 0..CH {
+                    for x in lo..hi {
+                        acc[y * CW + x] = [0.9, 40.0 / 255.0 * 0.9, 40.0 / 255.0 * 0.9, 0.9];
+                    }
+                }
+            }
+        }
+        let rgba: Vec<u8> = acc.iter().flat_map(|px| {
+            // un-premultiply for egui's unmultiplied upload
+            let a = px[3];
+            let u = |v: f32| if a > 0.0 { (v / a * 255.0).round().clamp(0.0, 255.0) as u8 } else { 0 };
+            [u(px[0]), u(px[1]), u(px[2]), (a * 255.0).round() as u8]
+        }).collect();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([CW, CH], &rgba);
+        let opts = egui::TextureOptions::LINEAR;
+        let tex = match ed.hist.take() {
+            Some((_, mut t)) => {
+                t.set(ci, opts);
+                t
+            }
+            None => ui.ctx().load_texture("histogram", ci, opts),
+        };
+        ed.hist = Some((stamp, tex));
     }
-    ui.add_space(6.0);
+    let tex = &ed.hist.as_ref().unwrap().1;
+    ui.painter_at(rect.shrink(1.0)).image(tex.id(), rect.shrink(1.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
 fn info(app: &mut App, ui: &mut egui::Ui, p: Pal) {
@@ -514,8 +576,10 @@ fn info(app: &mut App, ui: &mut egui::Ui, p: Pal) {
     let it = &app.lib.items[ed.idx];
     let h4 = |ui: &mut egui::Ui, t: &str| {
         ui.add_space(4.0);
-        let t: String = t.to_uppercase().chars().flat_map(|c| [c, '\u{200A}']).collect();
-        ui.label(egui::RichText::new(t).size(10.0).color(p.faint).strong());
+        // .meta h4: 10px, 600, letter-spacing .12em, uppercase
+        let g = widgets::spaced(ui, &t.to_uppercase(), crate::theme::font(10.0, crate::theme::W_SEMIBOLD), p.faint, 1.2);
+        let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+        ui.painter().galley(r.min, g, p.faint);
         ui.add_space(4.0);
     };
     let row = |ui: &mut egui::Ui, k: &str, v: String| {

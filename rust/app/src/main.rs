@@ -17,7 +17,6 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Key, Rect, Sense, 
 use loader::{Job, Loader};
 use splicer_core::cache::Kind;
 use splicer_core::library::{Item, Library};
-use splicer_core::render::Edits;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use widgets::{ghost_icon, paint_icon, pal};
@@ -74,6 +73,7 @@ pub struct App {
     /// what "Undo" on the remove-folder toast brings back
     pub undo_remove: Option<(Vec<Item>, Vec<serde_json::Value>)>,
     focused: bool,
+    preview_due: bool,
 }
 
 /// SPLICER_SHOT=out.png [SPLICER_SHOT_OPEN=n] [SPLICER_SHOT_AT=secs]
@@ -137,6 +137,7 @@ impl App {
             lib_toast: None,
             undo_remove: None,
             focused: false,
+            preview_due: false,
             shot: std::env::var("SPLICER_SHOT").ok().map(|path| Shot {
                 path,
                 open: std::env::var("SPLICER_SHOT_OPEN").ok().and_then(|v| v.parse().ok()),
@@ -199,8 +200,14 @@ impl App {
             return Some(t);
         }
         if !self.failed.contains_key(&key) {
-            let edits = Edits::from_json(it.edits.as_ref()).map(|e| (e, it.w, it.h));
-            self.loader.request(Job { key, kind, src: PathBuf::from(&it.path), max_long, edits });
+            // an edited photo shows its baked preview (previews/, written by
+            // either app's editor) — never a retouch re-run per tile; without
+            // one, the plain thumbnail, like the Electron grid
+            let kind = match kind {
+                Kind::Thumb if it.is_edited() && splicer_core::cache::cache_path(Kind::Preview, std::path::Path::new(&it.path)).is_some_and(|p| p.exists()) => Kind::Preview,
+                k => k,
+            };
+            self.loader.request(Job { key, kind, src: PathBuf::from(&it.path), max_long, edits: None });
         }
         None
     }
@@ -232,6 +239,9 @@ impl App {
 
     pub fn mark_dirty(&mut self) {
         self.dirty = Some(std::time::Instant::now());
+        if self.editor.is_some() {
+            self.preview_due = true;
+        }
     }
 
     /// writes library.json, plus — for the photo open in the editor — the
@@ -240,7 +250,14 @@ impl App {
         self.dirty = None;
         let path = splicer_core::data_dir().join("library.json");
         self.save_error = self.lib.save(&path).err();
-        if let Some(ed) = &self.editor {
+    }
+
+    /// the small baked preview the grids (this app's and Electron's) show
+    /// for an edited photo — written once the editor's image is final
+    pub fn write_preview(&mut self) {
+        self.preview_due = false;
+        let mut refreshed = None;
+        if let Some(ed) = self.editor.as_ref().filter(|ed| ed.dev.settled()) {
             if let Some(img) = &ed.dev.colored {
                 let it = &self.lib.items[ed.idx];
                 if let Some(out) = splicer_core::cache::cache_path(Kind::Preview, std::path::Path::new(&it.path)) {
@@ -248,13 +265,29 @@ impl App {
                     let k = (560.0 / w.max(h) as f32).min(1.0);
                     let small = image::imageops::thumbnail(img, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
                     let _ = std::fs::create_dir_all(out.parent().unwrap());
-                    let _ = small.save_with_format(&out, image::ImageFormat::Jpeg);
+                    let tmp = out.with_extension("part");
+                    if small.save_with_format(&tmp, image::ImageFormat::Jpeg).is_ok() && std::fs::rename(&tmp, &out).is_ok() {
+                        refreshed = Some(format!("t:{}:", it.id));
+                    }
                 }
             }
         }
+        // the tile picks the new preview up
+        if let Some(prefix) = refreshed {
+            self.textures.retain(|k, _| !k.starts_with(&prefix));
+        }
+    }
+
+    /// before the editor lets go of a photo: its preview, if it's final
+    pub fn flush_preview(&mut self) {
+        if self.preview_due && self.editor.as_ref().is_some_and(|e| e.dev.settled()) {
+            self.write_preview();
+        }
+        self.preview_due = false;
     }
 
     pub fn open_editor(&mut self, idx: usize) {
+        self.flush_preview();
         self.cursor = Some(idx);
         self.editor = Some(editor::Editor::new(&self.lib.items[idx], idx));
     }
@@ -330,7 +363,7 @@ impl App {
         let width = self.setting_f32("sidebarWidth", 208.0).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
         let resp = egui::Panel::left("side").exact_size(width).frame(egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(10, 14))).show(root, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let mut pick = None;
                 let edited = self.lib.items.iter().filter(|i| i.is_edited()).count();
                 if side_item(ui, Some("photos"), "All Photos", self.lib.items.len(), self.filter == Filter::All, 0).clicked() {
@@ -340,17 +373,29 @@ impl App {
                     pick = Some(Filter::Edited);
                 }
                 side_label(ui, "Sort by rating");
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    if let Some(n) = widgets::stars(ui, self.min_rating, 15.0) {
+                // .side-rating: padding 2px 10px 4px; 15px stars, 2px padding, 1px gap
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0 + 19.0 + 4.0), Sense::hover());
+                let mut x = row.left() + 10.0;
+                for n in 1..=5u8 {
+                    let r = Rect::from_min_size(pos2(x, row.top() + 2.0), vec2(19.0, 19.0));
+                    let resp = ui.interact(r, egui::Id::new(("side-star", n)), Sense::click()).on_hover_text(format!("Show ★{n} and up"));
+                    let c = if n <= self.min_rating { p.accent } else if resp.hovered() { p.muted } else { p.faint };
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "★", FontId::proportional(15.0), c);
+                    if resp.clicked() {
                         self.min_rating = if self.min_rating == n { 0 } else { n };
                         self.refilter();
                     }
-                    if self.min_rating > 0 && ui.add(egui::Label::new(egui::RichText::new("✕").size(10.0).color(p.faint)).sense(Sense::click())).on_hover_text("Clear filter").clicked() {
+                    x += 20.0;
+                }
+                if self.min_rating > 0 {
+                    let r = Rect::from_min_size(pos2(x + 4.0, row.top() + 6.0), vec2(11.0, 11.0));
+                    let resp = ui.interact(r.expand(3.0), egui::Id::new("side-star-clear"), Sense::click()).on_hover_text("Clear filter");
+                    paint_icon(ui, "close", r, if resp.hovered() { p.muted } else { p.faint });
+                    if resp.clicked() {
                         self.min_rating = 0;
                         self.refilter();
                     }
-                });
+                }
                 // hierarchical folder tree: every path prefix is a node
                 let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
                 for it in &self.lib.items {
@@ -375,7 +420,7 @@ impl App {
                     let depth = label.matches('/').count();
                     let name = label.rsplit('/').next().unwrap_or(&label).to_string();
                     let on = self.filter == Filter::Folder(label.clone());
-                    let r = side_item(ui, Some("folder"), &name, n, on, depth).on_hover_text(&label);
+                    let r = side_item(ui, Some("folder"), &name, n, on, depth).on_hover_text(format!("{label} · right-click to remove"));
                     if r.secondary_clicked() {
                         self.ctx_menu = Some(library_ops::Menu { at: r.interact_pointer_pos().unwrap_or(r.rect.left_bottom()), kind: library_ops::Ctx::Folder(label.clone()) });
                     }
@@ -418,7 +463,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
                 paint_icon(ui, "upload", r, p.faint);
                 ui.add_space(14.0);
-                ui.label(egui::RichText::new("Your library is empty").size(17.0).strong().color(p.text));
+                ui.label(egui::RichText::new("Your library is empty").size(17.0).family(theme::family(theme::W_SEMIBOLD)).color(p.text));
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Import photos or a folder, or drop them here").size(13.0).color(p.muted));
                 ui.add_space(16.0);
@@ -586,33 +631,24 @@ pub fn cover(painter: &egui::Painter, rect: Rect, t: &TextureHandle, radius: f32
 
 /// the brand: bold, letter-spaced "SPLICER LAB"
 fn brand(ui: &mut egui::Ui, p: theme::Pal) {
-    let font = FontId::proportional(13.0);
-    let chars: Vec<_> = "SPLICER LAB".chars().map(|ch| ui.painter().layout_no_wrap(ch.to_string(), font.clone(), p.text)).collect();
-    let w: f32 = chars.iter().map(|g| g.size().x + 1.8).sum();
-    let (r, _) = ui.allocate_exact_size(vec2(w + 8.0, 20.0), Sense::hover());
-    let mut x = r.left();
-    for g in chars {
-        let y = r.center().y - g.size().y / 2.0;
-        ui.painter().galley(pos2(x, y), g.clone(), p.text);
-        ui.painter().galley(pos2(x + 0.5, y), g.clone(), p.text);
-        x += g.size().x + 1.8;
-    }
+    // .brand .name: 13px, 700, letter-spacing .14em
+    let g = widgets::spaced(ui, "SPLICER LAB", theme::font(13.0, theme::W_BOLD), p.text, 13.0 * 0.14);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 8.0, 20.0), Sense::hover());
+    ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text);
 }
 
+/// `.side-label`: 10px, letter-spacing .12em, uppercase, padding 14px 10px 6px
 fn side_label(ui: &mut egui::Ui, text: &str) {
     let p = pal(ui);
-    ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        let t: String = text.to_uppercase().chars().flat_map(|c| [c, '\u{200A}']).collect();
-        ui.label(egui::RichText::new(t).size(10.0).color(p.faint));
-    });
-    ui.add_space(6.0);
+    let g = widgets::spaced(ui, &text.to_uppercase(), FontId::proportional(10.0), p.faint, 1.2);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0 + 12.0 + 6.0), Sense::hover());
+    ui.painter().galley(pos2(r.left() + 10.0, r.top() + 14.0 + (12.0 - g.size().y) / 2.0), g, p.faint);
 }
 
 fn side_item(ui: &mut egui::Ui, icon: Option<&str>, label: &str, count: usize, on: bool, depth: usize) -> egui::Response {
     let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::click());
+    // padding 7px 10px around a 13px line (~15.5px): 29px rows, no gap
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 29.0), Sense::click());
     let hov = resp.hovered();
     if on || hov {
         ui.painter().rect_filled(rect, 7.0, p.raised);
@@ -673,6 +709,9 @@ impl eframe::App for App {
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
             }
+        }
+        if self.preview_due && self.dirty.is_none() && self.editor.as_ref().is_some_and(|e| e.dev.settled()) {
+            self.write_preview();
         }
         if self.editor.is_some() {
             editor::show(self, root);

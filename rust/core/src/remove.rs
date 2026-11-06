@@ -1164,7 +1164,79 @@ fn sample_bilinear(src: &[u8], w: usize, h: usize, fx: f64, fy: f64) -> [f32; 3]
 
 /// `holeKeys`: buffer pixel indices (row-major scan order) to fill; returns
 /// [r, g, b] (0-255) and an alpha (the automatic edge) per hole pixel
-pub fn remove_fill(buf: &[u8], width: usize, height: usize, channels: usize, hole_keys: &[usize], stroke_key: &str, band: f64) -> Vec<([u8; 3], f32)> {
+// ---- progressive fills (removeTool.mjs's async mode) ----
+// The on-screen composite never waits on a fill: first every stroke whose
+// result is cached, the rest left as they are (CachedOnly); then PatchMatch
+// fills (Patch); then the networks (Full). Export and anything else that
+// needs the finished photo stays on Full.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FillLevel {
+    CachedOnly,
+    Patch,
+    Full,
+}
+
+thread_local! {
+    static LEVEL: std::cell::Cell<FillLevel> = const { std::cell::Cell::new(FillLevel::Full) };
+    static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// this thread's fill level (until changed)
+pub fn set_fill_level(l: FillLevel) {
+    LEVEL.with(|c| c.set(l));
+}
+fn fill_level() -> FillLevel {
+    LEVEL.with(|c| c.get())
+}
+fn mark_pending() {
+    PENDING.with(|c| c.set(true));
+}
+/// whether a stroke since the last call was left unfilled or not final
+pub fn take_pending() -> bool {
+    PENDING.with(|c| c.replace(false))
+}
+/// a flag that stops this thread's composite between strokes
+pub fn set_cancel(flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = flag);
+}
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// PatchMatch crops and network results by key (the JS `cache` entries and
+/// `neural.results`) — shared by every thread
+struct Lru {
+    map: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<String>,
+}
+static PM_CACHE: std::sync::Mutex<Option<Lru>> = std::sync::Mutex::new(None);
+static NN_CACHE: std::sync::Mutex<Option<Lru>> = std::sync::Mutex::new(None);
+const FILL_CACHE_MAX: usize = 64;
+
+fn lru_get(c: &std::sync::Mutex<Option<Lru>>, key: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    c.lock().ok()?.as_ref()?.map.get(key).cloned()
+}
+fn lru_put(c: &std::sync::Mutex<Option<Lru>>, key: String, v: Vec<u8>) -> std::sync::Arc<Vec<u8>> {
+    let v = std::sync::Arc::new(v);
+    if let Ok(mut g) = c.lock() {
+        let l = g.get_or_insert_with(|| Lru { map: Default::default(), order: Default::default() });
+        if l.map.insert(key.clone(), v.clone()).is_none() {
+            l.order.push_back(key);
+        }
+        while l.order.len() > FILL_CACHE_MAX {
+            if let Some(k) = l.order.pop_front() {
+                l.map.remove(&k);
+            }
+        }
+    }
+    v
+}
+
+/// the fill for a Remove stroke: None while it isn't available at this
+/// thread's fill level; `.1` = final (nothing better is coming)
+pub fn remove_fill(buf: &[u8], width: usize, height: usize, channels: usize, hole_keys: &[usize], stroke_key: &str, band: f64) -> Option<(Vec<([u8; 3], f32)>, bool)> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
     for &k in hole_keys {
         let (x, y) = (k % width, k / width);
@@ -1182,12 +1254,38 @@ pub fn remove_fill(buf: &[u8], width: usize, height: usize, channels: usize, hol
     let (fw, fh) = (cx1 - cx0 + 1, cy1 - cy0 + 1);
     let w = (round(fw as f64 * s) as usize).max(1);
     let h = (round(fh as f64 * s) as usize).max(1);
-    let (img, hole) = fill_crop(buf, width, channels, hole_keys, (cx0, cy0, cx1, cy1), s, w, h);
-    let filled = inpaint(img, w, h, hole.clone(), seed_of(&key));
-    let pm: Vec<u8> = filled.iter().map(|&v| clamped_u8(v as f64)).collect();
+    let level = fill_level();
+    let (_, hole) = if level == FillLevel::CachedOnly { (vec![], vec![]) } else { fill_crop(buf, width, channels, hole_keys, (cx0, cy0, cx1, cy1), s, w, h) };
+    let pm = match lru_get(&PM_CACHE, &key) {
+        Some(pm) => pm,
+        None if level == FillLevel::CachedOnly => {
+            mark_pending();
+            return None;
+        }
+        None => {
+            let (img, hole) = fill_crop(buf, width, channels, hole_keys, (cx0, cy0, cx1, cy1), s, w, h);
+            let filled = inpaint(img, w, h, hole, seed_of(&key));
+            lru_put(&PM_CACHE, key.clone(), filled.iter().map(|&v| clamped_u8(v as f64)).collect())
+        }
+    };
     // the network gets the PatchMatch-filled crop (see the JS for why)
-    let nn = engine_for(hole_keys.len(), width * height).and_then(|e| crate::neural::inpaint(&pm, &hole, w, h, e).ok());
-    let src = nn.as_deref().unwrap_or(&pm);
+    let engine = engine_for(hole_keys.len(), width * height);
+    let nkey = engine.map(|e| format!("{key}|{e:?}"));
+    let mut nn = nkey.as_ref().and_then(|k| lru_get(&NN_CACHE, k));
+    let mut is_final = engine.is_none() || nn.is_some();
+    if !is_final && level == FillLevel::Full {
+        let hole = if hole.is_empty() { fill_crop(buf, width, channels, hole_keys, (cx0, cy0, cx1, cy1), s, w, h).1 } else { hole };
+        match crate::neural::inpaint(&pm, &hole, w, h, engine.unwrap()) {
+            Ok(r) => nn = Some(lru_put(&NN_CACHE, nkey.clone().unwrap(), r)),
+            Err(_) => {} // a failing network: PatchMatch it is, for good
+        }
+        is_final = true;
+    }
+    if !is_final {
+        mark_pending();
+    }
+    let nn = nn.map(|v| v.to_vec());
+    let src: &[u8] = nn.as_deref().unwrap_or(&pm);
 
     let mut base = vec![0f32; hole_keys.len() * 3];
     for (idx, &k) in hole_keys.iter().enumerate() {
@@ -1204,10 +1302,11 @@ pub fn remove_fill(buf: &[u8], width: usize, height: usize, channels: usize, hol
     };
     let done = texture_fill(buf, width, height, channels, hole_keys, &base, &key, if sigma != 0.0 { sigma } else { 1.5 }, band, sigma != 0.0)
         .unwrap_or(Fill { rgb: base.clone(), alpha: None });
-    (0..hole_keys.len())
+    let out = (0..hole_keys.len())
         .map(|idx| {
             let v = |c: usize| round(done.rgb[idx * 3 + c] as f64).clamp(0.0, 255.0) as u8;
             ([v(0), v(1), v(2)], done.alpha.as_ref().map_or(1.0, |a| a[idx]))
         })
-        .collect()
+        .collect();
+    Some((out, is_final))
 }

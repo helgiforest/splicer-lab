@@ -455,6 +455,7 @@ fn apply_stroke(buf: &mut [u8], width: usize, height: usize, channels: usize, st
     }
     let healed = heal.then(|| heal_source(&best, &snap, rx0, ry0, rw, rh, width, outer, ring_r));
     let mut removed: Option<std::collections::HashMap<usize, ([u8; 3], f32)>> = None;
+    let mut is_final = true;
     if mode == "remove" {
         let hole_keys: Vec<usize> = best.iter().filter(|b| b.dist <= outer).map(|b| b.key).collect();
         let pts_s: Vec<String> = pts.iter().map(|p| format!("{},{}", to_fixed(p.x, 1), to_fixed(p.y, 1))).collect();
@@ -463,7 +464,9 @@ fn apply_stroke(buf: &mut [u8], width: usize, height: usize, channels: usize, st
         if hole_keys.is_empty() {
             return;
         }
-        let r = remove_fill(buf, width, height, channels, &hole_keys, &stroke_key, band);
+        // not available yet at this thread's fill level: left as it is
+        let Some((r, fin)) = remove_fill(buf, width, height, channels, &hole_keys, &stroke_key, band) else { return };
+        is_final = fin;
         removed = Some(hole_keys.into_iter().zip(r).collect());
     }
     for b in &best {
@@ -501,8 +504,11 @@ fn apply_stroke(buf: &mut [u8], width: usize, height: usize, channels: usize, st
         }
         written.push(b.key as u32);
     }
-    let rgb: Vec<u8> = written.iter().flat_map(|&k| buf[k as usize * channels..k as usize * channels + 3].to_vec()).collect();
-    cache_put(key, (written, rgb));
+    // only a finished result is remembered (the JS `isFinal`)
+    if is_final {
+        let rgb: Vec<u8> = written.iter().flat_map(|&k| buf[k as usize * channels..k as usize * channels + 3].to_vec()).collect();
+        cache_put(key, (written, rgb));
+    }
 }
 
 // ---- per-stroke result cache (the JS strokeCache): an edit to one stroke
@@ -605,6 +611,9 @@ fn stroke_key(s: &Stroke, w: usize, h: usize, ch: usize, buf: &[u8], b: (usize, 
 /// every stroke, in order, each reading what the previous ones left
 pub fn apply(buf: &mut [u8], width: usize, height: usize, channels: usize, stamp: &[Stroke]) {
     for s in normalize(stamp) {
+        if crate::remove::cancelled() {
+            return;
+        }
         apply_stroke(buf, width, height, channels, &s);
     }
 }

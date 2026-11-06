@@ -30,6 +30,8 @@ pub struct Pal {
     pub track: Color32,
     pub thumb: Color32,
     pub thumb_ring: Color32,
+    pub tip_bg: Color32,
+    pub tip_text: Color32,
 }
 
 const fn rgb(v: u32) -> Color32 {
@@ -66,6 +68,8 @@ pub const DARK: Pal = Pal {
     track: rgb(0x2B2F39),
     thumb: rgb(0xF4F5F7),
     thumb_ring: rgba(0, 0, 0, 0.35),
+    tip_bg: rgb(0x2A2E38),
+    tip_text: rgb(0xF2F3F5),
 };
 
 pub const LIGHT: Pal = Pal {
@@ -93,6 +97,8 @@ pub const LIGHT: Pal = Pal {
     track: rgb(0xDDE0E6),
     thumb: rgb(0xFFFFFF),
     thumb_ring: rgba(18, 20, 26, 0.22),
+    tip_bg: rgb(0x1F2128),
+    tip_text: rgb(0xF4F5F7),
 };
 
 pub fn pal(ctx: &egui::Context) -> Pal {
@@ -127,12 +133,75 @@ pub fn set(ctx: &egui::Context, light: bool) {
 
 /// SF Pro / SF Mono from the system when present (what -apple-system and
 /// ui-monospace resolve to on macOS), egui's own fonts as fallback
+/// font-weight steps the Electron CSS uses (400 = the plain family)
+pub const W_MEDIUM: u16 = 500;
+pub const W_550: u16 = 550;
+pub const W_SEMIBOLD: u16 = 600;
+pub const W_650: u16 = 650;
+pub const W_BOLD: u16 = 700;
+const WEIGHTS: [u16; 5] = [W_MEDIUM, W_550, W_SEMIBOLD, W_650, W_BOLD];
+
+/// the font family for a CSS weight (for RichText)
+pub fn family(weight: u16) -> FontFamily {
+    if weight <= 400 { FontFamily::Proportional } else { FontFamily::Name(format!("sf{weight}").into()) }
+}
+
+/// `-apple-system` at a CSS weight (400 = Proportional)
+pub fn font(size: f32, weight: u16) -> egui::FontId {
+    if weight <= 400 {
+        egui::FontId::proportional(size)
+    } else {
+        egui::FontId::new(size, FontFamily::Name(format!("sf{weight}").into()))
+    }
+}
+/// `ui-monospace` (SF Mono) at a CSS weight
+pub fn mono(size: f32, weight: u16) -> egui::FontId {
+    if weight <= 400 {
+        egui::FontId::monospace(size)
+    } else {
+        egui::FontId::new(size, FontFamily::Name(format!("sfmono{weight}").into()))
+    }
+}
+
+/// SF Pro and SF Mono as Chromium draws `-apple-system`/`ui-monospace` on
+/// macOS: the variable fonts at the TEXT optical size (opsz 17 — the file's
+/// default is the Display cut, 28, narrower and tighter at UI sizes) and
+/// the CSS weights, not the files' default instances (SF Mono's is 294)
 pub fn fonts(ctx: &egui::Context) {
+    use egui::epaint::text::{FontTweak, VariationCoords};
     let mut f = FontDefinitions::default();
-    for (name, path, fam) in [("sf", "/System/Library/Fonts/SFNS.ttf", FontFamily::Proportional), ("sfmono", "/System/Library/Fonts/SFNSMono.ttf", FontFamily::Monospace)] {
-        if let Ok(bytes) = std::fs::read(path) {
-            f.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            f.families.entry(fam).or_default().insert(0, name.into());
+    let sf = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok().map(Arc::new);
+    let mono = std::fs::read("/System/Library/Fonts/SFNSMono.ttf").ok().map(Arc::new);
+    let face = |bytes: &Arc<Vec<u8>>, coords: VariationCoords| {
+        Arc::new(FontData::from_owned((**bytes).clone()).tweak(FontTweak { coords, ..Default::default() }))
+    };
+    if let Some(b) = &sf {
+        for w in std::iter::once(400u16).chain(WEIGHTS) {
+            let name = if w == 400 { "sf".to_string() } else { format!("sf{w}") };
+            f.font_data.insert(name.clone(), face(b, VariationCoords::new([("opsz", 17.0), ("wght", w as f32)])));
+            let fam = if w == 400 { FontFamily::Proportional } else { FontFamily::Name(name.clone().into()) };
+            let list = f.families.entry(fam).or_default();
+            list.insert(0, name);
+            // glyphs SF lacks (★ ✕ …) from egui's own fonts
+            for fb in ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"] {
+                if f.font_data.contains_key(fb) && !list.iter().any(|n| n == fb) {
+                    list.push(fb.into());
+                }
+            }
+        }
+    }
+    if let Some(b) = &mono {
+        for w in std::iter::once(400u16).chain(WEIGHTS) {
+            let name = if w == 400 { "sfmono".to_string() } else { format!("sfmono{w}") };
+            f.font_data.insert(name.clone(), face(b, VariationCoords::new([("wght", w as f32)])));
+            let fam = if w == 400 { FontFamily::Monospace } else { FontFamily::Name(name.clone().into()) };
+            let list = f.families.entry(fam).or_default();
+            list.insert(0, name);
+            for fb in ["Hack", "Ubuntu-Light", "NotoEmoji-Regular"] {
+                if f.font_data.contains_key(fb) && !list.iter().any(|n| n == fb) {
+                    list.push(fb.into());
+                }
+            }
         }
     }
     ctx.set_fonts(f);
