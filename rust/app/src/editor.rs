@@ -276,13 +276,13 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     let idx = app.editor.as_ref().unwrap().idx;
     let ctx = ui.ctx().clone();
     let comparing = app.editor.as_ref().unwrap().comparing;
-    let tex = {
+    let base = {
         let ed = app.editor.as_mut().unwrap();
-        ed.dev.texture(&ctx, &app.lib.items[idx])
+        ed.dev.update(&ctx, &app.lib.items[idx])
     };
     // compare: the original, uncropped and unretouched
-    let tex = if comparing { original_texture(app, idx).or(tex) } else { tex };
-    let placeholder = if tex.is_none() { app.textures.get(&App::item_key("t", &app.lib.items[idx])).cloned() } else { None };
+    let orig = if comparing { original_texture(app, idx) } else { None };
+    let placeholder = if base.is_none() && orig.is_none() { app.textures.get(&App::item_key("t", &app.lib.items[idx])).cloned() } else { None };
     let (failed, filling) = {
         let ed = app.editor.as_ref().unwrap();
         (ed.dev.error.clone(), ed.dev.filling())
@@ -300,14 +300,18 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     let ed = app.editor.as_mut().unwrap();
     ed.view_rect = None;
     let v = &mut ed.dev;
-    let Some(tex) = tex.or(placeholder) else {
+    let tex = orig.clone().or(placeholder.clone());
+    if tex.is_none() && base.is_none() {
         let msg = failed.map(|e| format!("Can't open this photo\n{e}")).unwrap_or_else(|| "Loading…".into());
         ui.painter().text(area.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), p.muted);
         return;
+    }
+    let s = match (&tex, &base) {
+        (Some(t), _) if orig.is_some() || base.is_none() => t.size_vec2(),
+        (_, Some(b)) => vec2(b.img.width() as f32, b.img.height() as f32),
+        (Some(t), None) => t.size_vec2(),
+        (None, None) => unreachable!(),
     };
-    let s = tex.size_vec2();
-    // the base's own size (the texture may be the half-size drag render)
-    let s = if comparing { s } else { v.base.as_ref().map_or(s, |b| vec2(b.img.width() as f32, b.img.height() as f32)) };
     let pad = 36.0;
     let fit_k = ((area.width() - 2.0 * pad) / s.x).min((area.height() - 2.0 * pad) / s.y);
     let now = ui.input(|i| i.time);
@@ -376,13 +380,26 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     ed.view_rect = Some(r);
     // deep zoom: past the display image's own pixels, the full-resolution
     // render takes over (made in the background, like Electron's tiles)
-    let want_full = !comparing && k * ui.ctx().pixels_per_point() > 1.15;
-    let full = {
-        let ed = app.editor.as_mut().unwrap();
-        ed.dev.full_texture(&ctx, &app.lib.items[idx], want_full)
-    };
-    let shown = if want_full { full.unwrap_or(tex) } else { tex };
-    ui.painter_at(area).image(shown.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    match (&orig, &base) {
+        (None, Some(b)) => {
+            // the color on the GPU, every frame (the GLImage shader); past
+            // the display base's own pixels the full-resolution one
+            let want_full = k * ui.ctx().pixels_per_point() > 1.15;
+            let full = {
+                let ed = app.editor.as_mut().unwrap();
+                ed.dev.full_base(&ctx, &app.lib.items[idx], want_full)
+            };
+            let b = if want_full { full.unwrap_or_else(|| b.clone()) } else { b.clone() };
+            let adjust = crate::develop::adjust_of(&app.lib.items[idx]);
+            let params = splicer_core::color::gpu_params(&adjust, Some(&b.guides));
+            crate::gpu::paint(&ui.painter_at(area), area, r, b, params);
+        }
+        _ => {
+            if let Some(t) = &tex {
+                ui.painter_at(area).image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        }
+    }
     // .fill-pill: Remove fills still landing
     if filling {
         let g = ui.painter().layout_no_wrap("Filling…".into(), crate::theme::font(12.0, crate::theme::W_SEMIBOLD), p.text);

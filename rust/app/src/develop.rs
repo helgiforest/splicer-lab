@@ -1,19 +1,21 @@
 //! The editor's develop state for the open photo: its base image (retouch
-//! + crop, rendered once in the background, with the color guide planes),
-//! the color sliders applied live on top of it, undo/redo.
+//! + crop, rendered in the background, with the color guide planes), undo/
+//! redo. The color itself is applied on the GPU every frame (gpu.rs — the
+//! Electron GLImage shader); the CPU colors a small copy alongside for the
+//! histogram and the grid preview, like the Electron histogram does.
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui;
 use image::RgbImage;
 use serde_json::Value;
 use splicer_core::cache::{self, Kind};
 use splicer_core::color::{self, Adjust, Guides, CURRENT_PV};
 use splicer_core::library::Item;
 use splicer_core::render::{geometry, retouch, Edits};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// the editor shows this long edge while the sliders move (recolored on
-/// the CPU each change); deep zoom brings in the full render
+/// the base drawn at fit and moderate zoom (screen-sized: sampled without
+/// mipmaps it shouldn't be much bigger than what it covers)
 const DISPLAY_LONG: u32 = 2400;
 
 /// App.jsx's FULL_RES_SIZE_LIMIT: originals up to this size are edited
@@ -21,11 +23,18 @@ const DISPLAY_LONG: u32 = 2400;
 /// bigger ones work on the 3200 px proxy
 const FULL_RES_SIZE_LIMIT: f64 = 30.0 * 1024.0 * 1024.0;
 
+/// the CPU-colored copy's long edge (histogram ~480, preview 560)
+const SMALL_LONG: u32 = 560;
+
+static BASE_IDS: AtomicU64 = AtomicU64::new(1);
+
 pub struct Base {
+    /// unique per image (the GPU keeps its texture by this)
+    pub id: u64,
     pub img: RgbImage,
-    /// `img` at half size: what a slider drag recolors (4× fewer pixels)
-    half: RgbImage,
-    guides: Guides,
+    pub guides: Guides,
+    /// `img` at ≤560 px for the CPU coloring
+    small: RgbImage,
     /// the untouched working pixels — what the tools sample (source
     /// picking, red eye, the white balance eyedropper)
     work: Arc<RgbImage>,
@@ -33,6 +42,15 @@ pub struct Base {
     retouched: Arc<RgbImage>,
     /// some Remove stroke is still unfilled or waiting for its network
     pub pending: bool,
+}
+
+impl Base {
+    fn new(img: RgbImage, guides: Guides, work: Arc<RgbImage>, retouched: Arc<RgbImage>, pending: bool) -> Base {
+        let (w, h) = (img.width(), img.height());
+        let k = (SMALL_LONG as f32 / w.max(h) as f32).min(1.0);
+        let small = image::imageops::thumbnail(&img, ((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+        Base { id: BASE_IDS.fetch_add(1, Ordering::Relaxed), img, guides, small, work, retouched, pending }
+    }
 }
 
 type Slot = Arc<Mutex<Option<Result<Base, String>>>>;
@@ -47,13 +65,8 @@ pub struct Develop {
     job: Option<BaseJob>,
     pub base: Option<Arc<Base>>,
     pub error: Option<String>,
-    tex: Option<TextureHandle>,
     shown: Option<Adjust>,
-    /// whether the texture holds the half-size drag render
-    shown_half: bool,
-    /// the last slider value change, to tell a drag from a rest
-    last_change: Option<(Adjust, std::time::Instant)>,
-    /// the colored display image, kept for the preview written on save
+    /// the small copy colored on the CPU (histogram, grid preview)
     pub colored: Option<RgbImage>,
     undo: Vec<Option<Value>>,
     redo: Vec<Option<Value>>,
@@ -67,7 +80,7 @@ pub struct Develop {
     /// the decoded working pixels, kept across edits of the same photo
     work: Arc<Mutex<Option<(String, Arc<RgbImage>)>>>,
     /// deep zoom: the same render at full working resolution (long edge
-    /// ≤ FULL_LONG), colored in the background once the sliders rest
+    /// ≤ FULL_LONG), with its own guides
     full: FullRes,
 }
 
@@ -79,10 +92,6 @@ struct FullRes {
     key: String,
     job: Option<Arc<Mutex<Option<Base>>>>,
     base: Option<Arc<Base>>,
-    color_job: Option<Arc<Mutex<Option<(Adjust, RgbImage)>>>>,
-    tex: Option<TextureHandle>,
-    shown: Option<Adjust>,
-    seen: Option<(Adjust, std::time::Instant)>,
 }
 
 /// the edits that shape the base: everything but `adjust`
@@ -109,13 +118,6 @@ pub fn adjust_of(it: &Item) -> Adjust {
         .unwrap_or(Adjust { pv: Some(CURRENT_PV), ..Default::default() })
 }
 
-const TEX_OPTS: TextureOptions = TextureOptions {
-    magnification: egui::TextureFilter::Linear,
-    minification: egui::TextureFilter::Linear,
-    wrap_mode: egui::TextureWrapMode::ClampToEdge,
-    mipmap_mode: Some(egui::TextureFilter::Linear),
-};
-
 impl Develop {
     pub fn new(_it: &Item) -> Develop {
         Develop {
@@ -123,10 +125,7 @@ impl Develop {
             job: None,
             base: None,
             error: None,
-            tex: None,
             shown: None,
-            shown_half: false,
-            last_change: None,
             colored: None,
             undo: vec![],
             redo: vec![],
@@ -140,29 +139,26 @@ impl Develop {
         }
     }
 
-    /// the full-resolution texture for deep zoom, when it's current; asks
-    /// for it to be made otherwise (`want` = the view needs more pixels
-    /// than the display image has)
-    pub fn full_texture(&mut self, ctx: &egui::Context, it: &Item, want: bool) -> Option<TextureHandle> {
+    /// the full-resolution base for deep zoom once it's made; asks for it
+    /// (`want` = the view needs more pixels than the display base has)
+    pub fn full_base(&mut self, ctx: &egui::Context, it: &Item, want: bool) -> Option<Arc<Base>> {
         // only from a finished base: its retouch is already done
         let base = self.base.clone().filter(|b| !b.pending && self.job.is_none())?;
         let f = &mut self.full;
         let key = self.base_key.clone();
-        if !want && f.key != key {
-            return None;
-        }
         if f.key != key {
+            if !want {
+                return None;
+            }
             f.key = key;
             f.base = None;
-            f.shown = None;
-            f.color_job = None;
             let slot = Arc::new(Mutex::new(None));
             f.job = Some(slot.clone());
             let (w, h, edits, ctx2) = (it.w, it.h, Edits::from_json(it.edits.as_ref()), ctx.clone());
             std::thread::spawn(move || {
                 let img = geometry(&base.retouched, w, h, edits.as_ref(), Some(FULL_LONG));
                 let guides = guides_for(&img, w, h, edits.as_ref());
-                *slot.lock().unwrap() = Some(Base { half: RgbImage::new(1, 1), img, guides, work: base.work.clone(), retouched: base.retouched.clone(), pending: false });
+                *slot.lock().unwrap() = Some(Base::new(img, guides, base.work.clone(), base.retouched.clone(), false));
                 ctx2.request_repaint();
             });
         }
@@ -170,46 +166,12 @@ impl Develop {
             f.job = None;
             f.base = Some(Arc::new(b));
         }
-        let adjust = adjust_of(it);
-        // a finished coloring lands as the texture
-        if let Some(done) = f.color_job.as_ref().and_then(|j| j.lock().unwrap().take()) {
-            f.color_job = None;
-            let (a, img) = done;
-            let ci = ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
-            match &mut f.tex {
-                Some(t) if t.size() == ci.size => t.set(ci, TEX_OPTS),
-                _ => f.tex = Some(ctx.load_texture("develop-full", ci, TEX_OPTS)),
-            }
-            f.shown = Some(a);
-        }
-        // recolor once the sliders have rested a moment
-        if f.seen.as_ref().map(|s| &s.0) != Some(&adjust) {
-            f.seen = Some((adjust.clone(), std::time::Instant::now()));
-        }
-        let rested = f.seen.as_ref().is_some_and(|s| s.1.elapsed().as_millis() > 180);
-        if want && f.color_job.is_none() && f.shown.as_ref() != Some(&adjust) {
-            if let Some(base) = f.base.clone() {
-                if rested {
-                    let job = Arc::new(Mutex::new(None));
-                    f.color_job = Some(job.clone());
-                    let (a, ctx2) = (adjust.clone(), ctx.clone());
-                    std::thread::spawn(move || {
-                        let mut img = base.img.clone();
-                        let (w, h) = (img.width() as usize, img.height() as usize);
-                        color::apply_with(&mut img, w, h, 3, &a, Some(&base.guides));
-                        *job.lock().unwrap() = Some((a, img));
-                        ctx2.request_repaint();
-                    });
-                } else {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                }
-            }
-        }
-        (f.shown.as_ref() == Some(&adjust)).then(|| f.tex.clone()).flatten()
+        f.base.clone()
     }
 
-    /// the texture to show (None until the first pass of the base is in)
-    pub fn texture(&mut self, ctx: &egui::Context, it: &Item) -> Option<TextureHandle> {
+    /// the current base (None until the first pass is in); starts a new one
+    /// when the retouch/crop changed, and recolors the small CPU copy
+    pub fn update(&mut self, ctx: &egui::Context, it: &Item) -> Option<Arc<Base>> {
         let key = base_key(it);
         if key != self.base_key {
             self.base_key = key;
@@ -230,7 +192,7 @@ impl Develop {
                     let last = !b.pending;
                     self.proxy = Some(b.work.clone());
                     self.base = Some(Arc::new(b));
-                    self.shown = None; // recolor
+                    self.shown = None; // recolor the small copy
                     self.error = None;
                     if last {
                         self.job = None;
@@ -244,35 +206,15 @@ impl Develop {
         }
         let base = self.base.clone()?;
         let adjust = adjust_of(it);
-        let changed = self.shown.as_ref() != Some(&adjust);
-        if changed && self.last_change.as_ref().map(|c| &c.0) != Some(&adjust) {
-            // a new value: mid-drag if the previous one was moments ago
-            self.last_change = Some((adjust.clone(), std::time::Instant::now()));
-        }
-        let dragging = self.last_change.as_ref().is_some_and(|c| c.1.elapsed().as_millis() < 160) && self.shown.is_some();
-        let want_full = !dragging;
-        if changed || self.tex.is_none() || (want_full && self.shown_half) {
-            let src = if want_full { &base.img } else { &base.half };
-            let mut img = src.clone();
+        if self.shown.as_ref() != Some(&adjust) {
+            // ≤560 px: well under a millisecond or two
+            let mut img = base.small.clone();
             let (w, h) = (img.width() as usize, img.height() as usize);
             color::apply_with(&mut img, w, h, 3, &adjust, Some(&base.guides));
-            let ci = ColorImage::from_rgb([w, h], img.as_raw());
-            match &mut self.tex {
-                Some(t) if t.size() == [w, h] => t.set(ci, TEX_OPTS),
-                Some(t) => t.set(ci, TEX_OPTS),
-                None => self.tex = Some(ctx.load_texture("develop", ci, TEX_OPTS)),
-            }
-            if want_full {
-                self.colored = Some(img);
-            }
+            self.colored = Some(img);
             self.shown = Some(adjust);
-            self.shown_half = !want_full;
         }
-        if self.shown_half {
-            // come back for the full-size render once the slider rests
-            ctx.request_repaint_after(std::time::Duration::from_millis(170));
-        }
-        self.tex.clone()
+        Some(base)
     }
 
     /// Remove fills still being computed (the "Filling…" pill)
@@ -386,12 +328,11 @@ fn make_base(path: &str, w: f64, h: f64, size: f64, edits: Option<&Edits>, work:
         let img = geometry(&retouched, w, h, edits, Some(DISPLAY_LONG));
         let t2 = std::time::Instant::now();
         let guides = guides_for(&img, w, h, edits);
-        let half = image::imageops::thumbnail(&img, (img.width() / 2).max(1), (img.height() / 2).max(1));
         if trace {
             eprintln!("[base] retouch→{:.0} geometry {:.0} guides {:.0} ms", (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             eprintln!("[base] {level:?} pending={pending} at {:.0} ms ({}x{})", t0.elapsed().as_secs_f64() * 1e3, work.width(), work.height());
         }
-        *slot.lock().unwrap() = Some(Ok(Base { img, half, guides, work: work.clone(), retouched, pending: pending && level != FillLevel::Full }));
+        *slot.lock().unwrap() = Some(Ok(Base::new(img, guides, work.clone(), retouched, pending && level != FillLevel::Full)));
         ctx.request_repaint();
         if !pending {
             break;

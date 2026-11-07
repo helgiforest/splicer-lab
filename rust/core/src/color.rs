@@ -617,3 +617,25 @@ pub fn apply_with(buf: &mut [u8], width: usize, height: usize, channels: usize, 
         }
     });
 }
+
+/// the GLImage shader's uniforms (App.jsx GLImage draw()), packed as the
+/// WGSL `Params` struct in app/src/gpu.rs: the white-balance matrix's three
+/// columns, then the scalars in vec4s. `guides`: the planes the shader
+/// samples, when there are any for this image (u_useGuide, u_airlight).
+pub fn gpu_params(adjust: &Adjust, guides: Option<&Guides>) -> [f32; 32] {
+    let c = compile(adjust);
+    let use_guide = c.needs_guides() && guides.is_some();
+    // pv 2's Bradford matrix (row-major here) or pv 1's gains on the diagonal
+    let m = c.wb_mat.unwrap_or([c.wb_gain[0], 0.0, 0.0, 0.0, c.wb_gain[1], 0.0, 0.0, 0.0, c.wb_gain[2]]);
+    let f = |v: f64| v as f32;
+    [
+        f(m[0]), f(m[3]), f(m[6]), 0.0,
+        f(m[1]), f(m[4]), f(m[7]), 0.0,
+        f(m[2]), f(m[5]), f(m[8]), 0.0,
+        f(c.sat_gain), f(c.exposure_gain), f(c.contrast_amt), f(c.highlight_gain),
+        f(c.shadow_gain), f(c.white_shift), f(c.black_shift), c.pv as f32,
+        f(c.vibrance), f(c.texture_amt), f(c.clarity_amt), f(c.dehaze_amt),
+        if use_guide { f(guides.unwrap().airlight) } else { 1.0 }, f(c.shoulder_knee), f(c.hi_stops), f(c.sh_stops),
+        f(c.contrast_s), f(c.whites_amt), f(c.blacks_amt), if use_guide { 1.0 } else { 0.0 },
+    ]
+}

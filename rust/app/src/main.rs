@@ -11,6 +11,7 @@ mod library_ops;
 mod loader;
 mod theme;
 mod tools;
+mod gpu;
 mod widgets;
 mod zoom;
 
@@ -91,6 +92,9 @@ struct Shot {
 impl App {
     fn new(cc: &eframe::CreationContext) -> App {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            gpu::init(rs);
+        }
         theme::fonts(&cc.egui_ctx);
         let path = splicer_core::data_dir().join("library.json");
         let (lib, load_error) = match Library::load(&path) {
