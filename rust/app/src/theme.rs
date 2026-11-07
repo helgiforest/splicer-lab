@@ -145,6 +145,9 @@ pub fn set(ctx: &egui::Context, light: bool) {
         s.interaction.tooltip_grace_time = 0.0;
         s.interaction.show_tooltips_only_when_still = false;
         s.spacing.menu_margin = egui::Margin::symmetric(9, 5);
+        // Chromium's inner scrollers (sidebar, grid, panels) stop dead at
+        // the edge — no iOS-style rubber-band bounce
+        s.spacing.scroll.kinetic.rubber_band = false;
         s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(12.0));
     });
 }
