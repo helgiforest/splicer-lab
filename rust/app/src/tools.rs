@@ -1041,11 +1041,9 @@ fn ai_field(app: &mut App, ui: &mut egui::Ui, p: Pal) -> bool {
         let tip = if needs_dl { format!("{tip} · downloads {lama_mb} MB once") } else { tip.to_string() };
         let resp = ui.interact(br, egui::Id::new(("ai", i)), Sense::click()).on_hover_text(tip);
         let on = cur == *m;
-        if on {
-            ui.painter().rect_filled(br, 7.0, p.seg_on);
-        }
+        let tt = crate::anim::seg_bg(ui, resp.id, br, 7.0, on, resp.hovered(), p.seg_on, Some(p.glass_hover));
         let label = if needs_dl && dl == Download::Idle { format!("{label} ↓") } else { label.to_string() };
-        ui.painter().text(br.center(), Align2::CENTER_CENTER, label, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if on { p.text } else { p.muted });
+        ui.painter().text(br.center(), Align2::CENTER_CENTER, label, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), crate::anim::mix(p.muted, p.text, tt));
         // "Max" without LaMa: the click is the go-ahead for its download
         // (MI-GAN covers every hole until it's in); clicking it again retries
         if resp.clicked() && needs_dl {

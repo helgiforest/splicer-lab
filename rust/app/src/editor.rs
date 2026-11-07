@@ -39,6 +39,8 @@ pub struct Editor {
     pub strip_centered: bool,
     /// the crop tool's aspect and flip, kept while the photo is open
     pub crop_aspect: (&'static str, bool),
+    /// the tool whose HUD is up, and since when (its `hudin` entrance)
+    hud_mode: Option<(Mode, f64)>,
     hist: Option<(u64, egui::TextureHandle)>,
     exif: Option<splicer_core::exif::Exif>,
     pub crop: Option<crate::crop::CropState>,
@@ -57,6 +59,7 @@ impl Editor {
             comparing: false,
             strip_centered: false,
             crop_aspect: ("free", false),
+            hud_mode: None,
             hist: None,
             exif: splicer_core::exif::read(std::path::Path::new(&it.path)),
             crop: None,
@@ -124,6 +127,9 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
 
     // ---- workspace: rail, stage, HUD
     let mode_now = app.editor.as_ref().unwrap().mode;
+    if mode_now == Mode::Develop {
+        app.editor.as_mut().unwrap().hud_mode = None; // the next tool's HUD slides in again
+    }
     let space = ctx.input(|i| i.key_down(Key::Space));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.canvas)).show(root, |ui| {
         let full = ui.max_rect();
@@ -139,7 +145,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
         };
         if mode_now == Mode::Crop {
             changed |= crate::crop::stage(app, ui, stage);
-            changed |= crate::crop::hud(app, ui, hud, p);
+            let (hud, mut hui) = hud_entrance(app, ui, hud, mode_now);
+            changed |= crate::crop::hud(app, &mut hui, hud, p);
             // the crop tool's snapshots join the one history right away
             let ed = app.editor.as_mut().unwrap();
             if let Some(c) = ed.crop.as_mut() {
@@ -161,7 +168,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
                 }
             }
             if tool && app.editor.as_ref().unwrap().mode != Mode::Develop {
-                changed |= crate::tools::hud(app, ui, hud, p);
+                let (hud, mut hui) = hud_entrance(app, ui, hud, mode_now);
+                changed |= crate::tools::hud(app, &mut hui, hud, p);
             }
             if app.editor.as_ref().unwrap().mode == Mode::Remove {
                 crate::tools::ai_prompt(app, ui, stage, p);
@@ -272,6 +280,27 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     if changed {
         app.mark_dirty();
     }
+}
+
+/// `.hud { animation: hudin .22s cubic-bezier(.2,.9,.25,1.1) }`: from 10px
+/// lower and transparent, when a tool starts (the floating WB HUD: none)
+fn hud_entrance(app: &mut App, ui: &mut egui::Ui, dock: Rect, mode: Mode) -> (Rect, egui::Ui) {
+    let now = ui.input(|i| i.time);
+    let ed = app.editor.as_mut().unwrap();
+    // Clone/Heal/Remove are one HUD (App.jsx mode "stamp")
+    let mode = if matches!(mode, Mode::Heal | Mode::Remove) { Mode::Clone } else { mode };
+    if ed.hud_mode.map(|m| m.0) != Some(mode) {
+        ed.hud_mode = Some((mode, now));
+    }
+    let since = ed.hud_mode.unwrap().1;
+    let k = if mode == Mode::Wb { 1.0 } else { ((now - since) / 0.22).clamp(0.0, 1.0) };
+    let e = crate::zoom::cubic_bezier(0.2, 0.9, 0.25, 1.1, k) as f32;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+    child.set_opacity(e.clamp(0.0, 1.0));
+    if k < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    (dock.translate(vec2(0.0, 10.0 * (1.0 - e))), child)
 }
 
 /// App.jsx undo()/redo(): one history across every tool; in the crop tool
@@ -578,9 +607,11 @@ fn rail(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) {
     glass(ui, rect, 14.0);
     let mut y = rect.top() + 5.0;
     // .rail-group.engaged: the three brushes boxed while the stamp tool is on
-    if stamp_on {
+    // .rail-group.engaged, transition .18s
+    let eng = crate::anim::t(ui.ctx(), egui::Id::new("rail-engaged"), stamp_on, 0.18);
+    if eng > 0.0 {
         let g = Rect::from_min_size(pos2(rect.left() + 5.0, rect.top() + 5.0 + 38.0 + 9.0), vec2(36.0, 3.0 * 36.0 + 2.0 * 2.0));
-        ui.painter().rect(g, 10.0, p.glass_hover, Stroke::new(1.0, p.glass_stroke), StrokeKind::Inside);
+        ui.painter().rect(g, 10.0, crate::anim::fade(p.glass_hover, eng), Stroke::new(1.0, crate::anim::fade(p.glass_stroke, eng)), StrokeKind::Inside);
     }
     let mut act: Option<Mode> = None;
     for (i, (icon, mode, tip)) in tools.iter().enumerate() {
@@ -594,19 +625,22 @@ fn rail(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) {
         let resp = ui.interact(r, egui::Id::new(("tool", i)), if disabled { Sense::hover() } else { Sense::click() });
         let resp = if disabled { resp } else { resp.on_hover_text(tip.as_str()) };
         let on = cur == *mode;
-        let pressed = resp.is_pointer_button_down_on();
-        let r2 = if pressed { Rect::from_center_size(r.center(), r.size() * 0.93) } else { r };
-        if on {
-            ui.painter().rect_filled(r2.translate(vec2(0.0, 2.0)).expand(2.0), 11.0, Color32::from_rgba_unmultiplied(243, 195, 79, 30));
-            ui.painter().rect_filled(r2, 9.0, p.accent);
-            ui.painter().hline(r2.left() + 6.0..=r2.right() - 6.0, r2.top() + 0.5, Stroke::new(1.0, Color32::from_white_alpha(89)));
-        } else if resp.hovered() && !disabled {
-            ui.painter().rect_filled(r2, 9.0, p.glass_hover);
+        // .tool: background/color .12s, opacity .12s, :active scale(.93) .08s
+        let id = egui::Id::new(("tool-anim", i));
+        let ton = crate::anim::t(ui.ctx(), id.with("on"), on, 0.12);
+        let th = crate::anim::t(ui.ctx(), id.with("h"), resp.hovered() && !disabled && !on, 0.12);
+        let td = crate::anim::t(ui.ctx(), id.with("d"), disabled, 0.12);
+        let tp = crate::anim::t(ui.ctx(), id.with("p"), resp.is_pointer_button_down_on() && !disabled, 0.08);
+        let r2 = Rect::from_center_size(r.center(), r.size() * (1.0 - 0.07 * tp));
+        if th > 0.0 {
+            ui.painter().rect_filled(r2, 9.0, crate::anim::fade(p.glass_hover, th));
         }
-        let mut c = if on { p.accent_ink } else if resp.hovered() { p.text } else { p.muted };
-        if disabled {
-            c = c.gamma_multiply(0.3);
+        if ton > 0.0 {
+            ui.painter().rect_filled(r2.translate(vec2(0.0, 2.0)).expand(2.0), 11.0, Color32::from_rgba_unmultiplied(243, 195, 79, (30.0 * ton) as u8));
+            ui.painter().rect_filled(r2, 9.0, crate::anim::fade(p.accent, ton));
+            ui.painter().hline(r2.left() + 6.0..=r2.right() - 6.0, r2.top() + 0.5, Stroke::new(1.0, Color32::from_white_alpha((89.0 * ton) as u8)));
         }
+        let c = crate::anim::mix(crate::anim::mix(p.muted, p.text, th), p.accent_ink, ton).gamma_multiply(1.0 - 0.7 * td);
         paint_icon(ui, icon, Rect::from_center_size(r2.center(), vec2(18.0, 18.0)), c);
         if resp.clicked() && !disabled {
             act = Some(*mode);
@@ -671,10 +705,8 @@ fn right_panel(app: &mut App, root: &mut egui::Ui, p: Pal, changed: &mut bool) {
             let tr = Rect::from_min_size(tabs.min + vec2(i as f32 * half, 0.0), vec2(half, 32.0)).shrink(2.0);
             let resp = ui.interact(tr, egui::Id::new(("tab", i)), Sense::click());
             let on = app.editor.as_ref().unwrap().tab == *t;
-            if on {
-                ui.painter().rect_filled(tr, 7.0, p.seg_on);
-            }
-            ui.painter().text(tr.center(), Align2::CENTER_CENTER, *label, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if on { p.text } else { p.muted });
+            let tt = crate::anim::seg_bg(ui, resp.id, tr, 7.0, on, resp.hovered(), p.seg_on, None);
+            ui.painter().text(tr.center(), Align2::CENTER_CENTER, *label, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), crate::anim::mix(p.muted, p.text, tt));
             if resp.clicked() {
                 app.editor.as_mut().unwrap().tab = *t;
             }
@@ -981,11 +1013,13 @@ fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
                         painter.circle_filled(c, 4.5, Color32::from_black_alpha(153));
                         painter.circle_filled(c, 3.0, p.accent);
                     }
+                    // .strip-item: transition outline-color .12s
                     let blue = Color32::from_rgb(0x4B, 0x9B, 0xFF);
-                    if idx == cur {
-                        painter.rect_stroke(rect, 5.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
-                    } else if sel {
-                        painter.rect_stroke(rect, 5.0, Stroke::new(2.0, blue), StrokeKind::Inside);
+                    let tcur = crate::anim::t(ui.ctx(), egui::Id::new(("strip-cur", idx)), idx == cur, 0.12);
+                    let tsel = crate::anim::t(ui.ctx(), egui::Id::new(("strip-sel", idx)), sel, 0.12);
+                    let oc = crate::anim::mix(crate::anim::fade(blue, tsel), p.accent, tcur);
+                    if tcur.max(tsel) > 0.0 {
+                        painter.rect_stroke(rect, 5.0, Stroke::new(2.0, oc), StrokeKind::Inside);
                     }
                     if sel {
                         // .scheck: 17px blue circle at 4,4, white check

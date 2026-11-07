@@ -117,10 +117,8 @@ fn seg(ui: &mut egui::Ui, options: &[(&str, bool)], p: Pal) -> Option<usize> {
         let lw = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), p.text).size().x + 22.0;
         let br = egui::Rect::from_min_size(egui::pos2(x, r.top() + 3.0), vec2(lw, 26.0));
         let resp = ui.interact(br, ui.id().with(("seg", label)), Sense::click());
-        if *on {
-            ui.painter().rect_filled(br, 6.0, p.seg_on);
-        }
-        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, *label, crate::theme::font(12.5, if *on { crate::theme::W_SEMIBOLD } else { 400 }), if *on { p.text } else { p.muted });
+        let tt = crate::anim::seg_bg(ui, resp.id, br, 6.0, *on, resp.hovered(), p.seg_on, None);
+        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, *label, crate::theme::font(12.5, if *on { crate::theme::W_SEMIBOLD } else { 400 }), crate::anim::mix(p.muted, p.text, tt));
         if resp.clicked() {
             out = Some(i);
         }

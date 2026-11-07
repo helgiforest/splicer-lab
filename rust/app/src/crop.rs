@@ -590,13 +590,9 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
         let br = Rect::from_min_size(pos2(x, seg.top() + 3.0), vec2(bw, 32.0));
         let r = ui.interact(br, egui::Id::new(("aspect", key)), Sense::click());
         let on = c.aspect == key;
-        if on {
-            ui.painter().rect_filled(br, 7.0, p.seg_on);
-        } else if r.hovered() {
-            ui.painter().rect_filled(br, 7.0, p.glass_hover);
-        }
+        let tt = crate::anim::seg_bg(ui, r.id, br, 7.0, on, r.hovered(), p.seg_on, Some(p.glass_hover));
         let lab = if c.flipped && key.contains(':') && key != "1:1" { let v: Vec<&str> = label.split(':').collect(); format!("{}:{}", v[1], v[0]) } else { label.to_string() };
-        ui.painter().text(br.center(), Align2::CENTER_CENTER, lab, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if on { p.text } else { p.muted });
+        ui.painter().text(br.center(), Align2::CENTER_CENTER, lab, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), crate::anim::mix(p.muted, p.text, tt));
         if r.clicked() {
             c.pick_aspect(key);
         }
@@ -698,10 +694,12 @@ fn sep(ui: &mut egui::Ui, p: Pal) {
 
 fn hud_icon(ui: &mut egui::Ui, name: &str, tip: &str, enabled: bool, p: Pal) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
-    if enabled && resp.hovered() {
-        ui.painter().rect_filled(r, 7.0, p.glass_hover);
+    // .ib: transition background/color .12s
+    let h = crate::anim::t(ui.ctx(), resp.id.with("h"), enabled && resp.hovered(), 0.12);
+    if h > 0.0 {
+        ui.painter().rect_filled(r, 7.0, crate::anim::fade(p.glass_hover, h));
     }
-    let col = if !enabled { p.faint.gamma_multiply(0.5) } else if resp.hovered() { p.text } else { p.muted };
+    let col = if !enabled { p.faint.gamma_multiply(0.5) } else { crate::anim::mix(p.muted, p.text, h) };
     paint_icon(ui, name, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), col);
     enabled && resp.on_hover_text(tip).clicked()
 }

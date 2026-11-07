@@ -134,7 +134,19 @@ pub fn set(ctx: &egui::Context, light: bool) {
     v.widgets.hovered.bg_fill = p.hover;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.stroke_soft);
     v.window_stroke = Stroke::new(1.0, p.stroke);
+    // .tip-bubble: raised, 1px stroke, radius 6, a soft drop shadow
+    v.window_fill = p.raised;
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(89) };
     ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        // Tip: a steady 1 s hold, every time (no grace, no stillness needed)
+        s.interaction.tooltip_delay = 1.0;
+        s.interaction.tooltip_grace_time = 0.0;
+        s.interaction.show_tooltips_only_when_still = false;
+        s.spacing.menu_margin = egui::Margin::symmetric(9, 5);
+        s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(12.0));
+    });
 }
 
 /// SF Pro / SF Mono from the system when present (what -apple-system and

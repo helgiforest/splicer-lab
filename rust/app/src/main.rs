@@ -3,6 +3,7 @@
 //! laid out and styled like the Electron app (src/App.jsx), on the same
 //! library.json and caches.
 
+mod anim;
 mod crop;
 mod develop;
 mod editor;
@@ -80,6 +81,8 @@ pub struct App {
     pub toast_act: Option<library_ops::ToastAct>,
     focused: bool,
     preview_due: bool,
+    /// mouse-wheel notches being scrolled out smoothly (Chromium-style)
+    wheel: Vec<WheelAnim>,
     /// App.jsx anchorIdx: the slot a Shift-click range starts from
     anchor: Option<usize>,
     /// the filmstrip's own Shift-click anchor
@@ -153,6 +156,7 @@ impl App {
             toast_act: None,
             focused: false,
             preview_due: false,
+            wheel: vec![],
             anchor: None,
             strip_anchor: None,
             tex_born: HashMap::new(),
@@ -458,7 +462,10 @@ impl App {
                 for n in 1..=5u8 {
                     let r = Rect::from_min_size(pos2(x, row.top() + 2.0), vec2(19.0, 19.0));
                     let resp = ui.interact(r, egui::Id::new(("side-star", n)), Sense::click()).on_hover_text(format!("Show ★{n} and up"));
-                    let c = if n <= self.min_rating { p.accent } else if resp.hovered() { p.muted } else { p.faint };
+                    // .side-rating button: transition color .1s
+                    let lit = anim::t(ui.ctx(), egui::Id::new(("star-lit", n)), n <= self.min_rating, 0.1);
+                    let hv = anim::t(ui.ctx(), egui::Id::new(("star-h", n)), resp.hovered(), 0.1);
+                    let c = anim::mix(anim::mix(p.faint, p.muted, hv), p.accent, lit);
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, "★", FontId::proportional(15.0), c);
                     if resp.clicked() {
                         self.min_rating = if self.min_rating == n { 0 } else { n };
@@ -667,15 +674,20 @@ impl App {
             painter.text(rect.center(), Align2::CENTER_CENTER, "can't open", FontId::proportional(11.0), p.faint);
         }
         let sel = self.selected.contains(&idx);
-        if sel {
-            painter.rect_stroke(rect, 6.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
+        // .cell outline-color .12s; .check opacity .12s
+        let ts = anim::t(ui.ctx(), egui::Id::new(("cell-sel", idx)), sel, 0.12);
+        let tc = anim::t(ui.ctx(), egui::Id::new(("cell-chk", idx)), hovered || selmode || sel, 0.12);
+        if ts > 0.0 {
+            painter.rect_stroke(rect, 6.0, Stroke::new(2.0, anim::fade(p.accent, ts)), StrokeKind::Inside);
         }
         // .check: 21px at 8,8 — on hover, or always in select mode
-        if hovered || selmode || sel {
+        if tc > 0.0 {
             let c = rect.left_top() + vec2(18.5, 18.5);
-            painter.circle(c, 10.5, if sel { p.accent } else { Color32::from_black_alpha(89) }, Stroke::new(1.5, if sel { p.accent } else { Color32::from_white_alpha(217) }));
+            let fill = anim::mix(Color32::from_black_alpha(89), p.accent, ts);
+            let ring = anim::mix(Color32::from_white_alpha(217), p.accent, ts);
+            painter.circle(c, 10.5, anim::fade(fill, tc), Stroke::new(1.5, anim::fade(ring, tc)));
             if sel {
-                paint_icon(ui, "check", Rect::from_center_size(c, vec2(12.0, 12.0)), p.accent_ink);
+                paint_icon(ui, "check", Rect::from_center_size(c, vec2(12.0, 12.0)), anim::fade(p.accent_ink, tc));
             }
         }
         if edited {
@@ -818,7 +830,58 @@ fn side_item(ui: &mut egui::Ui, icon: Option<&str>, label: &str, count: usize, o
     resp
 }
 
+/// one mouse-wheel notch: `total` points, spread over WHEEL_ANIM_S with an
+/// ease-out (Chromium's smooth wheel scrolling) instead of egui's 0.1 s jump
+struct WheelAnim {
+    total: egui::Vec2,
+    start: f64,
+    done: f32,
+    modifiers: egui::Modifiers,
+}
+const WHEEL_ANIM_S: f64 = 0.2;
+/// Chromium's pixelsPerLineStep
+const WHEEL_LINE_PX: f32 = 40.0;
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        let page = raw.screen_rect.map_or(800.0, |r| r.height());
+        // notched wheels (lines/pages) become animations; trackpads (points,
+        // with the system's own momentum) pass straight through
+        raw.events.retain(|e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if *unit != egui::MouseWheelUnit::Point && !modifiers.command && !modifiers.ctrl => {
+                let k = if *unit == egui::MouseWheelUnit::Line { WHEEL_LINE_PX } else { page };
+                self.wheel.push(WheelAnim { total: *delta * k, start: now, done: 0.0, modifiers: *modifiers });
+                false
+            }
+            _ => true,
+        });
+        // screenshot runs: a steady scroll to time frames under
+        if let Some(px) = std::env::var("SPLICER_SHOT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+            let at = std::env::var("SPLICER_SHOT_SCROLL_AT").ok().and_then(|v| { let mut it = v.split(',').filter_map(|x| x.parse::<f32>().ok()); Some(egui::pos2(it.next()?, it.next()?)) }).unwrap_or(egui::pos2(700.0, 400.0));
+            raw.events.push(egui::Event::PointerMoved(at));
+            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -px), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() });
+            ctx.request_repaint();
+        }
+        if self.wheel.is_empty() {
+            return;
+        }
+        let mut out = egui::Vec2::ZERO;
+        let mut mods = egui::Modifiers::default();
+        for a in &mut self.wheel {
+            let t = ((now - a.start) / WHEEL_ANIM_S).clamp(0.0, 1.0) as f32;
+            let e = 1.0 - (1.0 - t).powi(3); // ease-out cubic
+            out += a.total * (e - a.done);
+            a.done = e;
+            mods = a.modifiers;
+        }
+        self.wheel.retain(|a| a.done < 1.0);
+        if out != egui::Vec2::ZERO {
+            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: out, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: mods });
+        }
+        ctx.request_repaint();
+    }
+
     fn on_exit(&mut self) {
         if self.dirty.is_some() {
             self.save();
@@ -827,6 +890,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        let _ft = FrameTimer::new();
         self.take_loaded(&ctx);
         library_ops::poll(self);
         // watched folders resync at launch and whenever the window regains focus
@@ -871,6 +935,39 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(Key::Escape)) && !self.selected.is_empty() && self.ctx_menu.is_none() && self.export_dialog.is_none() {
             self.selected.clear();
             self.select_mode = false;
+        }
+    }
+}
+
+/// SPLICER_TRACE: per-frame UI time, averaged every 120 frames
+struct FrameTimer(std::time::Instant);
+impl FrameTimer {
+    fn new() -> FrameTimer {
+        FrameTimer(std::time::Instant::now())
+    }
+}
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        if std::env::var("SPLICER_TRACE").is_err() {
+            return;
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SUM: AtomicU64 = AtomicU64::new(0);
+        static MAX: AtomicU64 = AtomicU64::new(0);
+        static N: AtomicU64 = AtomicU64::new(0);
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        static GAP: AtomicU64 = AtomicU64::new(0);
+        if let Ok(mut l) = LAST.lock() {
+            if let Some(t) = *l {
+                GAP.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            *l = Some(std::time::Instant::now());
+        }
+        let us = self.0.elapsed().as_micros() as u64;
+        SUM.fetch_add(us, Ordering::Relaxed);
+        MAX.fetch_max(us, Ordering::Relaxed);
+        if N.fetch_add(1, Ordering::Relaxed) % 120 == 119 {
+            eprintln!("[frame] ui avg {:.2} ms, max {:.2} ms; longest gap between frames {:.1} ms", SUM.swap(0, Ordering::Relaxed) as f64 / 120e3, MAX.swap(0, Ordering::Relaxed) as f64 / 1e3, GAP.swap(0, Ordering::Relaxed) as f64 / 1e3);
         }
     }
 }

@@ -29,14 +29,16 @@ pub fn paint_icon(ui: &Ui, name: &str, rect: Rect, tint: Color32) {
 pub fn ghost_icon(ui: &mut Ui, name: &str, tip: &str, active: bool) -> Response {
     let p = theme::pal(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
-    let hov = resp.hovered();
-    if hov {
-        ui.painter().rect_filled(rect, 8.0, p.raised);
+    // .btn: transition background/border .15s
+    let h = crate::anim::t(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let a = crate::anim::t(ui.ctx(), resp.id.with("a"), active, 0.15);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, crate::anim::fade(p.raised, h));
     }
-    if active {
-        ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+    if a > 0.0 {
+        ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, crate::anim::fade(p.accent, a)), StrokeKind::Inside);
     }
-    let c = if active { p.accent } else if hov { p.text } else { p.muted };
+    let c = crate::anim::mix(crate::anim::mix(p.muted, p.text, h), p.accent, a);
     paint_icon(ui, name, Rect::from_center_size(rect.center(), vec2(15.0, 15.0)), c);
     resp.on_hover_text(tip)
 }
@@ -58,7 +60,8 @@ pub fn primary_button_w(ui: &mut Ui, icon_name: Option<&str>, label: &str, weigh
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.accent_ink);
     let w = 24.0 + galley.size().x + if icon_name.is_some() { 22.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
-    let fill = if resp.hovered() { Color32::from_rgb(0xf8, 0xcf, 0x6e) } else { p.accent };
+    let h = crate::anim::t(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let fill = crate::anim::mix(p.accent, Color32::from_rgb(0xf8, 0xcf, 0x6e), h);
     ui.painter().rect_filled(rect, 8.0, fill);
     let mut x = rect.left() + 12.0;
     if let Some(n) = icon_name {
@@ -113,18 +116,24 @@ pub fn range_track_b(ui: &mut Ui, value: &mut f64, min: f64, max: f64, origin: f
             }
         }
     }
-    let active = resp.dragged() || resp.is_pointer_button_down_on();
-    let hot = active || resp.hovered();
+    let active_now = resp.dragged() || resp.is_pointer_button_down_on();
+    let hot_now = active_now || resp.hovered();
+    // .track transitions: line height/thumb .14s, bubble .12s
+    let hot_t = crate::anim::t(ui.ctx(), resp.id.with("hot"), hot_now, 0.14);
+    let act_t = crate::anim::t(ui.ctx(), resp.id.with("act"), active_now, 0.14);
+    let bub_t = crate::anim::t(ui.ctx(), resp.id.with("bub"), active_now, 0.12);
+    let (active, hot) = (active_now, hot_now);
+    let _ = (active, hot);
     let y = rect.center().y;
     let pv = ((*value - min) / span).clamp(0.0, 1.0) as f32;
     let o = ((origin - min) / span).clamp(0.0, 1.0) as f32;
     let at = |t: f32| rect.left() + 7.0 + (rect.width() - 14.0) * t;
     let painter = ui.painter();
-    let lh = if hot { 3.0 } else { 2.0 };
+    let lh = 2.0 + hot_t;
     let line = Rect::from_min_max(pos2(rect.left(), y - lh), pos2(rect.right(), y + lh));
     match grad {
         Some([a, b]) => {
-            let k = if hot { 1.0 } else { 0.85 };
+            let k = 0.85 + 0.15 * hot_t;
             let (a, b) = (a.gamma_multiply(k), b.gamma_multiply(k));
             // rounded ends: caps in the end colors, a gradient between
             painter.circle_filled(pos2(line.left() + lh, y), lh, a);
@@ -154,22 +163,26 @@ pub fn range_track_b(ui: &mut Ui, value: &mut f64, min: f64, max: f64, origin: f
         painter.rect_filled(Rect::from_center_size(pos2(at(o), y), vec2(2.0, 10.0)), 1.0, c);
     }
     let c = pos2(at(pv), y);
-    let r = 7.0 * if active { 1.22 } else if hot { 1.12 } else { 1.0 };
-    if active {
-        painter.circle_filled(c, r + 6.0, p.accent_soft);
+    // ×1.12 hovered, ×1.22 dragged, with the accent halo fading in
+    let r = 7.0 * (1.0 + 0.12 * hot_t + 0.10 * act_t);
+    if act_t > 0.0 {
+        painter.circle_filled(c, r + 6.0 * act_t, crate::anim::fade(p.accent_soft, act_t));
     }
     painter.circle_filled(c + vec2(0.0, 1.0), r + 1.5, Color32::from_black_alpha(45));
     painter.circle(c, r, p.thumb, Stroke::new(1.0, p.thumb_ring));
-    if let (Some(text), true) = (bubble, active) {
+    if let (Some(text), true) = (bubble, bub_t > 0.0) {
         let g = painter.layout_no_wrap(text, theme::font(11.5, theme::W_650), p.tip_text);
         let bw = (g.size().x + 14.0).max(30.0);
-        let br = Rect::from_min_size(pos2(c.x - bw / 2.0, rect.bottom() - 21.0 - 22.0), vec2(bw, 22.0));
+        // translate(-50%, 4px) scale(.9) → none, opacity 0 → 1
+        let sc = 0.9 + 0.1 * bub_t;
+        let br = Rect::from_center_size(pos2(c.x, rect.bottom() - 21.0 - 11.0 + 4.0 * (1.0 - bub_t)), vec2(bw, 22.0) * sc);
         let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("bubble")));
         fg.add(egui::epaint::Shadow { offset: [0, 6], blur: 16, spread: 0, color: Color32::from_black_alpha(77) }.as_shape(br, CornerRadius::same(7)));
-        fg.rect_filled(br, 7.0, p.tip_bg);
+        let bg = crate::anim::fade(p.tip_bg, bub_t);
+        fg.rect_filled(br, 7.0, bg);
         let tip = [pos2(br.center().x - 4.0, br.bottom() - 0.5), pos2(br.center().x + 4.0, br.bottom() - 0.5), pos2(br.center().x, br.bottom() + 4.0)];
-        fg.add(egui::Shape::convex_polygon(tip.to_vec(), p.tip_bg, Stroke::NONE));
-        fg.galley(br.center() - g.size() / 2.0, g, p.tip_text);
+        fg.add(egui::Shape::convex_polygon(tip.to_vec(), bg, Stroke::NONE));
+        fg.galley(br.center() - g.size() / 2.0, g, crate::anim::fade(p.tip_text, bub_t));
     }
     resp
 }

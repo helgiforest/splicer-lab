@@ -282,7 +282,15 @@ fn cm_title(ui: &mut egui::Ui, t: &str, p: crate::theme::Pal) {
 
 /// the right-click menu
 pub fn menu(app: &mut App, ctx: &egui::Context) {
-    let Some(m) = app.ctx_menu.take() else { return };
+    // .ctxmenu { animation: menuin .13s ease } — fades in
+    let Some(m) = app.ctx_menu.take() else {
+        crate::anim::t(ctx, egui::Id::new("ctx-menu-in"), false, 0.0);
+        return;
+    };
+    let fade_in = crate::anim::t(ctx, egui::Id::new("ctx-menu-in"), true, 0.13);
+    if fade_in < 1.0 {
+        ctx.request_repaint();
+    }
     let p = pal(&egui::Ui::new(ctx.clone(), egui::Id::new("m"), egui::UiBuilder::new()));
     let mut keep = true;
     let presets: Vec<serde_json::Value> = app.lib.settings.get("exportPresets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -291,6 +299,7 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
     let at = egui::pos2(m.at.x.min(screen.right() - 268.0), m.at.y.min(screen.bottom() - h_est - 8.0));
     let mut drop_preset: Option<usize> = None;
     let resp = egui::Area::new(egui::Id::new("ctx-menu")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+        ui.set_opacity(fade_in);
         egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::same(6)).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: egui::Color32::from_black_alpha(110) }).show(ui, |ui| {
             ui.set_width(260.0);
             let item = |ui: &mut egui::Ui, name: &str, sub: &str, danger: bool| -> bool {

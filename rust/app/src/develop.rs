@@ -473,15 +473,20 @@ pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop, collapsed: &mu
         ui.add_space(7.0);
         let (hr, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
         ui.add_space(7.0);
-        if hresp.hovered() {
-            ui.painter().rect_filled(Rect::from_min_max(hr.min - vec2(8.0, 0.0), pos2(hr.right() - 62.0, hr.bottom())), 8.0, p.hover);
+        // .sec-toggle:hover, transition background .12s
+        let th = crate::anim::t(ui.ctx(), ui.id().with(("sec-h", gi)), hresp.hovered(), 0.12);
+        if th > 0.0 {
+            ui.painter().rect_filled(Rect::from_min_max(hr.min - vec2(8.0, 0.0), pos2(hr.right() - 62.0, hr.bottom())), 8.0, crate::anim::fade(p.hover, th));
         }
         let count = fields.iter().filter(|(k, _)| *field(&mut a, k) != 0.0).count();
         // the CHEVRON svg (12px, stroke 2.4 of 24), turned −90° when closed
         {
+            // rotate(-90deg) when closed, transition transform .2s
+            let tc = crate::anim::t(ui.ctx(), ui.id().with(("sec-c", gi)), collapsed[gi], 0.2);
+            let (sn, cs) = (-std::f32::consts::FRAC_PI_2 * tc).sin_cos();
             let c = pos2(hr.left() + 6.0, hr.center().y);
             let pts: [(f32, f32); 3] = [(-3.0, -1.5), (0.0, 1.5), (3.0, -1.5)];
-            let pts: Vec<_> = pts.iter().map(|&(x, y)| if collapsed[gi] { c + vec2(-y, x) } else { c + vec2(x, y) }).collect();
+            let pts: Vec<_> = pts.iter().map(|&(x, y)| c + vec2(x * cs - y * sn, x * sn + y * cs)).collect();
             ui.painter().add(egui::Shape::line(pts, Stroke::new(1.2, p.faint)));
         }
         // .sec-toggle: 12.5px, 650
@@ -543,8 +548,10 @@ pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop, collapsed: &mu
             ui.add_space(3.0);
             let v = field(&mut a, key);
             let (lr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            // .sl:hover .sl-label, transition color .12s
             let hov = ui.rect_contains_pointer(lr.expand2(vec2(0.0, 14.0)));
-            ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, *label, FontId::proportional(12.5), if hov { p.text } else { p.muted });
+            let tl = crate::anim::t(ui.ctx(), ui.id().with(("sl-h", *key)), hov, 0.12);
+            ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, *label, FontId::proportional(12.5), crate::anim::mix(p.muted, p.text, tl));
             let txt = if *v == 0.0 { "0".to_string() } else if *v > 0.0 { format!("+{}", *v as i64) } else { format!("−{}", (-*v) as i64) };
             ui.painter().text(lr.right_center(), Align2::RIGHT_CENTER, txt, crate::theme::font(12.0, crate::theme::W_SEMIBOLD), if *v == 0.0 { p.faint } else { p.accent_text });
             let grad = match *key {
