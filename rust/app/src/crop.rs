@@ -42,8 +42,8 @@ pub struct CropState {
     ih: f64,
     pub aspect: &'static str,
     pub flipped: bool,
-    undo: Vec<(Geo, &'static str, bool)>,
-    redo: Vec<(Geo, &'static str, bool)>,
+    /// snapshots taken this frame, moved into the editor's one history
+    pub snaps: Vec<(Geo, &'static str, bool)>,
     /// the view: crop-frame px → screen scale, fixed while dragging
     k: Option<f32>,
     /// the frame center's offset from the stage center (wheel zoom about
@@ -65,15 +65,19 @@ impl CropState {
             Some(e) if e.cw > 0.0 && e.ch > 0.0 => Geo { theta: e.theta, qx: e.qcx, qy: e.qcy, cw: e.cw, ch: e.ch },
             _ => Geo { theta: 0.0, qx: 0.0, qy: 0.0, cw: it.w, ch: it.h },
         };
-        CropState { g, start: g, iw: it.w, ih: it.h, aspect: "free", flipped: false, undo: vec![], redo: vec![], k: None, off: egui::Vec2::ZERO, drag: None, straighten_base: None, straighten_k: None, tex: None, job: None, auto_busy: None }
+        CropState { g, start: g, iw: it.w, ih: it.h, aspect: "free", flipped: false, snaps: vec![], k: None, off: egui::Vec2::ZERO, drag: None, straighten_base: None, straighten_k: None, tex: None, job: None, auto_busy: None }
     }
 
     fn snapshot(&mut self) {
-        self.undo.push((self.g, self.aspect, self.flipped));
-        if self.undo.len() > 50 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        self.snaps.push((self.g, self.aspect, self.flipped));
+    }
+
+    /// the frame of an undo step
+    pub fn restore(&mut self, s: (Geo, &'static str, bool)) {
+        (self.g, self.aspect, self.flipped) = s;
+        self.straighten_base = None;
+        self.k = None;
+        self.off = egui::Vec2::ZERO;
     }
 
     /// corners of a crop (offsets from its center, crop frame) in image coords
@@ -211,21 +215,6 @@ impl CropState {
         t - (t / 90.0).round() * 90.0
     }
 
-    pub fn undo(&mut self) {
-        if let Some(s) = self.undo.pop() {
-            self.redo.push((self.g, self.aspect, self.flipped));
-            (self.g, self.aspect, self.flipped) = s;
-            self.k = None;
-        }
-    }
-    pub fn redo(&mut self) {
-        if let Some(s) = self.redo.pop() {
-            self.undo.push((self.g, self.aspect, self.flipped));
-            (self.g, self.aspect, self.flipped) = s;
-            self.k = None;
-        }
-    }
-
     /// the whole photo (retouch + color, no crop) to draw under the frame
     fn texture(&mut self, ctx: &egui::Context, it: &Item) -> Option<TextureHandle> {
         if self.tex.is_none() && self.job.is_none() {
@@ -292,11 +281,16 @@ pub fn commit(app: &mut App) -> bool {
         return false;
     };
     ed.mode = Mode::Develop;
+    ed.crop_aspect = (c.aspect, c.flipped);
     if c.g == c.start {
         return false;
     }
     let it = &mut app.lib.items[ed.idx];
-    ed.dev.snapshot(it);
+    // no snapshot here: each crop action took its own (App.jsx apply())
+    for g in &c.snaps {
+        ed.dev.push(crate::develop::Snap { edits: it.edits.clone(), crop: Some(*g) });
+    }
+    ed.crop_aspect = (c.aspect, c.flipped);
     c.write(it);
     true
 }
@@ -687,14 +681,6 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     sep(ui, p);
     if done_button(ui, p) {
         done = true;
-    }
-    // ⌘Z / ⇧⌘Z inside crop
-    let (u, rd) = ui.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift, i.modifiers.command && i.key_pressed(egui::Key::Z) && i.modifiers.shift));
-    if u {
-        c.undo();
-    }
-    if rd {
-        c.redo();
     }
     if nothing_level {
         app.editor.as_mut().unwrap().tools.toast("Nothing to level by — no clear verticals or horizon");

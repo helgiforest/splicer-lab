@@ -37,6 +37,8 @@ pub struct Editor {
     comparing: bool,
     /// the filmstrip has scrolled this photo to its middle
     pub strip_centered: bool,
+    /// the crop tool's aspect and flip, kept while the photo is open
+    pub crop_aspect: (&'static str, bool),
     hist: Option<(u64, egui::TextureHandle)>,
     exif: Option<splicer_core::exif::Exif>,
     pub crop: Option<crate::crop::CropState>,
@@ -54,6 +56,7 @@ impl Editor {
             collapsed: sections_closed(),
             comparing: false,
             strip_centered: false,
+            crop_aspect: ("free", false),
             hist: None,
             exif: splicer_core::exif::read(std::path::Path::new(&it.path)),
             crop: None,
@@ -62,12 +65,17 @@ impl Editor {
         }
     }
 
+    /// the crop tool on the current edits, with the remembered aspect
+    pub fn begin_crop(&mut self, it: &Item) {
+        let mut c = crate::crop::CropState::begin(it);
+        (c.aspect, c.flipped) = self.crop_aspect;
+        self.crop = Some(c);
+        self.mode = Mode::Crop;
+    }
+
     pub fn debug_mode(&mut self, m: &str, it: &Item) {
         match m {
-            "crop" => {
-                self.mode = Mode::Crop;
-                self.crop = Some(crate::crop::CropState::begin(it));
-            }
+            "crop" => self.begin_crop(it),
             "info" => self.tab = Tab::Info,
             "remove" => self.mode = Mode::Remove,
             "clone" => self.mode = Mode::Clone,
@@ -95,13 +103,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     {
         let ed = app.editor.as_mut().unwrap();
         let it = &mut app.lib.items[idx];
-        if ed.mode != Mode::Crop {
-            if undo {
-                changed |= ed.dev.undo(it);
-            }
-            if redo {
-                changed |= ed.dev.redo(it);
-            }
+        if (undo || redo) && !typing {
+            changed |= undo_redo(ed, it, redo);
         }
         if let Some(r) = rate {
             if it.rating != r as u8 {
@@ -137,6 +140,14 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
         if mode_now == Mode::Crop {
             changed |= crate::crop::stage(app, ui, stage);
             changed |= crate::crop::hud(app, ui, hud, p);
+            // the crop tool's snapshots join the one history right away
+            let ed = app.editor.as_mut().unwrap();
+            if let Some(c) = ed.crop.as_mut() {
+                let it = &app.lib.items[ed.idx];
+                for g in c.snaps.drain(..) {
+                    ed.dev.push(crate::develop::Snap { edits: it.edits.clone(), crop: Some(g) });
+                }
+            }
         } else {
             let tool = mode_now != Mode::Develop;
             stage_view(app, ui, stage, p, !tool || space);
@@ -263,6 +274,37 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     }
 }
 
+/// App.jsx undo()/redo(): one history across every tool; in the crop tool
+/// the live frame comes back too, outside it a frame step is written into
+/// the edits
+fn undo_redo(ed: &mut Editor, it: &mut Item, redo: bool) -> bool {
+    use crate::develop::Snap;
+    let in_crop = ed.mode == Mode::Crop;
+    let cur = Snap { edits: it.edits.clone(), crop: ed.crop.as_ref().filter(|_| in_crop).map(|c| (c.g, c.aspect, c.flipped)) };
+    let got = if redo { ed.dev.pop_redo(cur) } else { ed.dev.pop_undo(cur) };
+    let Some(s) = got else { return false };
+    it.edits = s.edits;
+    if in_crop {
+        let c = ed.crop.as_mut().unwrap();
+        match s.crop {
+            Some(g) => c.restore(g),
+            None => {
+                let mut nc = crate::crop::CropState::begin(it);
+                (nc.aspect, nc.flipped) = (c.aspect, c.flipped);
+                *c = nc;
+            }
+        }
+    } else if let Some(g) = s.crop {
+        let mut c = crate::crop::CropState::begin(it);
+        c.restore(g);
+        c.write(it);
+        ed.crop_aspect = (g.1, g.2);
+    }
+    ed.tools.selected = None;
+    ed.tools.selected_eye = None;
+    true
+}
+
 fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
     let idx = app.editor.as_ref().unwrap().idx;
     egui::Panel::top("ed-top").exact_size(52.0).frame(egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(16, 0))).show(root, |ui| {
@@ -305,11 +347,14 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
                     // App.jsx reset(): everything back, applied at once
                     let ed = app.editor.as_mut().unwrap();
                     let it = &mut app.lib.items[idx];
-                    ed.dev.snapshot(it);
+                    let live = ed.crop.as_ref().filter(|_| ed.mode == Mode::Crop).map(|c| (c.g, c.aspect, c.flipped));
+                    ed.dev.push(crate::develop::Snap { edits: it.edits.clone(), crop: live });
                     it.edits = None;
                     ed.tools.selected = None;
                     ed.tools.selected_eye = None;
                     ed.tools.draft = None;
+                    // reset(): aspect free, not flipped
+                    ed.crop_aspect = ("free", false);
                     if ed.crop.is_some() {
                         ed.crop = Some(crate::crop::CropState::begin(it));
                     }
@@ -581,8 +626,7 @@ fn rail(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) {
         }
         Mode::Crop if in_view => {
             let ed = app.editor.as_mut().unwrap();
-            ed.crop = Some(crate::crop::CropState::begin(&app.lib.items[idx]));
-            ed.mode = Mode::Crop;
+            ed.begin_crop(&app.lib.items[idx]);
         }
         Mode::Crop => {
             if crate::crop::commit(app) {
@@ -996,5 +1040,74 @@ fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
     if hdl.dragged() {
         let nh = (h - hdl.drag_delta().y).clamp(FILMSTRIP_MIN_H, FILMSTRIP_MAX_H);
         app.set_setting("filmstripHeight", serde_json::Value::from(nh as f64));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> Item {
+        serde_json::from_value(serde_json::json!({"id": "t", "path": "/nonexistent.jpg", "name": "t.jpg", "w": 6774, "h": 4492, "edits": null})).unwrap()
+    }
+
+    /// App.jsx: one history — a crop step and a color step undo in order,
+    /// from any mode, and redo brings them back
+    #[test]
+    fn unified_undo() {
+        let mut it = item();
+        let mut ed = Editor::new(&it, 0);
+        // crop tool: a quarter turn, then Done
+        ed.begin_crop(&it);
+        ed.crop.as_mut().unwrap().rotate90(1.0);
+        let g = ed.crop.as_ref().unwrap().snaps.clone();
+        for s in g {
+            ed.dev.push(crate::develop::Snap { edits: it.edits.clone(), crop: Some(s) });
+        }
+        ed.crop.as_mut().unwrap().snaps.clear();
+        let c = ed.crop.take().unwrap();
+        c.write(&mut it);
+        ed.mode = Mode::Develop;
+        let turned = it.edits.clone();
+        assert_eq!(turned.as_ref().unwrap()["theta"].as_f64(), Some(90.0));
+        assert!(turned.as_ref().unwrap()["ch"].as_f64().unwrap() > 6000.0, "the turned frame keeps the long side: {turned:?}");
+        // a color change
+        ed.dev.snapshot(&it);
+        let mut a = crate::develop::adjust_of(&it);
+        a.exposure = 30.0;
+        crate::develop::set_adjust(&mut it, &a);
+        // undo: color off, crop kept
+        assert!(undo_redo(&mut ed, &mut it, false));
+        assert_eq!(it.edits, turned);
+        // undo: back to the original
+        assert!(undo_redo(&mut ed, &mut it, false));
+        assert!(it.edits.is_none(), "{:?}", it.edits);
+        // redo twice: the turn, then the color
+        assert!(undo_redo(&mut ed, &mut it, true));
+        assert_eq!(it.edits.as_ref().unwrap()["theta"].as_f64(), Some(90.0));
+        assert!(undo_redo(&mut ed, &mut it, true));
+        assert_eq!(crate::develop::adjust_of(&it).exposure, 30.0);
+        assert!(!undo_redo(&mut ed, &mut it, true));
+    }
+
+    /// inside the crop tool, undo walks the live frame back
+    #[test]
+    fn undo_in_crop() {
+        let it0 = item();
+        let mut it = it0.clone();
+        let mut ed = Editor::new(&it, 0);
+        ed.begin_crop(&it);
+        let start = ed.crop.as_ref().unwrap().g;
+        ed.crop.as_mut().unwrap().pick_aspect("1:1");
+        let snaps: Vec<_> = ed.crop.as_mut().unwrap().snaps.drain(..).collect();
+        for s in snaps {
+            ed.dev.push(crate::develop::Snap { edits: it.edits.clone(), crop: Some(s) });
+        }
+        assert_ne!(ed.crop.as_ref().unwrap().g, start);
+        assert!(undo_redo(&mut ed, &mut it, false));
+        assert_eq!(ed.crop.as_ref().unwrap().g, start);
+        assert_eq!(ed.crop.as_ref().unwrap().aspect, "free");
+        assert!(undo_redo(&mut ed, &mut it, true));
+        assert_eq!(ed.crop.as_ref().unwrap().aspect, "1:1");
     }
 }

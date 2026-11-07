@@ -68,8 +68,8 @@ pub struct Develop {
     shown: Option<Adjust>,
     /// the small copy colored on the CPU (histogram, grid preview)
     pub colored: Option<RgbImage>,
-    undo: Vec<Option<Value>>,
-    redo: Vec<Option<Value>>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
     pub zoom: f32,
     pub pan: egui::Vec2,
     /// a double-click zoom-to-fit in flight
@@ -277,32 +277,38 @@ impl Develop {
         self.job.is_none() && self.base.as_ref().is_some_and(|b| !b.pending)
     }
 
-    // ---- undo: snapshots of the whole edits object, taken before a change
+    // ---- undo (App.jsx hist: one history for everything, 50 deep)
+    /// before a change outside the crop tool
     pub fn snapshot(&mut self, it: &Item) {
-        self.undo.push(it.edits.clone());
-        if self.undo.len() > 200 {
+        self.push(Snap { edits: it.edits.clone(), crop: None });
+    }
+    pub fn push(&mut self, s: Snap) {
+        self.undo.push(s);
+        if self.undo.len() > 50 {
             self.undo.remove(0);
         }
         self.redo.clear();
     }
-    pub fn undo(&mut self, it: &mut Item) -> bool {
-        match self.undo.pop() {
-            Some(prev) => {
-                self.redo.push(std::mem::replace(&mut it.edits, prev));
-                true
-            }
-            None => false,
-        }
+    /// takes the state to go back to, keeping `current` for redo
+    pub fn pop_undo(&mut self, current: Snap) -> Option<Snap> {
+        let s = self.undo.pop()?;
+        self.redo.push(current);
+        Some(s)
     }
-    pub fn redo(&mut self, it: &mut Item) -> bool {
-        match self.redo.pop() {
-            Some(next) => {
-                self.undo.push(std::mem::replace(&mut it.edits, next));
-                true
-            }
-            None => false,
-        }
+    pub fn pop_redo(&mut self, current: Snap) -> Option<Snap> {
+        let s = self.redo.pop()?;
+        self.undo.push(current);
+        Some(s)
     }
+}
+
+/// one undo step: the photo's edits, plus — when taken in the crop tool —
+/// the live frame, aspect and flip (App.jsx snapshot: rect/view/aspect/
+/// flipped/adjust/stamp/redeye)
+#[derive(Clone)]
+pub struct Snap {
+    pub edits: Option<Value>,
+    pub crop: Option<(crate::crop::Geo, &'static str, bool)>,
 }
 
 fn guides_for(img: &RgbImage, w: f64, h: f64, edits: Option<&Edits>) -> Guides {
