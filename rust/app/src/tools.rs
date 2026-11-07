@@ -532,7 +532,7 @@ pub fn stamp_overlay(app: &mut App, ui: &mut egui::Ui, vm: ViewMap, stage: Rect,
                 None => {
                     if let Some(d) = ts.draft.as_mut() {
                         let (cx, cy) = (cur.0.clamp(0.0, vm.iw), cur.1.clamp(0.0, vm.ih));
-                        let spacing = ts.brush_radius.min(d.radius).max(1.0) * STAMP_DAB_SPACING;
+                        let spacing = ts.brush_radius.max(1.0) * STAMP_DAB_SPACING; // brushRadius · spacing, as in App.jsx
                         let dist = (cx - d.last.0).hypot(cy - d.last.1);
                         let steps = (dist / spacing).floor() as usize;
                         for i in 1..=steps {
