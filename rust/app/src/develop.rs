@@ -82,6 +82,9 @@ pub struct Develop {
     /// deep zoom: the same render at full working resolution (long edge
     /// ≤ FULL_LONG), with its own guides
     full: FullRes,
+    /// Before/After: the same framing with no retouch (its color is the
+    /// untouched adjust) — App.jsx displayAdjust/displayStamp while comparing
+    plain: FullRes,
 }
 
 /// the deep-zoom texture's long-edge cap (GPU texture limits, memory)
@@ -136,7 +139,40 @@ impl Develop {
             proxy: None,
             work: Arc::new(Mutex::new(None)),
             full: FullRes::default(),
+            plain: FullRes::default(),
         }
+    }
+
+    /// the compare view's base: the working pixels cropped/turned like the
+    /// photo, without strokes or red eye (made on first use, kept per crop)
+    pub fn plain_base(&mut self, ctx: &egui::Context, it: &Item) -> Option<Arc<Base>> {
+        let base = self.base.clone()?;
+        let mut geo = Edits::from_json(it.edits.as_ref()).unwrap_or_default();
+        geo.stamp = None;
+        geo.heal = None;
+        geo.redeye = None;
+        geo.adjust = None;
+        let key = format!("{}|{}|{}|{}|{}|{}", it.path, geo.theta, geo.qcx, geo.qcy, geo.cw, geo.ch);
+        let f = &mut self.plain;
+        if f.key != key {
+            f.key = key;
+            f.base = None;
+            let slot = Arc::new(Mutex::new(None));
+            f.job = Some(slot.clone());
+            let (w, h, ctx2) = (it.w, it.h, ctx.clone());
+            std::thread::spawn(move || {
+                let e = Some(&geo).filter(|g| g.cw > 0.0);
+                let img = geometry(&base.work, w, h, e, Some(DISPLAY_LONG));
+                let guides = guides_for(&img, w, h, e);
+                *slot.lock().unwrap() = Some(Base::new(img, guides, base.work.clone(), base.work.clone(), false));
+                ctx2.request_repaint();
+            });
+        }
+        if let Some(b) = f.job.as_ref().and_then(|s| s.lock().unwrap().take()) {
+            f.job = None;
+            f.base = Some(Arc::new(b));
+        }
+        f.base.clone()
     }
 
     /// the full-resolution base for deep zoom once it's made; asks for it

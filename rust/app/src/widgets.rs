@@ -196,3 +196,34 @@ pub fn badge(ui: &Ui, anchor: egui::Pos2, align: Align2, text: &str, color: Colo
 pub fn pal(ui: &Ui) -> Pal {
     theme::pal(ui.ctx())
 }
+
+/// an unstyled Chromium `<input type="range">` on macOS (the library's
+/// thumbnail-size slider has no CSS of its own): an 8px light track with a
+/// gray border, the blue fill up to a 15px blue thumb
+pub fn native_range(ui: &mut Ui, value: &mut f64, min: f64, max: f64, width: f32) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click_and_drag());
+    let r = 7.5;
+    let span = (max - min).max(1e-9);
+    if let Some(pos) = resp.interact_pointer_pos() {
+        if resp.dragged() || resp.clicked() || resp.drag_started() {
+            let t = ((pos.x - rect.left() - r) / (rect.width() - 2.0 * r)).clamp(0.0, 1.0) as f64;
+            let v = (min + t * span).round();
+            if v != *value {
+                *value = v;
+                resp.mark_changed();
+            }
+        }
+    }
+    let blue = Color32::from_rgb(50, 115, 246);
+    let blue_edge = Color32::from_rgb(98, 126, 182);
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 8.0));
+    let t = ((*value - min) / span).clamp(0.0, 1.0) as f32;
+    let cx = rect.left() + r + t * (rect.width() - 2.0 * r);
+    let painter = ui.painter();
+    painter.rect(track, 4.0, Color32::from_rgb(239, 239, 239), Stroke::new(1.0, Color32::from_rgb(178, 178, 178)), StrokeKind::Inside);
+    let fill = Rect::from_min_max(track.min, pos2(cx, track.max.y));
+    painter.rect(fill, 4.0, blue, Stroke::new(1.0, blue_edge), StrokeKind::Inside);
+    let thumb = if resp.is_pointer_button_down_on() { Color32::from_rgb(38, 96, 214) } else if resp.hovered() { Color32::from_rgb(44, 106, 232) } else { blue };
+    painter.circle_filled(pos2(cx, rect.center().y), r, thumb);
+    resp
+}

@@ -9,6 +9,7 @@ mod editor;
 mod export_ui;
 mod library_ops;
 mod loader;
+mod mac;
 mod theme;
 mod tools;
 mod gpu;
@@ -25,8 +26,8 @@ use widgets::{ghost_icon, paint_icon, pal};
 
 pub const GRID_TEX_LONG: u32 = 320;
 const MAX_TEXTURES: usize = 700;
-const SIDEBAR_MIN_W: f32 = 160.0;
-const SIDEBAR_MAX_W: f32 = 420.0;
+const SIDEBAR_MIN_W: f32 = 208.0;
+const SIDEBAR_MAX_W: f32 = 416.0;
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
@@ -72,10 +73,16 @@ pub struct App {
     pub pending_import: Vec<(std::sync::Arc<std::sync::Mutex<Option<Vec<Item>>>>, Option<(String, usize)>)>,
     pub ctx_menu: Option<library_ops::Menu>,
     pub lib_toast: Option<(String, std::time::Instant)>,
-    /// what "Undo" on the remove-folder toast brings back
-    pub undo_remove: Option<(Vec<Item>, Vec<serde_json::Value>)>,
+    /// what the toast's action button does (App.jsx toast(msg, {label, fn}))
+    pub toast_act: Option<library_ops::ToastAct>,
     focused: bool,
     preview_due: bool,
+    /// App.jsx anchorIdx: the slot a Shift-click range starts from
+    anchor: Option<usize>,
+    /// the filmstrip's own Shift-click anchor
+    pub strip_anchor: Option<usize>,
+    /// when each texture arrived (the 0.18 s fade-in of a Thumb)
+    tex_born: HashMap<String, std::time::Instant>,
 }
 
 /// SPLICER_SHOT=out.png [SPLICER_SHOT_OPEN=n] [SPLICER_SHOT_AT=secs]
@@ -115,7 +122,7 @@ impl App {
             });
         }
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6);
-        let thumb = lib.settings.get("thumb").and_then(|v| v.as_f64()).unwrap_or(200.0) as f32;
+        let thumb = 164.0; // App.jsx useState(164), not persisted
         let mut app = App {
             lib,
             load_error,
@@ -140,9 +147,12 @@ impl App {
             pending_import: vec![],
             ctx_menu: None,
             lib_toast: None,
-            undo_remove: None,
+            toast_act: None,
             focused: false,
             preview_due: false,
+            anchor: None,
+            strip_anchor: None,
+            tex_born: HashMap::new(),
             shot: std::env::var("SPLICER_SHOT").ok().map(|path| Shot {
                 path,
                 open: std::env::var("SPLICER_SHOT_OPEN").ok().and_then(|v| v.parse().ok()),
@@ -150,6 +160,32 @@ impl App {
                 requested: false,
             }),
         };
+        // App.jsx/main.cjs load-library: photos whose files are gone leave
+        // the library (with a toast); the rest get size and mtime refreshed
+        if app.load_error.is_none() && !app.lib.items.is_empty() {
+            let before = app.lib.items.len();
+            let mut touched = false;
+            app.lib.items.retain_mut(|it| match std::fs::metadata(&it.path) {
+                Ok(m) => {
+                    let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(it.mtime, |d| d.as_secs() as f64 * 1000.0 + d.subsec_nanos() as f64 / 1e6);
+                    if it.size_bytes != m.len() as f64 || (it.mtime - mt).abs() > 0.5 {
+                        it.size_bytes = m.len() as f64;
+                        it.extra.insert("size".into(), serde_json::Value::from(m.len()));
+                        it.mtime = mt;
+                        touched = true;
+                    }
+                    true
+                }
+                Err(_) => false,
+            });
+            let missing = before - app.lib.items.len();
+            if missing > 0 {
+                app.toast_lib(&format!("{missing} photo{} removed — files no longer on disk", if missing > 1 { "s" } else { "" }));
+            }
+            if missing > 0 || touched {
+                app.mark_dirty();
+            }
+        }
         app.refilter();
         app
     }
@@ -223,6 +259,7 @@ impl App {
                 Ok(img) => {
                     let opts = TextureOptions { magnification: egui::TextureFilter::Linear, minification: egui::TextureFilter::Linear, mipmap_mode: Some(egui::TextureFilter::Linear), ..Default::default() };
                     let tex = ctx.load_texture(&done.key, img, opts);
+                    self.tex_born.insert(done.key.clone(), std::time::Instant::now());
                     self.textures.insert(done.key.clone(), tex);
                     self.tex_order.push(done.key);
                 }
@@ -237,9 +274,14 @@ impl App {
         }
     }
 
+    /// App.jsx toast(): the one bottom-center toast, 2.6 s (6 s with an action)
     pub fn toast_lib(&mut self, msg: &str) {
         self.lib_toast = Some((msg.to_string(), std::time::Instant::now()));
-        self.undo_remove = None;
+        self.toast_act = None;
+    }
+    pub fn toast_with(&mut self, msg: &str, act: library_ops::ToastAct) {
+        self.toast_lib(msg);
+        self.toast_act = Some(act);
     }
 
     pub fn mark_dirty(&mut self) {
@@ -285,6 +327,11 @@ impl App {
 
     /// before the editor lets go of a photo: its preview, if it's final
     pub fn flush_preview(&mut self) {
+        // a crop in progress is kept, not dropped (App.jsx buildEdits reads
+        // the live frame on every way out)
+        if self.editor.as_ref().is_some_and(|e| e.mode == editor::Mode::Crop) && crate::crop::commit(self) {
+            self.mark_dirty();
+        }
         if self.preview_due && self.editor.as_ref().is_some_and(|e| e.dev.settled()) {
             self.write_preview();
         }
@@ -316,9 +363,13 @@ impl App {
                 ui.painter().circle_filled(dot.center(), 3.5, p.accent);
                 ui.add_space(-4.0);
                 brand(ui, p);
-                let up = ghost_icon(ui, "upload", "Import photos or a folder", false);
-                if up.clicked() {
-                    self.ctx_menu = Some(library_ops::Menu { at: up.rect.left_bottom() + vec2(0.0, 6.0), kind: library_ops::Ctx::Import });
+                if ghost_icon(ui, "upload", "Import photos or a folder", false).clicked() {
+                    // one native panel for files and folders, like Electron
+                    let paths = mac::pick_files_or_folder();
+                    if !paths.is_empty() {
+                        let ctx = ui.ctx().clone();
+                        library_ops::import(self, paths, &ctx);
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -327,6 +378,10 @@ impl App {
                         let ctx = ui.ctx().clone();
                         self.toggle_theme(&ctx);
                     }
+                    // the rest only with photos in the library (App.jsx)
+                    if self.lib.items.is_empty() {
+                        return;
+                    }
                     if !self.selected.is_empty() {
                         if ghost_icon(ui, "export", &format!("Export {} selected photos", self.selected.len()), false).clicked() {
                             let mut idxs: Vec<usize> = self.selected.iter().copied().collect();
@@ -334,33 +389,46 @@ impl App {
                             self.export_dialog = Some(export_ui::Dialog::new(export_ui::items_for(self, &idxs)));
                         }
                         if ghost_icon(ui, "reset", "Reset all edits on the selected photos", false).clicked() {
-                            for &i in &self.selected {
-                                self.lib.items[i].edits = None;
-                            }
-                            self.mark_dirty();
+                            self.reset_selected();
                         }
                         if ghost_icon(ui, "close", "Cancel selection", false).clicked() {
                             self.selected.clear();
                             self.select_mode = false;
                         }
                         ui.label(egui::RichText::new(self.selected.len().to_string()).size(13.0).color(p.muted));
+                        ui.add_space(4.0);
                     } else if ghost_icon(ui, "select", "Select photos", self.select_mode).clicked() {
                         self.select_mode = !self.select_mode;
                     }
-                    ui.add_space(6.0);
-                    ui.allocate_ui(vec2(110.0, 20.0), |ui| {
-                        let mut v = self.thumb as f64;
-                        if widgets::range_track(ui, &mut v, 96.0, 280.0, 96.0, None).changed() {
-                            self.thumb = v as f32;
-                        }
-                    });
-                    if ghost_icon(ui, "sort", if self.sort_desc { "Newest first" } else { "Oldest first" }, false).clicked() {
+                    let mut v = self.thumb as f64;
+                    if widgets::native_range(ui, &mut v, 96.0, 280.0, 110.0).changed() {
+                        self.thumb = v as f32;
+                    }
+                    if ghost_icon(ui, "sort", if self.sort_desc { "Sort: Newest first" } else { "Sort: Oldest first" }, false).clicked() {
                         self.sort_desc = !self.sort_desc;
                         self.refilter();
                     }
                 });
             });
         });
+    }
+
+    /// App.jsx resetSelected: every selected photo back to the original,
+    /// with Undo on the toast
+    fn reset_selected(&mut self) {
+        let mut idxs: Vec<usize> = self.selected.iter().copied().collect();
+        idxs.sort();
+        if idxs.is_empty() {
+            return;
+        }
+        let prev: Vec<(String, Option<serde_json::Value>)> = idxs.iter().map(|&i| (self.lib.items[i].id.clone(), self.lib.items[i].edits.clone())).collect();
+        for &i in &idxs {
+            self.lib.items[i].edits = None;
+        }
+        self.textures.retain(|k, _| !k.starts_with("t:"));
+        self.mark_dirty();
+        let n = idxs.len();
+        self.toast_with(&format!("Reset {n} photo{}", if n == 1 { "" } else { "s" }), library_ops::ToastAct::UndoReset(prev));
     }
 
     fn sidebar(&mut self, root: &mut egui::Ui) {
@@ -462,22 +530,41 @@ impl App {
             return;
         }
         if self.lib.items.is_empty() {
+            // .empty: icon, h2, p, the import button; 14px gaps, centered
             let mut go = false;
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() / 2.0 - 80.0).max(0.0));
-                let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                paint_icon(ui, "upload", r, p.faint);
-                ui.add_space(14.0);
-                ui.label(egui::RichText::new("Your library is empty").size(17.0).family(theme::family(theme::W_SEMIBOLD)).color(p.text));
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Import photos or a folder, or drop them here").size(13.0).color(p.muted));
-                ui.add_space(16.0);
-                go = widgets::primary_button(ui, Some("upload"), "Import…").clicked();
+            let text = "Drop photos or folders anywhere in this window, or use the import button. Originals on disk are never modified — every edit can be reverted.";
+            let pg = ui.painter().layout(text.to_string(), FontId::proportional(13.0), p.muted, 340.0);
+            let total = 46.0 + 14.0 + 20.0 + 14.0 + pg.size().y * 1.1 + 14.0 + 6.0 + 34.0;
+            let full = ui.max_rect();
+            let mut y = full.center().y - total / 2.0;
+            let cx = full.center().x;
+            // the photo-frame svg (24 viewBox, stroke 1.4, faint)
+            let k = 46.0 / 24.0;
+            let o = pos2(cx - 23.0, y);
+            let at = |x: f32, yy: f32| o + vec2(x * k, yy * k);
+            let st = Stroke::new(1.4 * k, p.faint);
+            ui.painter().rect_stroke(Rect::from_min_max(at(3.0, 5.0), at(21.0, 19.0)), 2.0 * k, st, StrokeKind::Middle);
+            ui.painter().circle_stroke(at(8.5, 10.0), 1.6 * k, st);
+            ui.painter().add(egui::Shape::line(vec![at(21.0, 15.0), at(16.0, 10.0), at(7.0, 19.0)], st));
+            y += 46.0 + 14.0;
+            let hg = ui.painter().layout_no_wrap("Your library is empty".into(), theme::font(17.0, theme::W_SEMIBOLD), p.text);
+            ui.painter().galley(pos2(cx - hg.size().x / 2.0, y), hg.clone(), p.text);
+            y += hg.size().y + 14.0;
+            let pg = ui.painter().layout_job({
+                let mut j = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(13.0), p.muted, 340.0);
+                j.halign = egui::Align::Center;
+                j
             });
+            ui.painter().galley(pos2(cx, y), pg.clone(), p.muted);
+            y += pg.size().y + 14.0 + 6.0;
+            let bw = ui.painter().layout_no_wrap("Import photos or a folder".into(), theme::font(13.0, theme::W_SEMIBOLD), p.accent_ink).size().x + 24.0 + 22.0;
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(cx - bw / 2.0, y), vec2(bw, 34.0))));
+            go = widgets::primary_button(&mut child, Some("upload"), "Import photos or a folder").clicked();
             if go {
                 let ctx = ui.ctx().clone();
-                if let Some(f) = rfd::FileDialog::new().set_title("Import a folder").pick_folder() {
-                    library_ops::import(self, vec![f], &ctx);
+                let paths = mac::pick_files_or_folder();
+                if !paths.is_empty() {
+                    library_ops::import(self, paths, &ctx);
                 }
             }
             return;
@@ -488,7 +575,8 @@ impl App {
         let tile = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
         let rows = self.visible.len().div_ceil(cols);
         let mut open = None;
-        let (shift, cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        let (shift, cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+        let selmode = self.select_mode || !self.selected.is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, tile + gap, rows, |ui, range| {
             for r in range {
                 let (row_rect, _) = ui.allocate_exact_size(vec2(avail, tile + gap), Sense::hover());
@@ -497,28 +585,33 @@ impl App {
                     let Some(&idx) = self.visible.get(slot) else { break };
                     let rect = Rect::from_min_size(row_rect.min + vec2(c as f32 * (tile + gap), 0.0), vec2(tile, tile));
                     let resp = ui.interact(rect, ui.scope_id().with(("cell", idx)), Sense::click());
+                    let resp = resp.on_hover_text_at_pointer(self.lib.items[idx].name.clone());
                     if resp.secondary_clicked() {
                         let mut ids: Vec<usize> = if self.selected.contains(&idx) { self.selected.iter().copied().collect() } else { vec![idx] };
                         ids.sort();
                         self.ctx_menu = Some(library_ops::Menu { at: resp.interact_pointer_pos().unwrap_or(rect.center()), kind: library_ops::Ctx::Export(ids) });
                     }
                     if resp.clicked() {
-                        if self.select_mode || cmd {
+                        // the .check circle toggles without opening
+                        let check = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(21.0, 21.0));
+                        let on_check = resp.interact_pointer_pos().is_some_and(|q| check.contains(q));
+                        // App.jsx cellClick
+                        if shift && self.anchor.is_some() {
+                            let a = self.anchor.unwrap().min(self.visible.len().saturating_sub(1));
+                            for s in a.min(slot)..=a.max(slot) {
+                                self.selected.insert(self.visible[s]);
+                            }
+                        } else if cmd || selmode || on_check {
                             if !self.selected.remove(&idx) {
                                 self.selected.insert(idx);
                             }
-                        } else if shift {
-                            if let Some(a) = self.cursor.and_then(|c| self.visible.iter().position(|&v| v == c)) {
-                                for s in a.min(slot)..=a.max(slot) {
-                                    self.selected.insert(self.visible[s]);
-                                }
-                            }
+                            self.anchor = Some(slot);
                         } else {
                             open = Some(idx);
                         }
                         self.cursor = Some(idx);
                     }
-                    self.cell(ui, rect, idx, resp.hovered(), p);
+                    self.cell(ui, rect, idx, resp.hovered(), selmode, p);
                 }
             }
         });
@@ -527,15 +620,43 @@ impl App {
         }
     }
 
-    fn cell(&mut self, ui: &egui::Ui, rect: Rect, idx: usize, hovered: bool, p: theme::Pal) {
+    fn cell(&mut self, ui: &egui::Ui, rect: Rect, idx: usize, hovered: bool, selmode: bool, p: theme::Pal) {
         let (key, rating, edited) = {
             let it = &self.lib.items[idx];
             (Self::item_key("t", it), it.rating, it.is_edited())
         };
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, p.raised);
-        if let Some(t) = self.item_texture("t", idx, Kind::Thumb, GRID_TEX_LONG) {
-            cover(&painter, rect, &t, 6.0);
+        let tex = self.item_texture("t", idx, Kind::Thumb, GRID_TEX_LONG);
+        // .cell: a shimmer (raised → hover → raised, 1.5 s) until the
+        // image is in, which then fades in over .18 s
+        let fade = tex.as_ref().and_then(|_| self.tex_born.get(&key)).map_or(1.0, |t| (t.elapsed().as_secs_f32() / 0.18).min(1.0));
+        if tex.is_none() || fade < 1.0 {
+            painter.rect_filled(rect, 6.0, p.raised);
+            let t = (ui.input(|i| i.time) as f32 / 1.5).fract();
+            let w = rect.width() * 2.0;
+            let cx = rect.right() + rect.width() - t * w; // the band sweeps right → left
+            let band = rect.width() * 0.2;
+            let skew = rect.height() * (20f32).to_radians().tan();
+            let mut mesh = egui::Mesh::default();
+            let (c0, c1) = (p.raised, p.hover);
+            for (dx, col) in [(-band, c0), (0.0, c1), (band, c0)] {
+                mesh.colored_vertex(pos2(cx + dx + skew / 2.0, rect.top()), col);
+                mesh.colored_vertex(pos2(cx + dx - skew / 2.0, rect.bottom()), col);
+            }
+            for i in 0..2u32 {
+                let b = i * 2;
+                mesh.add_triangle(b, b + 1, b + 2);
+                mesh.add_triangle(b + 1, b + 3, b + 2);
+            }
+            painter.add(mesh);
+            ui.ctx().request_repaint();
+        }
+        if let Some(t) = &tex {
+            cover(&painter, rect, t, 6.0);
+            if fade < 1.0 {
+                // fade in: the shimmer showing through less and less
+                painter.rect_filled(rect, 6.0, p.raised.gamma_multiply(1.0 - fade));
+            }
         } else if self.failed.contains_key(&key) {
             painter.text(rect.center(), Align2::CENTER_CENTER, "can't open", FontId::proportional(11.0), p.faint);
         }
@@ -543,9 +664,10 @@ impl App {
         if sel {
             painter.rect_stroke(rect, 6.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
         }
-        if (hovered && self.select_mode) || self.select_mode || sel {
+        // .check: 21px at 8,8 — on hover, or always in select mode
+        if hovered || selmode || sel {
             let c = rect.left_top() + vec2(18.5, 18.5);
-            painter.circle(c, 10.5, if sel { p.accent } else { Color32::from_black_alpha(90) }, Stroke::new(1.5, if sel { p.accent } else { Color32::from_white_alpha(217) }));
+            painter.circle(c, 10.5, if sel { p.accent } else { Color32::from_black_alpha(89) }, Stroke::new(1.5, if sel { p.accent } else { Color32::from_white_alpha(217) }));
             if sel {
                 paint_icon(ui, "check", Rect::from_center_size(c, vec2(12.0, 12.0)), p.accent_ink);
             }
@@ -554,7 +676,11 @@ impl App {
             widgets::badge(ui, rect.right_bottom() + vec2(-7.0, -7.0), Align2::RIGHT_BOTTOM, "EDITED", p.accent);
         }
         if rating > 0 {
-            widgets::badge(ui, rect.left_bottom() + vec2(7.0, -7.0), Align2::LEFT_BOTTOM, &"★".repeat(rating as usize), p.accent);
+            // .rbadge: 9px, padding 2/5, letter-spacing −0.5
+            let g = widgets::spaced(ui, &"★".repeat(rating as usize), FontId::proportional(9.0), p.accent, -0.5);
+            let br = Align2::LEFT_BOTTOM.anchor_size(rect.left_bottom() + vec2(7.0, -7.0), g.size() + vec2(10.0, 4.0));
+            painter.rect_filled(br, 5.0, Color32::from_black_alpha(140));
+            painter.galley(br.min + vec2(5.0, 2.0), g, p.accent);
         }
     }
 
@@ -723,6 +849,7 @@ impl eframe::App for App {
             export_ui::show(self, &ctx);
             export_ui::progress(self, &ctx);
             library_ops::menu(self, &ctx);
+            library_ops::toast(self, &ctx);
             return;
         }
         let p = pal(root);

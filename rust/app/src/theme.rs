@@ -31,6 +31,8 @@ pub struct Pal {
     pub thumb: Color32,
     pub thumb_ring: Color32,
     pub tip_bg: Color32,
+    pub kbd_bg: Color32,
+    pub kbd_stroke: Color32,
     pub tip_text: Color32,
 }
 
@@ -69,6 +71,8 @@ pub const DARK: Pal = Pal {
     thumb: rgb(0xF4F5F7),
     thumb_ring: rgba(0, 0, 0, 0.35),
     tip_bg: rgb(0x2A2E38),
+    kbd_bg: rgba(255, 255, 255, 0.07),
+    kbd_stroke: rgba(255, 255, 255, 0.12),
     tip_text: rgb(0xF2F3F5),
 };
 
@@ -98,6 +102,8 @@ pub const LIGHT: Pal = Pal {
     thumb: rgb(0xFFFFFF),
     thumb_ring: rgba(18, 20, 26, 0.22),
     tip_bg: rgb(0x1F2128),
+    kbd_bg: rgba(18, 20, 26, 0.06),
+    kbd_stroke: rgba(18, 20, 26, 0.14),
     tip_text: rgb(0xF4F5F7),
 };
 

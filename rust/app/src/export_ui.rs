@@ -38,6 +38,8 @@ pub struct Progress {
     pub total: usize,
     pub name: String,
     pub finished: Option<(usize, usize, Option<PathBuf>)>,
+    /// a preset export: its name (the result reads "name": exported n → dir)
+    pub preset: Option<String>,
 }
 
 impl Dialog {
@@ -283,19 +285,31 @@ pub fn progress(app: &mut App, ctx: &egui::Context) {
     let p = pal(&egui::Ui::new(ctx.clone(), egui::Id::new("y"), egui::UiBuilder::new()));
     let g = pr.lock().unwrap();
     let text = match &g.finished {
-        Some((ok, failed, _)) => if *failed > 0 { format!("Exported {ok}, {failed} failed") } else if *ok == 1 { "Photo exported".into() } else { format!("Exported {ok} photos") },
-        None => if g.total > 1 { format!("Exporting {} / {} — {}", g.done + 1, g.total, g.name) } else { format!("Exporting {}…", g.name) },
+        // App.jsx runPreset / runExport flashBusy texts
+        Some((ok, failed, dir)) => {
+            let fail = if *failed > 0 { format!(", {failed} failed") } else { String::new() };
+            match &g.preset {
+                Some(name) => format!("\"{name}\": exported {ok}{fail} → {}", dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+                None if g.total > 1 => format!("Exported {ok}{fail}"),
+                None => "Photo exported".into(),
+            }
+        }
+        None if g.name.is_empty() => if g.total > 1 { format!("Exporting {}…", g.total) } else { "Exporting…".into() },
+        None => format!("Exporting {} / {} — {}…", g.done + 1, g.total, g.name),
     };
     let done = g.finished.is_some();
     drop(g);
-    egui::Area::new(egui::Id::new("export-pill")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 10.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+    // .topbar-progress: centered in the 52px top bar, ≤46% wide, ellipsized
+    let maxw = ctx.content_rect().width() * 0.46 - 28.0;
+    egui::Area::new(egui::Id::new("export-pill")).pivot(egui::Align2::CENTER_CENTER).fixed_pos(egui::pos2(ctx.content_rect().center().x, 26.0)).order(egui::Order::Foreground).interactable(false).show(ctx, |ui| {
         egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.stroke)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
-            ui.label(RichText::new(text).size(13.0).color(p.text));
+            ui.set_max_width(maxw);
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)).truncate());
         });
     });
     if done {
         let t = *app.export_done_at.get_or_insert_with(std::time::Instant::now);
-        if t.elapsed().as_secs_f32() > 3.0 {
+        if t.elapsed().as_secs_f32() > 2.6 {
             app.export_progress = None;
             app.export_done_at = None;
         } else {

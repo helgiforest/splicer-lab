@@ -157,74 +157,120 @@ pub fn remove_folder(app: &mut App, label: &str) {
     app.filter = crate::Filter::All;
     app.refilter();
     app.mark_dirty();
-    app.toast_lib(&format!("Removed \"{}\" ({n} photo{}) — files stay on disk", label.rsplit('/').next().unwrap_or(label), if n > 1 { "s" } else { "" }));
-    app.undo_remove = Some((gone, roots_before));
+    app.toast_with(&format!("Removed \"{}\" ({n} photo{}) — files stay on disk", label.rsplit('/').next().unwrap_or(label), if n > 1 { "s" } else { "" }), ToastAct::UndoRemove(gone, roots_before));
 }
 
-fn undo_remove(app: &mut App) {
-    if let Some((items, roots)) = app.undo_remove.take() {
-        let have: std::collections::HashSet<String> = app.lib.items.iter().map(|i| i.path.clone()).collect();
-        app.lib.items.extend(items.into_iter().filter(|i| !have.contains(&i.path)));
-        app.lib.watched_roots = roots;
-        app.lib_toast = None;
-        app.refilter();
-        app.mark_dirty();
+/// a toast's action
+pub enum ToastAct {
+    /// removeFolder's Undo: the items and the watched roots before
+    UndoRemove(Vec<splicer_core::library::Item>, Vec<serde_json::Value>),
+    /// resetSelected's Undo: (item id, edits before)
+    UndoReset(Vec<(String, Option<serde_json::Value>)>),
+}
+
+fn run_act(app: &mut App, act: ToastAct) {
+    match act {
+        ToastAct::UndoRemove(items, roots) => {
+            let have: std::collections::HashSet<String> = app.lib.items.iter().map(|i| i.id.clone()).collect();
+            app.lib.items.extend(items.into_iter().filter(|i| !have.contains(&i.id)));
+            app.lib.watched_roots = roots;
+            app.refilter();
+            app.mark_dirty();
+            app.toast_lib("Restored");
+        }
+        ToastAct::UndoReset(prev) => {
+            for (id, e) in prev {
+                if let Some(it) = app.lib.items.iter_mut().find(|i| i.id == id) {
+                    it.edits = e;
+                }
+            }
+            app.textures.retain(|k, _| !k.starts_with("t:"));
+            app.mark_dirty();
+            app.toast_lib("Restored edits");
+        }
     }
 }
 
-/// the library's toast pill, bottom centre (with Undo after a removal)
+/// .toast: bottom 26px, centered; raised, stroke, radius 10, padding 10/18,
+/// 13px; slides in (.22s, 8px); the action (UNDO) in accent
 pub fn toast(app: &mut App, ctx: &egui::Context) {
     let Some((msg, at)) = app.lib_toast.clone() else { return };
-    let life = if app.undo_remove.is_some() { 6.0 } else { 3.2 };
+    let life = if app.toast_act.is_some() { 6.0 } else { 2.6 };
     let t = at.elapsed().as_secs_f32();
     if t > life {
         app.lib_toast = None;
-        app.undo_remove = None;
+        app.toast_act = None;
         return;
     }
     let p = pal(&egui::Ui::new(ctx.clone(), egui::Id::new("t"), egui::UiBuilder::new()));
     let screen = ctx.content_rect();
-    let alpha = ((life - t) / 0.25).clamp(0.0, 1.0).min((t / 0.15).clamp(0.0, 1.0));
-    let mut undo = false;
-    egui::Area::new(egui::Id::new("lib-toast")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -24.0)).show(ctx, |ui| {
-        ui.set_opacity(alpha);
-        egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(16, 10)).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: egui::Color32::from_black_alpha(90) }).show(ui, |ui| {
+    let k = (t / 0.22).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new("lib-toast")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -26.0 + 8.0 * (1.0 - ease))).show(ctx, |ui| {
+        ui.set_opacity(ease);
+        egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(18, 10)).shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: egui::Color32::from_black_alpha(115) }).show(ui, |ui| {
             ui.set_max_width(screen.width() - 80.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 ui.label(RichText::new(&msg).size(13.0).color(p.text));
-                if app.undo_remove.is_some() {
-                    ui.add_space(8.0);
+                if app.toast_act.is_some() {
                     // .toast-act: 13px 600, uppercase, letter-spacing .05em
                     let g = crate::widgets::spaced(ui, "UNDO", crate::theme::font(13.0, crate::theme::W_SEMIBOLD), p.accent, 0.65);
                     let (r, resp) = ui.allocate_exact_size(g.size(), Sense::click());
                     ui.painter().galley(r.min, g, p.accent);
                     if resp.hovered() {
                         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.accent));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if resp.clicked() {
-                        undo = true;
-                    }
+                    clicked = resp.clicked();
                 }
             });
         });
     });
-    if undo {
-        undo_remove(app);
+    if clicked {
+        app.lib_toast = None;
+        if let Some(act) = app.toast_act.take() {
+            run_act(app, act);
+        }
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    ctx.request_repaint_after(std::time::Duration::from_millis(if k < 1.0 { 16 } else { 200 }));
 }
 
-/// the overlay while files are dragged over the window
+/// .dropveil while files are dragged over the window: inset 10px, a 2px
+/// dashed accent border, radius 14, a faint accent wash, accent 600 text
 pub fn drop_hint(ctx: &egui::Context) {
     if !ctx.input(|i| !i.raw.hovered_files.is_empty()) {
         return;
     }
     let p = pal(&egui::Ui::new(ctx.clone(), egui::Id::new("d"), egui::UiBuilder::new()));
-    let r = ctx.content_rect().shrink(12.0);
+    let r = ctx.content_rect().shrink(10.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
-    painter.rect_filled(r, 14.0, p.bg.gamma_multiply(0.85));
-    painter.rect_stroke(r, 14.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-    painter.text(r.center(), egui::Align2::CENTER_CENTER, "Drop photos or folders to import", crate::theme::font(17.0, crate::theme::W_SEMIBOLD), p.text);
+    painter.rect_filled(r, 14.0, egui::Color32::from_rgba_unmultiplied(243, 195, 79, 15));
+    // dashes along the rounded rect's straight edges
+    let st = Stroke::new(2.0, p.accent);
+    let (dash, gapl) = (6.0, 4.0);
+    let mut seg = |a: egui::Pos2, b: egui::Pos2| {
+        let len = (b - a).length();
+        let dir = (b - a) / len;
+        let mut t = 0.0;
+        while t < len {
+            let e = (t + dash).min(len);
+            painter.line_segment([a + dir * t, a + dir * e], st);
+            t += dash + gapl;
+        }
+    };
+    let k = 14.0;
+    seg(r.left_top() + vec2(k, 0.0), r.right_top() - vec2(k, 0.0));
+    seg(r.left_bottom() + vec2(k, 0.0), r.right_bottom() - vec2(k, 0.0));
+    seg(r.left_top() + vec2(0.0, k), r.left_bottom() - vec2(0.0, k));
+    seg(r.right_top() + vec2(0.0, k), r.right_bottom() - vec2(0.0, k));
+    for (c, a0) in [(r.left_top() + vec2(k, k), 180f32), (r.right_top() + vec2(-k, k), 270.0), (r.right_bottom() - vec2(k, k), 0.0), (r.left_bottom() + vec2(k, -k), 90.0)] {
+        let pts: Vec<egui::Pos2> = (0..=8).map(|i| { let a = (a0 + i as f32 * 90.0 / 8.0).to_radians(); c + vec2(a.cos(), a.sin()) * k }).collect();
+        painter.add(egui::Shape::line(pts, st));
+    }
+    let g = crate::widgets::spaced(&egui::Ui::new(ctx.clone(), egui::Id::new("d2"), egui::UiBuilder::new()), "Drop photos or folders to import", crate::theme::font(13.0, crate::theme::W_SEMIBOLD), p.accent, 0.52);
+    painter.galley(r.center() - g.size() / 2.0, g, p.accent);
 }
 
 /// .cm-title: 10px, letter-spacing .1em, uppercase, faint
@@ -303,6 +349,9 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
                             let items = crate::export_ui::items_for(app, ids);
                             let dir = pr.get("dir").and_then(|v| v.as_str()).map(PathBuf::from);
                             crate::export_ui::run(app, items, crate::export_ui::preset_opts(pr), dir, ctx);
+                            if let Some(pg) = &app.export_progress {
+                                pg.lock().unwrap().preset = pr.get("name").and_then(|v| v.as_str()).map(String::from);
+                            }
                             keep = false;
                         }
                     }

@@ -51,6 +51,8 @@ pub struct CropState {
     off: egui::Vec2,
     drag: Option<(Drag, Geo, f32)>,
     straighten_base: Option<Geo>,
+    /// the view scale when a straighten drag began
+    straighten_k: Option<f32>,
     tex: Option<TextureHandle>,
     job: Option<Arc<Mutex<Option<Result<RgbImage, String>>>>>,
     auto_busy: Option<Arc<Mutex<Option<Option<f64>>>>>,
@@ -63,7 +65,7 @@ impl CropState {
             Some(e) if e.cw > 0.0 && e.ch > 0.0 => Geo { theta: e.theta, qx: e.qcx, qy: e.qcy, cw: e.cw, ch: e.ch },
             _ => Geo { theta: 0.0, qx: 0.0, qy: 0.0, cw: it.w, ch: it.h },
         };
-        CropState { g, start: g, iw: it.w, ih: it.h, aspect: "free", flipped: false, undo: vec![], redo: vec![], k: None, off: egui::Vec2::ZERO, drag: None, straighten_base: None, tex: None, job: None, auto_busy: None }
+        CropState { g, start: g, iw: it.w, ih: it.h, aspect: "free", flipped: false, undo: vec![], redo: vec![], k: None, off: egui::Vec2::ZERO, drag: None, straighten_base: None, straighten_k: None, tex: None, job: None, auto_busy: None }
     }
 
     fn snapshot(&mut self) {
@@ -187,6 +189,9 @@ impl CropState {
     /// crop only as far as the turned image requires (from where the drag
     /// started, so going back restores it)
     pub fn set_angle(&mut self, deg: f64) {
+        if self.straighten_base.is_none() {
+            self.straighten_k = self.k;
+        }
         let base = *self.straighten_base.get_or_insert(self.g);
         let mut g = Geo { theta: deg, ..base };
         let s = self.fit_scale(g.cw, g.ch, deg);
@@ -194,6 +199,11 @@ impl CropState {
         g.ch *= s;
         self.clamp_center(&mut g);
         self.g = g;
+        // App.jsx applyRotation: the frame keeps its size on screen and the
+        // photo scales up behind it (k = max(zoomBase, minK·1.0005))
+        if let Some(k0) = self.straighten_k {
+            self.k = Some(k0 / s as f32);
+        }
     }
 
     fn fine_angle(&self) -> f64 {
@@ -258,8 +268,12 @@ impl CropState {
         m.insert("theta".into(), num(g.theta));
         m.insert("qcx".into(), num(g.qx));
         m.insert("qcy".into(), num(g.qy));
-        m.insert("cw".into(), num(g.cw.min(self.iw)));
-        m.insert("ch".into(), num(g.ch.min(self.ih)));
+        // capped by the image as turned: a quarter turn swaps its sides
+        // (capping by the unturned iw/ih squared a portrait-turned frame)
+        let odd = ((g.theta / 90.0).round() as i64).rem_euclid(2) == 1;
+        let (bw, bh) = if odd { (self.ih, self.iw) } else { (self.iw, self.ih) };
+        m.insert("cw".into(), num(g.cw.min(bw)));
+        m.insert("ch".into(), num(g.ch.min(bh)));
         // a full, unrotated frame with nothing else is "no edits", like the
         // Electron currentEdits()
         let full = g.theta.abs() < 0.05 && g.qx.abs() < 1.0 && g.qy.abs() < 1.0 && g.cw > self.iw - 2.0 && g.ch > self.ih - 2.0;
@@ -356,42 +370,60 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui, area: Rect) -> bool {
     }
     let fr = Rect::from_center_size(center, vec2(c.g.cw as f32 * k, c.g.ch as f32 * k));
     // dim outside the frame
-    let dim = if p.dark { Color32::from_rgba_unmultiplied(8, 9, 11, 184) } else { Color32::from_rgba_unmultiplied(238, 239, 242, 204) };
+    let dim = if p.dark { Color32::from_rgba_unmultiplied(8, 9, 11, 184) } else { Color32::from_rgba_unmultiplied(238, 239, 242, 204) }; // --dim
     for r in [Rect::from_min_max(area.min, pos2(area.right(), fr.top())), Rect::from_min_max(pos2(area.left(), fr.bottom()), area.max), Rect::from_min_max(pos2(area.left(), fr.top()), pos2(fr.left(), fr.bottom())), Rect::from_min_max(pos2(fr.right(), fr.top()), pos2(area.right(), fr.bottom()))] {
         painter.rect_filled(r, 0.0, dim);
     }
-    let white = Color32::from_white_alpha(235);
-    painter.rect_stroke(fr, 0.0, Stroke::new(1.2, white), egui::StrokeKind::Outside);
+    // .cropframe: a 1px rgba(255,255,255,.9) border (border-box: inside)
+    painter.rect_stroke(fr, 0.0, Stroke::new(1.0, Color32::from_white_alpha(230)), egui::StrokeKind::Inside);
+    // .thirds: 1px rgba(255,255,255,.35)
     for i in 1..3 {
-        let x = fr.left() + fr.width() * i as f32 / 3.0;
-        let y = fr.top() + fr.height() * i as f32 / 3.0;
-        painter.vline(x, fr.y_range(), Stroke::new(0.8, Color32::from_white_alpha(110)));
-        painter.hline(fr.x_range(), y, Stroke::new(0.8, Color32::from_white_alpha(110)));
+        let x = (fr.left() + fr.width() * i as f32 / 3.0).round();
+        let y = (fr.top() + fr.height() * i as f32 / 3.0).round();
+        painter.rect_filled(Rect::from_min_size(pos2(x, fr.top()), vec2(1.0, fr.height())), 0.0, Color32::from_white_alpha(89));
+        painter.rect_filled(Rect::from_min_size(pos2(fr.left(), y), vec2(fr.width(), 1.0)), 0.0, Color32::from_white_alpha(89));
     }
-    // corner L-handles and edge bars
-    let hs = Stroke::new(3.0, white);
-    for (cx, cy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        let pt = fr.center() + vec2(cx * fr.width() / 2.0, cy * fr.height() / 2.0);
-        painter.line_segment([pt, pt + vec2(-cx * 16.0, 0.0)], hs);
-        painter.line_segment([pt, pt + vec2(0.0, -cy * 16.0)], hs);
+    // .handle.corner: two white 16×3 bars (radius 2) from each corner inward
+    let white = Color32::WHITE;
+    for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let pt = fr.center() + vec2(sx * fr.width() / 2.0, sy * fr.height() / 2.0);
+        let hb = Rect::from_two_pos(pt, pt + vec2(-sx * 16.0, -sy * 3.0));
+        let vb = Rect::from_two_pos(pt, pt + vec2(-sx * 3.0, -sy * 16.0));
+        painter.rect_filled(hb, 2.0, white);
+        painter.rect_filled(vb, 2.0, white);
     }
-    for (ex, ey) in [(0.0f32, -1.0f32), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
-        let pt = fr.center() + vec2(ex * fr.width() / 2.0, ey * fr.height() / 2.0);
-        let d = if ex == 0.0 { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) };
-        painter.line_segment([pt - d, pt + d], hs);
-    }
+    // .handle.edge::after: 26×3 bars straddling each side (2px out, 1px in)
+    let (cx, cy) = (fr.center().x, fr.center().y);
+    painter.rect_filled(Rect::from_min_size(pos2(cx - 13.0, fr.top() - 2.0), vec2(26.0, 3.0)), 2.0, white);
+    painter.rect_filled(Rect::from_min_size(pos2(cx - 13.0, fr.bottom() - 1.0), vec2(26.0, 3.0)), 2.0, white);
+    painter.rect_filled(Rect::from_min_size(pos2(fr.left() - 2.0, cy - 13.0), vec2(3.0, 26.0)), 2.0, white);
+    painter.rect_filled(Rect::from_min_size(pos2(fr.right() - 1.0, cy - 13.0), vec2(3.0, 26.0)), 2.0, white);
 
     // ---- interaction
     let resp = ui.interact(area, egui::Id::new("crop-stage"), Sense::click_and_drag());
     let hover = resp.hover_pos();
-    let grab = 14.0;
+    let grab = 6.0;
+    // App.jsx handles: corners 22×22 from 5px outside each corner, sides a
+    // 12px band 24px in from the corners; anything else moves the photo
     let which = |pos: Pos2| -> Drag {
-        let sx = if (pos.x - fr.left()).abs() < grab { -1 } else if (pos.x - fr.right()).abs() < grab { 1 } else { 0 };
-        let sy = if (pos.y - fr.top()).abs() < grab { -1 } else if (pos.y - fr.bottom()).abs() < grab { 1 } else { 0 };
-        let inside_x = pos.x > fr.left() - grab && pos.x < fr.right() + grab;
-        let inside_y = pos.y > fr.top() - grab && pos.y < fr.bottom() + grab;
-        if (sx != 0 && inside_y) || (sy != 0 && inside_x) {
-            Drag::Handle(if inside_y { sx } else { 0 }, if inside_x { sy } else { 0 })
+        let (l, t, r, b) = (fr.left(), fr.top(), fr.right(), fr.bottom());
+        let in_r = |x0: f32, x1: f32, y0: f32, y1: f32| pos.x >= x0 && pos.x <= x1 && pos.y >= y0 && pos.y <= y1;
+        if in_r(l - 5.0, l + 17.0, t - 5.0, t + 17.0) {
+            Drag::Handle(-1, -1)
+        } else if in_r(r - 17.0, r + 5.0, t - 5.0, t + 17.0) {
+            Drag::Handle(1, -1)
+        } else if in_r(l - 5.0, l + 17.0, b - 17.0, b + 5.0) {
+            Drag::Handle(-1, 1)
+        } else if in_r(r - 17.0, r + 5.0, b - 17.0, b + 5.0) {
+            Drag::Handle(1, 1)
+        } else if in_r(l + 24.0, r - 24.0, t - 6.0, t + 6.0) {
+            Drag::Handle(0, -1)
+        } else if in_r(l + 24.0, r - 24.0, b - 6.0, b + 6.0) {
+            Drag::Handle(0, 1)
+        } else if in_r(l - 6.0, l + 6.0, t + 24.0, b - 24.0) {
+            Drag::Handle(-1, 0)
+        } else if in_r(r - 6.0, r + 6.0, t + 24.0, b - 24.0) {
+            Drag::Handle(1, 0)
         } else {
             Drag::Image
         }
@@ -408,7 +440,9 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui, area: Rect) -> bool {
     if resp.drag_started() {
         if let Some(pos) = resp.interact_pointer_pos() {
             c.snapshot();
-            c.drag = Some((which(pos), c.g, k));
+            // Space: the hand tool — any drag moves the photo (dragOrPan)
+            let space = ui.input(|i| i.key_down(egui::Key::Space));
+            c.drag = Some((if space { Drag::Image } else { which(pos) }, c.g, k));
         }
     }
     if resp.dragged() {
@@ -535,7 +569,10 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     let idx = app.editor.as_ref().unwrap().idx;
     let it = app.lib.items[idx].clone();
     let c = app.editor.as_mut().unwrap().crop.as_mut().unwrap();
-    let w = 990.0f32.min(dock.width() - 24.0);
+    // .hud sizes to its content: chip, aspects, flip/turns, Straighten
+    // (.hfield.wide 210), Auto, Done
+    let seg_w0: f32 = ASPECTS.iter().map(|a| if a.0 == "orig" { 66.0 } else if a.0 == "free" { 44.0 } else { 40.0 }).sum::<f32>() + 6.0;
+    let w = (12.0 + 96.0 + 11.0 + seg_w0 + 4.0 + 3.0 * 34.0 + 11.0 + 210.0 + 72.0 + 11.0 + 92.0).min(dock.width() - 24.0);
     let rect = Rect::from_center_size(dock.center(), vec2(w, 52.0));
     glass(ui, rect, 16.0);
     let mut done = false;
@@ -573,7 +610,12 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     }
     ui.add_space(4.0);
     let flip_ok = !matches!(c.aspect, "free" | "orig" | "1:1");
-    if hud_icon(ui, "flip", "Swap orientation", flip_ok, p) {
+    if c.flipped && flip_ok {
+        // aria-pressed
+        let r = Rect::from_min_size(ui.cursor().min + vec2(0.0, (ui.available_height() - 32.0) / 2.0), vec2(32.0, 32.0));
+        ui.painter().rect_filled(r, 7.0, p.seg_on);
+    }
+    if hud_icon(ui, "flip", "Swap portrait / landscape", flip_ok, p) {
         c.toggle_flip();
     }
     if hud_icon(ui, "rotateLeft", "Rotate 90° left", true, p) {
@@ -584,10 +626,10 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     }
     sep(ui, p);
     // Straighten
-    let (f, _) = ui.allocate_exact_size(vec2(170.0, 40.0), Sense::hover());
+    let (f, _) = ui.allocate_exact_size(vec2(210.0, 40.0), Sense::hover());
     let fine = c.fine_angle();
     ui.painter().text(f.left_top() + vec2(10.0, 5.0), Align2::LEFT_TOP, "Straighten", crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
-    ui.painter().text(f.right_top() + vec2(-10.0, 3.0), Align2::RIGHT_TOP, format!("{:.1}°", fine), crate::theme::font(12.5, crate::theme::W_650), if fine.abs() < 0.05 { p.faint } else { p.text });
+    ui.painter().text(f.right_top() + vec2(-10.0, 3.0), Align2::RIGHT_TOP, format!("{}{:.1}°", if fine > 0.0 { "+" } else { "" }, fine), crate::theme::font(12.5, crate::theme::W_650), if fine.abs() < 0.05 { p.faint } else { p.text });
     let mut child2 = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(f.min + vec2(10.0, 19.0), f.max - vec2(10.0, 0.0))));
     let mut v = (fine * 10.0).round() / 10.0;
     let r = widgets::range_track(&mut child2, &mut v, -45.0, 45.0, 0.0, None);
@@ -599,9 +641,9 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
         let quarter = (c.g.theta / 90.0).round() * 90.0;
         c.set_angle(quarter + v);
     }
+    // no refit after: the frame stays where it is (App.jsx applyRotation)
     if r.drag_stopped() || (r.changed() && !r.dragged()) {
         c.straighten_base = None;
-        c.k = None;
     }
     if r.double_clicked() {
         c.snapshot();
@@ -617,7 +659,7 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     }
     paint_icon(ui, "tool_level", Rect::from_center_size(ar.left_center() + vec2(16.0, 0.0), vec2(16.0, 16.0)), p.muted);
     ui.painter().text(ar.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, if busy { "…" } else { "Auto" }, crate::theme::font(13.0, crate::theme::W_550), p.muted);
-    if aresp.on_hover_text("Auto straighten (Lightroom-style)").clicked() && !busy {
+    if aresp.on_hover_text("Auto — level the photo by its lines, like Lightroom's Auto straighten").clicked() && !busy {
         let slot = Arc::new(Mutex::new(None));
         c.auto_busy = Some(slot.clone());
         let ctx = ui.ctx().clone();
@@ -630,15 +672,16 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
         });
     }
     let got = c.auto_busy.as_ref().and_then(|s| s.lock().unwrap().take());
+    let mut nothing_level = false;
     if let Some(res) = got {
         c.auto_busy = None;
+        nothing_level = res.is_none();
         if let Some(a) = res {
             c.snapshot();
             c.straighten_base = None;
             let quarter = (c.g.theta / 90.0).round() * 90.0;
             c.set_angle(quarter + a);
             c.straighten_base = None;
-            c.k = None;
         }
     }
     sep(ui, p);
@@ -652,6 +695,9 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     }
     if rd {
         c.redo();
+    }
+    if nothing_level {
+        app.editor.as_mut().unwrap().tools.toast("Nothing to level by — no clear verticals or horizon");
     }
     if done {
         return commit(app);

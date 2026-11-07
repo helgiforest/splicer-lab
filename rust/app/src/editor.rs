@@ -35,6 +35,8 @@ pub struct Editor {
     pub tab: Tab,
     pub collapsed: [bool; 3],
     comparing: bool,
+    /// the filmstrip has scrolled this photo to its middle
+    pub strip_centered: bool,
     hist: Option<(u64, egui::TextureHandle)>,
     exif: Option<splicer_core::exif::Exif>,
     pub crop: Option<crate::crop::CropState>,
@@ -51,6 +53,7 @@ impl Editor {
             tab: Tab::Develop,
             collapsed: [false; 3],
             comparing: false,
+            strip_centered: false,
             hist: None,
             exif: splicer_core::exif::read(std::path::Path::new(&it.path)),
             crop: None,
@@ -104,6 +107,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
                 it.rating = r as u8;
                 changed = true;
             }
+            ed.tools.toast(&if r > 0 { format!("Rated {}", "★".repeat(r)) } else { "Rating cleared".into() });
         }
     }
 
@@ -120,9 +124,15 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.canvas)).show(root, |ui| {
         let full = ui.max_rect();
         let rail_w = 64.0;
-        let hud_h = if mode_now == Mode::Develop { 0.0 } else { 76.0 };
+        // the tool HUDs dock under the stage; the white-balance one floats
+        // over it (.hud-float) so the stage never resizes while picking
+        let hud_h = if matches!(mode_now, Mode::Develop | Mode::Wb) { 0.0 } else { 76.0 };
         let stage = Rect::from_min_max(pos2(full.left() + rail_w, full.top()), pos2(full.right(), full.bottom() - hud_h));
-        let hud = Rect::from_min_max(pos2(full.left() + rail_w, full.bottom() - hud_h), full.right_bottom());
+        let hud = if mode_now == Mode::Wb {
+            Rect::from_min_max(pos2(full.left() + rail_w, full.bottom() - 18.0 - 52.0 - 12.0), pos2(full.right(), full.bottom() - 6.0))
+        } else {
+            Rect::from_min_max(pos2(full.left() + rail_w, full.bottom() - hud_h), full.right_bottom())
+        };
         if mode_now == Mode::Crop {
             changed |= crate::crop::stage(app, ui, stage);
             changed |= crate::crop::hud(app, ui, hud, p);
@@ -141,17 +151,15 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
             if tool && app.editor.as_ref().unwrap().mode != Mode::Develop {
                 changed |= crate::tools::hud(app, ui, hud, p);
             }
+            if app.editor.as_ref().unwrap().mode == Mode::Remove {
+                crate::tools::ai_prompt(app, ui, stage, p);
+            }
         }
         rail(app, ui, Rect::from_min_size(full.min, vec2(rail_w, full.height())), p);
-        // toast
-        if let Some((msg, at)) = app.editor.as_ref().unwrap().tools.toast.clone() {
-            if at.elapsed().as_secs_f32() < 2.6 {
-                let g = ui.painter().layout_no_wrap(msg, FontId::proportional(13.0), p.text);
-                let r = Rect::from_center_size(pos2(stage.center().x, stage.top() + 30.0), g.size() + vec2(28.0, 16.0));
-                ui.painter().rect(r, 8.0, p.raised, Stroke::new(1.0, p.stroke), StrokeKind::Inside);
-                ui.painter().galley(r.min + vec2(14.0, 8.0), g, p.text);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-            }
+        // the editor's messages go to the one app toast (App.jsx passes
+        // its toast() down), bottom center
+        if let Some((msg, _)) = app.editor.as_mut().unwrap().tools.toast.take() {
+            app.toast_lib(&msg);
         }
     });
     // the white-balance picker from the Color group's header, and shortcuts
@@ -178,45 +186,71 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
             _ => {}
         }
     }
-    {
-        let ed = app.editor.as_mut().unwrap();
-        if ed.mode != Mode::Crop && !typing {
-            if wb_req || kw {
-                ed.mode = if ed.mode == Mode::Wb { Mode::Develop } else { Mode::Wb };
+    // App.jsx onKey: S / E only from the view; W toggles the white-balance
+    // picker from anywhere (leaving a tool for the view first)
+    if !typing {
+        let mode = app.editor.as_ref().unwrap().mode;
+        if wb_req || kw {
+            if mode == Mode::Crop {
+                changed |= crate::crop::commit(app);
             }
+            let ed = app.editor.as_mut().unwrap();
+            ed.mode = if mode == Mode::Wb { Mode::Develop } else { Mode::Wb };
+        } else if mode == Mode::Develop {
+            let ed = app.editor.as_mut().unwrap();
             if ks {
-                ed.mode = if matches!(ed.mode, Mode::Clone | Mode::Heal | Mode::Remove) { Mode::Develop } else { match ed.tools.stamp_mode { "heal" => Mode::Heal, "remove" => Mode::Remove, _ => Mode::Clone } };
-            }
-            if ke {
-                ed.mode = if ed.mode == Mode::RedEye { Mode::Develop } else { Mode::RedEye };
+                ed.mode = match ed.tools.stamp_mode { "heal" => Mode::Heal, "remove" => Mode::Remove, _ => Mode::Clone };
+                ed.tools.selected = None;
+            } else if ke {
+                ed.mode = Mode::RedEye;
             }
         }
     }
 
-    // ---- leaving / navigating
+    // ---- leaving / navigating — every way out keeps what's on screen,
+    // a crop in progress included (App.jsx exit/switchTo → buildEdits)
     let mode = app.editor.as_ref().unwrap().mode;
     if esc && !typing {
-        if mode == Mode::Crop {
-            crate::crop::cancel(app);
-        } else if mode != Mode::Develop {
+        if mode == Mode::Wb {
+            // Esc while picking white balance only cancels the picker
             app.editor.as_mut().unwrap().mode = Mode::Develop;
         } else {
+            if mode == Mode::Crop {
+                changed |= crate::crop::commit(app);
+            }
+            if changed {
+                app.mark_dirty();
+            }
             app.flush_preview();
             app.editor = None;
+            return;
         }
     }
-    if enter && mode == Mode::Crop {
-        changed |= crate::crop::commit(app);
-    } else if enter && mode != Mode::Develop {
-        app.editor.as_mut().unwrap().mode = Mode::Develop;
+    if enter && !typing {
+        // apply(): commit, back to the view (the picker stays on, as there)
+        if mode == Mode::Crop {
+            changed |= crate::crop::commit(app);
+        } else if mode != Mode::Develop && mode != Mode::Wb {
+            let ed = app.editor.as_mut().unwrap();
+            ed.mode = Mode::Develop;
+            ed.tools.selected = None;
+            ed.tools.selected_eye = None;
+        }
     }
-    if mode == Mode::Develop && !typing && (left || right) {
+    if !typing && (left || right) && app.visible.len() > 1 {
         if let Some(slot) = app.visible.iter().position(|&v| v == idx) {
-            let next = if left { slot.checked_sub(1) } else { Some(slot + 1).filter(|&s| s < app.visible.len()) };
-            if let Some(s) = next {
-                let i = app.visible[s];
-                app.open_editor(i);
+            // wraps around, like the Electron siblings
+            let n = app.visible.len();
+            let next = if left { (slot + n - 1) % n } else { (slot + 1) % n };
+            if mode == Mode::Crop {
+                changed |= crate::crop::commit(app);
             }
+            if changed {
+                app.mark_dirty();
+                changed = false;
+            }
+            let i = app.visible[next];
+            app.open_editor(i);
         }
     }
     if changed {
@@ -245,28 +279,54 @@ fn top_bar(app: &mut App, root: &mut egui::Ui, p: Pal) {
             ui.label(egui::RichText::new(&it.name).size(13.0).family(crate::theme::family(crate::theme::W_SEMIBOLD)).color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if widgets::primary_button_w(ui, Some("export"), "Export", crate::theme::W_650).clicked() {
-                    app.export_dialog = Some(crate::export_ui::Dialog::new(crate::export_ui::items_for(app, &[idx])));
+                let nsel = app.selected.len();
+                let tip = if nsel > 0 { format!("Export {nsel} selected photos") } else { "Export this photo".to_string() };
+                if widgets::primary_button_w(ui, Some("export"), "Export", crate::theme::W_650).on_hover_text(tip).clicked() {
+                    // commit live edits first (a crop not yet Done), like buildEdits()
+                    if app.editor.as_ref().unwrap().mode == Mode::Crop {
+                        crate::crop::commit(app);
+                    }
+                    let mut ids: Vec<usize> = if nsel > 0 { app.selected.iter().copied().collect() } else { vec![idx] };
+                    ids.sort();
+                    app.export_dialog = Some(crate::export_ui::Dialog::new(crate::export_ui::items_for(app, &ids)));
                 }
                 ui.add_space(8.0);
                 let dark = p.dark;
-                if ghost_icon(ui, if dark { "sun" } else { "moon" }, "Toggle theme", false).clicked() {
+                if ghost_icon(ui, if dark { "sun" } else { "moon" }, if dark { "Switch to light theme" } else { "Switch to dark theme" }, false).clicked() {
                     let ctx = ui.ctx().clone();
                     app.toggle_theme(&ctx);
                 }
                 if ghost_icon(ui, "reset", "Reset all edits", false).clicked() {
+                    // App.jsx reset(): everything back, applied at once
                     let ed = app.editor.as_mut().unwrap();
                     let it = &mut app.lib.items[idx];
-                    if it.edits.is_some() {
-                        ed.dev.snapshot(it);
-                        it.edits = None;
-                        app.mark_dirty();
+                    ed.dev.snapshot(it);
+                    it.edits = None;
+                    ed.tools.selected = None;
+                    ed.tools.selected_eye = None;
+                    ed.tools.draft = None;
+                    if ed.crop.is_some() {
+                        ed.crop = Some(crate::crop::CropState::begin(it));
                     }
+                    ed.dev.zoom = 1.0;
+                    ed.dev.pan = Vec2::ZERO;
+                    ed.tools.toast("Restored to original");
+                    app.mark_dirty();
                 }
-                let cmp = ghost_icon(ui, "compare", "Hold to compare with the original", false);
-                // hold the button, or \ like Lightroom
+                // only when there's something to compare (App.jsx)
+                let has = {
+                    let it = &app.lib.items[idx];
+                    let e = it.edits.as_ref();
+                    let nonempty = |k: &str| e.and_then(|e| e.get(k)).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+                    !crate::develop::adjust_of(it).is_default() || nonempty("stamp") || nonempty("heal") || nonempty("redeye")
+                };
                 let held = ui.input(|i| i.key_down(egui::Key::Backslash) && i.focused);
-                app.editor.as_mut().unwrap().comparing = cmp.is_pointer_button_down_on() || held;
+                let mut pressed = false;
+                if has {
+                    let cmp = ghost_icon(ui, "compare", "Hold to compare with the original (\\)", held);
+                    pressed = cmp.is_pointer_button_down_on();
+                }
+                app.editor.as_mut().unwrap().comparing = pressed || held;
             });
         });
     });
@@ -281,8 +341,11 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
         ed.dev.update(&ctx, &app.lib.items[idx])
     };
     // compare: the original, uncropped and unretouched
-    let orig = if comparing { original_texture(app, idx) } else { None };
-    let placeholder = if base.is_none() && orig.is_none() { app.textures.get(&App::item_key("t", &app.lib.items[idx])).cloned() } else { None };
+    // compare: the same framing, no color and no retouch (App.jsx
+    // displayAdjust/displayStamp while compareBefore)
+    let plain = if comparing { let ed = app.editor.as_mut().unwrap(); ed.dev.plain_base(&ctx, &app.lib.items[idx]) } else { None };
+    let orig: Option<egui::TextureHandle> = None;
+    let placeholder = if base.is_none() { app.textures.get(&App::item_key("t", &app.lib.items[idx])).cloned() } else { None };
     let (failed, filling) = {
         let ed = app.editor.as_ref().unwrap();
         (ed.dev.error.clone(), ed.dev.filling())
@@ -381,6 +444,18 @@ fn stage_view(app: &mut App, ui: &mut egui::Ui, area: Rect, p: Pal, can_pan: boo
     // deep zoom: past the display image's own pixels, the full-resolution
     // render takes over (made in the background, like Electron's tiles)
     match (&orig, &base) {
+        (None, Some(b)) if comparing => {
+            // until the plain base is in, the edited one keeps showing
+            let (pb, params) = match plain {
+                Some(pb) => {
+                    let a = splicer_core::color::Adjust { pv: crate::develop::adjust_of(&app.lib.items[idx]).pv, ..Default::default() };
+                    let params = splicer_core::color::gpu_params(&a, Some(&pb.guides));
+                    (pb, params)
+                }
+                None => (b.clone(), splicer_core::color::gpu_params(&crate::develop::adjust_of(&app.lib.items[idx]), Some(&b.guides))),
+            };
+            crate::gpu::paint(&ui.painter_at(area), area, r, pb, params);
+        }
         (None, Some(b)) => {
             // the color on the GPU, every frame (the GLImage shader); past
             // the display base's own pixels the full-resolution one
@@ -431,58 +506,107 @@ fn original_texture(app: &mut App, idx: usize) -> Option<egui::TextureHandle> {
     t
 }
 
+/// the tool rail (App.jsx railUI/railTool): a tool starts only from the
+/// view; the active tool's button applies it (= Done); Clone/Heal/Remove
+/// switch the brush mode inside the stamp tool; tools of another mode are
+/// disabled until the current one is applied; the WB picker always works
 fn rail(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) {
-    let tools: [(&str, Mode, &str); 6] = [
-        ("tool_crop", Mode::Crop, "Crop & straighten (C)"),
-        ("tool_clone", Mode::Clone, "Clone (S)"),
-        ("tool_heal", Mode::Heal, "Heal"),
-        ("tool_remove", Mode::Remove, "Remove"),
-        ("tool_redeye", Mode::RedEye, "Red eye (E)"),
-        ("tool_wb", Mode::Wb, "White balance selector (W)"),
+    let cur = app.editor.as_ref().unwrap().mode;
+    let stamp_on = matches!(cur, Mode::Clone | Mode::Heal | Mode::Remove);
+    let in_view = matches!(cur, Mode::Develop | Mode::Wb);
+    let tools: [(&str, Mode, String); 6] = [
+        ("tool_crop", Mode::Crop, if cur == Mode::Crop { "Apply crop (Enter)".into() } else { "Crop & straighten".into() }),
+        ("tool_clone", Mode::Clone, "Clone (S) — exact copy of a source you place · H cycles modes".into()),
+        ("tool_heal", Mode::Heal, "Heal — automatic source, blended into the surrounding tone · H cycles modes".into()),
+        ("tool_remove", Mode::Remove, "Remove — content-aware fill, rebuilds the area from around it · H cycles modes".into()),
+        ("tool_redeye", Mode::RedEye, "Red eye (E)".into()),
+        ("tool_wb", Mode::Wb, "White balance selector (W) — click something neutral gray or white".into()),
     ];
+    // .rail: padding 5, gap 2, 36px tools, separators 1px + 4px margins
     let h = 5.0 * 2.0 + 6.0 * 36.0 + 5.0 * 2.0 + 2.0 * 9.0;
     let rect = Rect::from_center_size(dock.center(), vec2(46.0, h));
     glass(ui, rect, 14.0);
     let mut y = rect.top() + 5.0;
-    let cur = app.editor.as_ref().unwrap().mode;
-    let key_c = ui.input(|i| i.key_pressed(Key::C) && !i.modifiers.command);
+    // .rail-group.engaged: the three brushes boxed while the stamp tool is on
+    if stamp_on {
+        let g = Rect::from_min_size(pos2(rect.left() + 5.0, rect.top() + 5.0 + 38.0 + 9.0), vec2(36.0, 3.0 * 36.0 + 2.0 * 2.0));
+        ui.painter().rect(g, 10.0, p.glass_hover, Stroke::new(1.0, p.glass_stroke), StrokeKind::Inside);
+    }
+    let mut act: Option<Mode> = None;
     for (i, (icon, mode, tip)) in tools.iter().enumerate() {
         if i == 1 || i == 4 {
             ui.painter().hline(rect.left() + 12.0..=rect.right() - 12.0, y + 4.0, Stroke::new(1.0, p.glass_stroke));
             y += 9.0;
         }
         let r = Rect::from_min_size(pos2(rect.left() + 5.0, y), vec2(36.0, 36.0));
-        let resp = ui.interact(r, egui::Id::new(("tool", i)), Sense::click()).on_hover_text(*tip);
+        let same_group = *mode == cur || (stamp_on && matches!(mode, Mode::Clone | Mode::Heal | Mode::Remove));
+        let disabled = *mode != Mode::Wb && !in_view && !same_group;
+        let resp = ui.interact(r, egui::Id::new(("tool", i)), if disabled { Sense::hover() } else { Sense::click() });
+        let resp = if disabled { resp } else { resp.on_hover_text(tip.as_str()) };
         let on = cur == *mode;
+        let pressed = resp.is_pointer_button_down_on();
+        let r2 = if pressed { Rect::from_center_size(r.center(), r.size() * 0.93) } else { r };
         if on {
-            ui.painter().rect_filled(r, 9.0, p.accent);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, 9.0, p.glass_hover);
+            ui.painter().rect_filled(r2.translate(vec2(0.0, 2.0)).expand(2.0), 11.0, Color32::from_rgba_unmultiplied(243, 195, 79, 30));
+            ui.painter().rect_filled(r2, 9.0, p.accent);
+            ui.painter().hline(r2.left() + 6.0..=r2.right() - 6.0, r2.top() + 0.5, Stroke::new(1.0, Color32::from_white_alpha(89)));
+        } else if resp.hovered() && !disabled {
+            ui.painter().rect_filled(r2, 9.0, p.glass_hover);
         }
-        let c = if on { p.accent_ink } else if resp.hovered() { p.text } else { p.muted };
-        paint_icon(ui, icon, Rect::from_center_size(r.center(), vec2(18.0, 18.0)), c);
-        if resp.clicked() || (*mode == Mode::Crop && key_c) {
-            let idx = app.editor.as_ref().unwrap().idx;
-            if *mode == Mode::Crop {
-                if cur == Mode::Crop {
-                    crate::crop::commit(app);
-                } else {
-                    let ed = app.editor.as_mut().unwrap();
-                    ed.crop = Some(crate::crop::CropState::begin(&app.lib.items[idx]));
-                    ed.mode = Mode::Crop;
-                }
-            } else if cur != Mode::Crop {
-                let ed = app.editor.as_mut().unwrap();
-                ed.mode = if on { Mode::Develop } else { *mode };
-                match *mode {
-                    Mode::Clone => ed.tools.stamp_mode = "clone",
-                    Mode::Heal => ed.tools.stamp_mode = "heal",
-                    Mode::Remove => ed.tools.stamp_mode = "remove",
-                    _ => {}
-                }
-            }
+        let mut c = if on { p.accent_ink } else if resp.hovered() { p.text } else { p.muted };
+        if disabled {
+            c = c.gamma_multiply(0.3);
+        }
+        paint_icon(ui, icon, Rect::from_center_size(r2.center(), vec2(18.0, 18.0)), c);
+        if resp.clicked() && !disabled {
+            act = Some(*mode);
         }
         y += 38.0;
+    }
+    let Some(m) = act else { return };
+    let idx = app.editor.as_ref().unwrap().idx;
+    match m {
+        // toggleWB: from a tool, the view first
+        Mode::Wb => {
+            if cur == Mode::Crop {
+                crate::crop::commit(app);
+            }
+            let ed = app.editor.as_mut().unwrap();
+            ed.mode = if cur == Mode::Wb { Mode::Develop } else { Mode::Wb };
+        }
+        Mode::Crop if in_view => {
+            let ed = app.editor.as_mut().unwrap();
+            ed.crop = Some(crate::crop::CropState::begin(&app.lib.items[idx]));
+            ed.mode = Mode::Crop;
+        }
+        Mode::Crop => {
+            if crate::crop::commit(app) {
+                app.mark_dirty();
+            }
+        }
+        m if in_view => {
+            let ed = app.editor.as_mut().unwrap();
+            match m {
+                Mode::Clone => ed.tools.stamp_mode = "clone",
+                Mode::Heal => ed.tools.stamp_mode = "heal",
+                Mode::Remove => ed.tools.stamp_mode = "remove",
+                _ => {}
+            }
+            ed.tools.selected = None;
+            ed.mode = m;
+        }
+        m => {
+            // inside the active tool: another brush switches; itself applies
+            let ed = app.editor.as_mut().unwrap();
+            if m != cur && matches!(m, Mode::Clone | Mode::Heal | Mode::Remove) {
+                ed.tools.stamp_mode = match m { Mode::Heal => "heal", Mode::Remove => "remove", _ => "clone" };
+                ed.mode = m;
+            } else {
+                ed.mode = Mode::Develop;
+                ed.tools.selected = None;
+                ed.tools.selected_eye = None;
+            }
+        }
     }
 }
 
@@ -718,8 +842,15 @@ fn fmt_date(secs: f64) -> String {
     format!("{d:02}.{m:02}.{y}")
 }
 
+/// App.jsx FILMSTRIP_MIN_H / FILMSTRIP_MAX_H
+const FILMSTRIP_MIN_H: f32 = 92.0;
+const FILMSTRIP_MAX_H: f32 = 184.0;
+
 fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
-    let h = app.setting_f32("filmstripHeight", 92.0).clamp(64.0, 200.0);
+    if app.visible.len() < 2 {
+        return;
+    }
+    let h = app.setting_f32("filmstripHeight", 92.0).clamp(FILMSTRIP_MIN_H, FILMSTRIP_MAX_H);
     let cur = app.editor.as_ref().unwrap().idx;
     let resp = egui::Panel::bottom("strip").exact_size(h).frame(egui::Frame::new().fill(p.strip).inner_margin(egui::Margin::symmetric(12, 8))).show(root, |ui| {
         let r = ui.max_rect().expand2(vec2(12.0, 8.0));
@@ -730,24 +861,34 @@ fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let list = app.visible.clone();
-                for idx in list {
+                let fs = (h * 0.1).clamp(9.0, 16.0);
+                for (slot, idx) in list.iter().copied().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-                    if idx == cur && app.editor.as_ref().unwrap().dev.zoom == 1.0 && !ui.is_rect_visible(rect) {
+                    // the open photo scrolled to the middle (scrollIntoView
+                    // inline: center), once per photo
+                    if idx == cur && !app.editor.as_ref().unwrap().strip_centered {
                         ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                        app.editor.as_mut().unwrap().strip_centered = true;
                     }
                     if !ui.is_rect_visible(rect) {
                         continue;
                     }
+                    let sel = app.selected.contains(&idx);
                     let painter = ui.painter_at(rect);
                     painter.rect_filled(rect, 5.0, p.raised);
                     if let Some(t) = app.item_texture("t", idx, Kind::Thumb, GRID_TEX_LONG) {
                         crate::cover(&painter, rect, &t, 5.0);
+                        if sel {
+                            // .strip-item.sel img { opacity: .75 }
+                            painter.rect_filled(rect, 5.0, p.raised.gamma_multiply(0.25));
+                        }
                     }
                     let it = &app.lib.items[idx];
-                    // gradient info bar: size, stars
-                    let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - side * 0.3), rect.right_bottom());
+                    // .sinfo: transparent → rgba(0,0,0,.75), padding 10/5/3, mono
+                    let size_g = painter.layout_no_wrap(fmt_size(it.size_bytes), FontId::monospace(fs), Color32::from_white_alpha(217));
+                    let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - (size_g.size().y + 13.0)), rect.right_bottom());
                     let mut mesh = egui::Mesh::default();
-                    let (t0, t1) = (Color32::TRANSPARENT, Color32::from_black_alpha(190));
+                    let (t0, t1) = (Color32::TRANSPARENT, Color32::from_black_alpha(191));
                     mesh.colored_vertex(bar.left_top(), t0);
                     mesh.colored_vertex(bar.right_top(), t0);
                     mesh.colored_vertex(bar.right_bottom(), t1);
@@ -755,48 +896,52 @@ fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(0, 2, 3);
                     painter.add(mesh);
-                    let fs = (side * 0.1).clamp(9.0, 16.0);
-                    painter.text(rect.left_bottom() + vec2(5.0, -3.0), Align2::LEFT_BOTTOM, fmt_size(it.size_bytes), FontId::monospace(fs), Color32::from_white_alpha(217));
+                    painter.galley(pos2(rect.left() + 5.0, rect.bottom() - 3.0 - size_g.size().y), size_g, Color32::from_white_alpha(217));
                     if it.rating > 0 {
-                        painter.text(rect.right_bottom() + vec2(-5.0, -3.0), Align2::RIGHT_BOTTOM, "★".repeat(it.rating as usize), FontId::proportional(fs), p.accent);
+                        let g = crate::widgets::spaced(ui, &"★".repeat(it.rating as usize), FontId::proportional(fs), p.accent, -1.0);
+                        painter.galley(pos2(rect.right() - 5.0 - g.size().x, rect.bottom() - 3.0 - g.size().y), g, p.accent);
                     }
                     if it.is_edited() {
+                        // .sedit: 6px accent dot, 1.5px dark ring, top-right 4px
                         let c = rect.right_top() + vec2(-7.0, 7.0);
-                        painter.circle_filled(c, 4.5, Color32::from_black_alpha(150));
+                        painter.circle_filled(c, 4.5, Color32::from_black_alpha(153));
                         painter.circle_filled(c, 3.0, p.accent);
                     }
-                    let sel = app.selected.contains(&idx);
-                    if idx == cur || sel {
+                    let blue = Color32::from_rgb(0x4B, 0x9B, 0xFF);
+                    if idx == cur {
                         painter.rect_stroke(rect, 5.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
+                    } else if sel {
+                        painter.rect_stroke(rect, 5.0, Stroke::new(2.0, blue), StrokeKind::Inside);
                     }
                     if sel {
-                        let c = rect.left_top() + vec2(10.0, 10.0);
-                        painter.circle_filled(c, 7.0, p.accent);
-                        crate::widgets::paint_icon(ui, "check", Rect::from_center_size(c, vec2(9.0, 9.0)), p.accent_ink);
+                        // .scheck: 17px blue circle at 4,4, white check
+                        let c = rect.left_top() + vec2(12.5, 12.5);
+                        painter.circle_filled(c, 8.5, blue);
+                        crate::widgets::paint_icon(ui, "check", Rect::from_center_size(c, vec2(10.0, 10.0)), Color32::WHITE);
                     }
-                    let resp = resp.on_hover_text(&it.name);
+                    let resp = resp.on_hover_text(format!("{} — Ctrl+click to select, Shift+click for a range, right-click to export", it.name));
                     if resp.secondary_clicked() {
                         let mut ids: Vec<usize> = if sel { app.selected.iter().copied().collect() } else { vec![idx] };
                         ids.sort();
                         app.ctx_menu = Some(crate::library_ops::Menu { at: resp.interact_pointer_pos().unwrap_or(rect.center()), kind: crate::library_ops::Ctx::Export(ids) });
                     }
                     if resp.clicked() {
-                        let (shift, cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
-                        if cmd {
-                            // ⌘-click builds a selection (the open photo is part of it)
-                            app.selected.insert(cur);
+                        // App.jsx Filmstrip click
+                        let (shift, cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+                        if shift {
+                            // no anchor yet: the open photo starts the range
+                            let from = app.strip_anchor.filter(|&a| a < list.len()).or_else(|| list.iter().position(|&v| v == cur)).unwrap_or(slot);
+                            for s in from.min(slot)..=from.max(slot) {
+                                app.selected.insert(list[s]);
+                            }
+                            app.strip_anchor = Some(slot);
+                        } else if cmd {
                             if !app.selected.remove(&idx) {
                                 app.selected.insert(idx);
                             }
-                        } else if shift {
-                            let vis = &app.visible;
-                            if let (Some(a), Some(b)) = (vis.iter().position(|&v| v == cur), vis.iter().position(|&v| v == idx)) {
-                                for s in a.min(b)..=a.max(b) {
-                                    app.selected.insert(vis[s]);
-                                }
-                            }
+                            app.strip_anchor = Some(slot);
                         } else {
-                            app.selected.clear();
+                            app.strip_anchor = Some(slot);
                             pick = Some(idx);
                         }
                     }
@@ -819,7 +964,7 @@ fn filmstrip(app: &mut App, root: &mut egui::Ui, p: Pal) {
         root.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     if hdl.dragged() {
-        let nh = (h - hdl.drag_delta().y).clamp(64.0, 200.0);
+        let nh = (h - hdl.drag_delta().y).clamp(FILMSTRIP_MIN_H, FILMSTRIP_MAX_H);
         app.set_setting("filmstripHeight", serde_json::Value::from(nh as f64));
     }
 }

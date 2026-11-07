@@ -80,7 +80,7 @@ pub struct ToolState {
     pub opacity: f64,
     pub stamp_mode: &'static str,
     pub selected: Option<usize>,
-    draft: Option<Draft>,
+    pub draft: Option<Draft>,
     drag: Option<HandleDrag>,
     last_end: Option<(usize, (f64, f64), std::time::Instant)>,
     pub eye_size: f64,
@@ -90,7 +90,7 @@ pub struct ToolState {
     pub toast: Option<(String, std::time::Instant)>,
 }
 
-struct Draft {
+pub struct Draft {
     index: usize,
     is_new: bool,
     points: Vec<(f64, f64, Option<(f64, f64)>)>,
@@ -770,6 +770,9 @@ pub fn wb_overlay(app: &mut App, ui: &mut egui::Ui, vm: ViewMap, stage: Rect) ->
     a.tint = tn.round();
     set_adjust(it, &a);
     ed.mode = Mode::Develop;
+    // JS number formatting: "+12" / "-7" / "0"
+    let sg = |v: f64| if v > 0.0 { format!("+{}", v as i64) } else { format!("{}", v as i64) };
+    ed.tools.toast(&format!("White balance: Temperature {}, Tint {}", sg(a.temp), sg(a.tint)));
     true
 }
 
@@ -783,7 +786,15 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
     };
     let mut changed = false;
     let stamp = matches!(mode, Mode::Clone | Mode::Heal | Mode::Remove);
-    let w: f32 = if stamp { 760.0 } else if mode == Mode::RedEye { 520.0 } else { 420.0 };
+    // .hud sizes to its content
+    let n_eyes = { let ed = app.editor.as_ref().unwrap(); eyes_of(&app.lib.items[ed.idx]).len() };
+    let hint: &str = match mode {
+        Mode::RedEye if n_eyes == 0 => "Drag a box around a red eye, or click on it",
+        Mode::RedEye => "Drag around another eye · click one to select · Delete removes it",
+        _ => "Click something that should be neutral gray or white",
+    };
+    let hint_w = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(12.5), p.muted).size().x + 20.0;
+    let w: f32 = if stamp { 760.0 } else if mode == Mode::RedEye { 12.0 + 140.0 + 11.0 + hint_w + 2.0 * 140.0 + 11.0 + 92.0 } else { 12.0 + 154.0 + 11.0 + hint_w + 110.0 };
     let rect = Rect::from_center_size(dock.center(), vec2(w.min(dock.width() - 24.0), 52.0));
     glass(ui, rect, 16.0);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(6.0)).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -815,7 +826,8 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
             ui.painter().rect_filled(Rect::from_min_size(pos2(x, chip.center().y + 6.0), vec2(ww, 4.0)), 2.0, if on { p.accent } else { p.faint.gamma_multiply(0.7) });
             x += ww + 3.0;
         }
-        if cresp.on_hover_text("Switch tool (H)").clicked() || key_h {
+        let next_name = match mode { Mode::Clone => "Heal", Mode::Heal => "Remove", _ => "Clone" };
+        if cresp.on_hover_text(format!("Switch to {next_name} (H)")).clicked() || key_h {
             let next = match mode { Mode::Clone => Mode::Heal, Mode::Heal => Mode::Remove, _ => Mode::Clone };
             let ed = app.editor.as_mut().unwrap();
             ed.mode = next;
@@ -850,7 +862,8 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
             }
             let remove_mode = sel_stroke.as_ref().map_or(mode == Mode::Remove, |s| s.mode.as_deref() == Some("remove"));
             if remove_mode {
-                let (r, _) = ui.allocate_exact_size(vec2(80.0, 40.0), Sense::hover());
+                let (r, er) = ui.allocate_exact_size(vec2(80.0, 40.0), Sense::hover());
+                er.on_hover_text("Remove blends its edge automatically: it fades into matching background and stays solid over what's being removed");
                 ui.painter().text(r.left_center() + vec2(10.0, -6.0), Align2::LEFT_CENTER, "Edge", crate::theme::font(13.0, crate::theme::W_650), p.text);
                 ui.painter().text(r.left_center() + vec2(10.0, 9.0), Align2::LEFT_CENTER, "Auto", crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
             } else {
@@ -892,8 +905,15 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
             let idx = ed.idx;
             let mut eyes = eyes_of(&app.lib.items[idx]);
             let sel = ed.tools.selected_eye.filter(|&i| i < eyes.len());
+            // .hud-hint
+            let (hr, _) = ui.allocate_exact_size(vec2(hint_w, 40.0), Sense::hover());
+            ui.painter().text(hr.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, hint, FontId::proportional(12.5), p.muted);
             let mut sz = sel.map_or(ed.tools.eye_size, |i| eyes[i].size.unwrap_or(1.0)) * 100.0;
-            if field(ui, "Size", &format!("{}", sz.round() as i64), "%", sel.is_some(), &mut sz, 50.0, 200.0, 50.0, p).changed() {
+            let szr = field(ui, "Pupil size", &format!("{}", sz.round() as i64), "%", sel.is_some(), &mut sz, 50.0, 200.0, 50.0, p);
+            if sel.is_some() && szr.drag_started() {
+                ed.dev.snapshot(&app.lib.items[idx]);
+            }
+            if szr.changed() {
                 match sel {
                     Some(i) => {
                         eyes[i].size = Some(sz / 100.0);
@@ -904,7 +924,11 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
                 }
             }
             let mut dk = sel.map_or(ed.tools.eye_darken, |i| eyes[i].darken.unwrap_or(0.5)) * 100.0;
-            if field(ui, "Darken", &format!("{}", dk.round() as i64), "%", sel.is_some(), &mut dk, 0.0, 100.0, 0.0, p).changed() {
+            let dkr = field(ui, "Darken", &format!("{}", dk.round() as i64), "%", sel.is_some(), &mut dk, 0.0, 100.0, 0.0, p);
+            if sel.is_some() && dkr.drag_started() {
+                ed.dev.snapshot(&app.lib.items[idx]);
+            }
+            if dkr.changed() {
                 match sel {
                     Some(i) => {
                         eyes[i].darken = Some(dk / 100.0);
@@ -916,8 +940,23 @@ pub fn hud(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) -> bool {
             }
         }
         _ => {
-            let (r, _) = ui.allocate_exact_size(vec2(160.0, 40.0), Sense::hover());
-            ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, "Click something neutral", crate::theme::font(12.5, crate::theme::W_550), p.muted);
+            let (r, _) = ui.allocate_exact_size(vec2(hint_w, 40.0), Sense::hover());
+            ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, hint, FontId::proportional(12.5), p.muted);
+            // .hud-btn "Cancel  Esc" — the picker has no Done
+            let cg = ui.painter().layout_no_wrap("Cancel".into(), crate::theme::font(13.0, crate::theme::W_550), p.muted);
+            let (br, bresp) = ui.allocate_exact_size(vec2(cg.size().x + 24.0 + 30.0, 40.0), Sense::click());
+            if bresp.hovered() {
+                ui.painter().rect_filled(br, 10.0, p.glass_hover);
+            }
+            let col = if bresp.hovered() { p.text } else { p.muted };
+            ui.painter().galley(pos2(br.left() + 12.0, br.center().y - cg.size().y / 2.0), cg.clone(), col);
+            let kb = Rect::from_min_size(pos2(br.left() + 12.0 + cg.size().x + 7.0, br.center().y - 9.0), vec2(26.0, 18.0));
+            ui.painter().rect(kb, 5.0, p.kbd_bg, PStroke::new(1.0, p.kbd_stroke), egui::StrokeKind::Inside);
+            ui.painter().text(kb.center(), Align2::CENTER_CENTER, "Esc", crate::theme::mono(10.5, crate::theme::W_SEMIBOLD), p.muted);
+            if bresp.clicked() {
+                app.editor.as_mut().unwrap().mode = Mode::Develop;
+            }
+            return changed;
         }
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1013,20 +1052,93 @@ fn ai_field(app: &mut App, ui: &mut egui::Ui, p: Pal) -> bool {
             neural::download_lama();
         }
         if resp.clicked() && !on {
-            set_ai_mode(*m);
-            let key = match m { AiMode::Off => "off", AiMode::Fast => "fast", AiMode::Max => "max" };
-            app.set_setting("aiMode", key.into());
-            if *m != AiMode::Off {
-                let mm = *m;
-                std::thread::spawn(move || {
-                    splicer_core::neural::warm(splicer_core::neural::Engine::Migan);
-                    if mm == AiMode::Max {
-                        splicer_core::neural::warm(splicer_core::neural::Engine::Lama);
-                    }
-                });
-            }
+            choose_ai_mode(app, *m);
             changed = true;
         }
     }
     changed
+}
+
+/// App.jsx chooseAiMode: store it, warm the networks; "Max" without LaMa
+/// is the go-ahead for its download
+pub fn choose_ai_mode(app: &mut App, m: splicer_core::remove::AiMode) {
+    use splicer_core::remove::{set_ai_mode, AiMode};
+    set_ai_mode(m);
+    let key = match m { AiMode::Off => "off", AiMode::Fast => "fast", AiMode::Max => "max" };
+    app.set_setting("aiMode", key.into());
+    if m == AiMode::Max && !splicer_core::neural::lama_available() {
+        splicer_core::neural::download_lama();
+    }
+    if m != AiMode::Off {
+        std::thread::spawn(move || {
+            splicer_core::neural::warm(splicer_core::neural::Engine::Migan);
+            if m == AiMode::Max {
+                splicer_core::neural::warm(splicer_core::neural::Engine::Lama);
+            }
+        });
+    }
+}
+
+/// the machine App.jsx aiRecommend looks at: ≥8 cores and ≥7.5 GB → Max
+fn ai_recommend() -> splicer_core::remove::AiMode {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mem = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0) / 1073741824.0;
+    if cpus >= 8 && mem >= 7.5 { splicer_core::remove::AiMode::Max } else { splicer_core::remove::AiMode::Fast }
+}
+
+/// .ai-card: the first time in Remove, before any network runs (the
+/// aiMode setting has never been chosen)
+pub fn ai_prompt(app: &mut App, ui: &mut egui::Ui, stage: Rect, p: Pal) {
+    use splicer_core::remove::AiMode;
+    if app.lib.settings.get("aiMode").is_some_and(|v| v.is_string()) {
+        return;
+    }
+    static REC: std::sync::OnceLock<AiMode> = std::sync::OnceLock::new();
+    let rec = *REC.get_or_init(ai_recommend);
+    let lama = splicer_core::neural::lama_available();
+    let lama_mb = (splicer_core::neural::LAMA_BYTES as f64 / 1e6).round();
+    let w = 440f32.min(stage.width() - 32.0);
+    let opts = [
+        (AiMode::Max, "Max quality", if lama { "MI-GAN + LaMa for big objects".to_string() } else { format!("MI-GAN + LaMa for big objects · one-time {lama_mb} MB download") }),
+        (AiMode::Fast, "Fast", "MI-GAN · included, quick on any computer".to_string()),
+        (AiMode::Off, "No AI", "Plain content-aware fill only".to_string()),
+    ];
+    let text = "A neural network rebuilds what was behind the removed area — shapes, edges, light — far better than the plain fill. It runs on this computer (nothing is uploaded) and works in the background, a few seconds per stroke.";
+    let tg = ui.painter().layout(text.to_string(), FontId::proportional(12.5), p.muted, w - 36.0);
+    let h = 18.0 + 18.0 + 6.0 + tg.size().y + 12.0 + 3.0 * 50.0 + 2.0 * 6.0 + 10.0 + 14.0 + 14.0;
+    // bottom: 94px above the stage's bottom (the HUD dock below it)
+    let card = Rect::from_min_size(pos2(stage.center().x - w / 2.0, stage.bottom() + 76.0 - 94.0 - h), vec2(w, h));
+    glass(ui, card, 16.0);
+    let mut y = card.top() + 18.0;
+    let x = card.left() + 18.0;
+    ui.painter().text(pos2(x, y), Align2::LEFT_TOP, "Use AI for Remove?", crate::theme::font(15.0, crate::theme::W_BOLD), p.text);
+    y += 18.0 + 6.0;
+    ui.painter().galley(pos2(x, y), tg.clone(), p.muted);
+    y += tg.size().y + 12.0;
+    let mut pick = None;
+    for (m, name, sub) in opts.iter() {
+        let r = Rect::from_min_size(pos2(x, y), vec2(w - 36.0, 50.0));
+        let resp = ui.interact(r, egui::Id::new(("ai-opt", name)), Sense::click());
+        let well = if p.dark { Color32::from_black_alpha(71) } else { Color32::from_rgba_unmultiplied(18, 20, 26, 15) };
+        ui.painter().rect(r, 10.0, if resp.hovered() { p.glass_hover } else { well }, PStroke::new(1.0, if *m == rec { p.accent } else { p.glass_stroke }), egui::StrokeKind::Inside);
+        let ng = ui.painter().layout_no_wrap(name.to_string(), crate::theme::font(13.0, crate::theme::W_650), p.text);
+        let nw = ng.size().x;
+        ui.painter().galley(pos2(r.left() + 12.0, r.top() + 9.0), ng, p.text);
+        if *m == rec {
+            let eg = ui.painter().layout_no_wrap("Recommended".into(), crate::theme::font(10.5, crate::theme::W_650), p.accent_text);
+            let er = Rect::from_min_size(pos2(r.left() + 12.0 + nw + 8.0, r.top() + 9.0), eg.size() + vec2(12.0, 4.0));
+            ui.painter().rect_filled(er, 5.0, p.accent_soft);
+            ui.painter().galley(er.min + vec2(6.0, 2.0), eg, p.accent_text);
+        }
+        ui.painter().text(pos2(r.left() + 12.0, r.bottom() - 9.0), Align2::LEFT_BOTTOM, sub.as_str(), FontId::proportional(11.5), p.muted);
+        if resp.clicked() {
+            pick = Some(*m);
+        }
+        y += 56.0;
+    }
+    ui.painter().text(pos2(x, y + 4.0), Align2::LEFT_TOP, "You can change this anytime in the Remove toolbar.", FontId::proportional(11.0), p.faint);
+    if let Some(m) = pick {
+        choose_ai_mode(app, m);
+    }
 }
