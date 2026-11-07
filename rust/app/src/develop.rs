@@ -440,6 +440,23 @@ pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop, collapsed: &mu
     let mut a = adjust_of(it);
     let before = a.clone();
     let mut begin = false;
+    // .pv-note: an older edit keeps its process version — offered, never
+    // forced (undoable)
+    if a.pv.unwrap_or(1) < color::CURRENT_PV {
+        ui.add_space(10.0);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Older processing", FontId::proportional(12.0), p.muted);
+        let g = ui.painter().layout_no_wrap("Update".into(), FontId::proportional(12.0), p.muted);
+        let br = Rect::from_min_size(pos2(row.right() - g.size().x - 24.0, row.center().y - 11.0), vec2(g.size().x + 24.0, 22.0));
+        let bresp = ui.interact(br, ui.id().with("pv-update"), Sense::click());
+        ui.painter().rect_stroke(br, 11.0, Stroke::new(1.0, if bresp.hovered() { p.faint } else { p.stroke }), egui::StrokeKind::Inside);
+        ui.painter().galley(br.center() - g.size() / 2.0, g, if bresp.hovered() { p.text } else { p.muted });
+        if bresp.clicked() {
+            begin = true;
+            a.pv = Some(color::CURRENT_PV);
+        }
+        ui.add_space(2.0);
+    }
     for (gi, (title, fields)) in GROUPS.iter().enumerate() {
         ui.spacing_mut().item_spacing.y = 0.0;
         // .sec: margin-top 12px (after the previous body's 6px), a hairline,
@@ -478,18 +495,28 @@ pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop, collapsed: &mu
         let mut x = hr.right();
         let mut icon_hit = false;
         if gi == 0 {
-            let r = Rect::from_center_size(pos2(x - 12.0, hr.center().y), vec2(24.0, 24.0));
-            let resp = ui.interact(r, ui.id().with(("wb", gi)), Sense::click()).on_hover_text("White balance selector (W)");
-            paint_icon(ui, "tool_wb", Rect::from_center_size(r.center(), vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.faint });
+            // .ib (26px, radius 7): hover background, .on while picking
+            let r = Rect::from_center_size(pos2(x - 13.0, hr.center().y), vec2(26.0, 26.0));
+            let resp = ui.interact(r, ui.id().with(("wb", gi)), Sense::click()).on_hover_text("White balance selector (W) — click something that should be neutral gray or white");
+            let picking = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("wb-picking"))).unwrap_or(false);
+            if picking {
+                ui.painter().rect_filled(r, 7.0, p.accent_soft);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 7.0, p.hover);
+            }
+            paint_icon(ui, "tool_wb", Rect::from_center_size(r.center(), vec2(14.0, 14.0)), if picking { p.accent_text } else if resp.hovered() { p.text } else { p.faint });
             icon_hit |= resp.hovered();
             if resp.clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wb-pick"), true));
             }
             x -= 30.0;
         }
-        let r = Rect::from_center_size(pos2(x - 12.0, hr.center().y), vec2(24.0, 24.0));
+        let r = Rect::from_center_size(pos2(x - 13.0, hr.center().y), vec2(26.0, 26.0));
         let resp = ui.interact(r, ui.id().with(("greset", gi)), if count > 0 { Sense::click() } else { Sense::hover() });
         if count > 0 {
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 7.0, p.hover);
+            }
             paint_icon(ui, "reset", Rect::from_center_size(r.center(), vec2(14.0, 14.0)), if resp.hovered() { p.text } else { p.faint });
             icon_hit |= resp.hovered();
         }
@@ -532,10 +559,6 @@ pub fn panel(ui: &mut egui::Ui, it: &mut Item, dev: &mut Develop, collapsed: &mu
         }
         ui.add_space(6.0);
         let _ = Stroke::NONE;
-    }
-    if before.pv.unwrap_or(1) < 2 {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Process version 1 — this photo keeps its original rendering").size(10.5).color(p.faint));
     }
     if a == before {
         return false;

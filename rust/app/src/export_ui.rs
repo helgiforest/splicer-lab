@@ -140,6 +140,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let single = d.items.len() == 1;
     let mut close = false;
     let mut run_with: Option<(Opts, Option<PathBuf>)> = None;
+    let mut preset_name: Option<String> = None;
     // the live estimate (one photo): recomputed when an option changes
     if single {
         let o = d.opts();
@@ -186,6 +187,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if resp.clicked() {
                     let o = preset_opts(pr);
                     run_with = Some((o, Some(PathBuf::from(dir))));
+                    preset_name = Some(name.to_string());
                 }
                 ui.add_space(4.0);
             }
@@ -215,19 +217,40 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         let warn = matches!(&d.shown, Some(Ok(e)) if e.over) && !d.calculating;
         ui.painter().rect(r, 8.0, if warn { Color32::from_rgba_unmultiplied(242, 109, 109, 25) } else { p.raised }, Stroke::new(1.0, if warn { p.danger } else { p.stroke }), egui::StrokeKind::Inside);
-        let txt = if !single {
-            format!("Each photo will be compressed to stay under {} MB (JPEG / WebP).", d.target)
+        // the text, sizes in <strong> (mono 600)
+        let parts: Vec<(String, bool)> = if !single {
+            vec![("Each photo will be compressed to stay under ".into(), false), (format!("{} MB", d.target.trim().parse::<f64>().unwrap_or(0.0)), true), (" (JPEG / WebP).".into(), false)]
         } else {
             match &d.shown {
-                Some(Ok(e)) if e.over => format!("Smallest possible at this resolution is {} — lower the resolution to hit the target.", fmt_mb(e.size)),
-                Some(Ok(e)) if e.maxed => format!("Maximum quality reached: {} · quality 100 · {}×{}px", fmt_mb(e.size), e.w, e.h),
-                Some(Ok(e)) => format!("Estimated file: {} · quality {} · {}×{}px", fmt_mb(e.size), e.quality, e.w, e.h),
-                Some(Err(_)) => "Estimate unavailable".into(),
-                None => "Calculating size…".into(),
+                Some(Ok(e)) if e.over => vec![("Smallest possible at this resolution is ".into(), false), (fmt_mb(e.size), true), (" — lower the resolution to hit the target.".into(), false)],
+                Some(Ok(e)) if e.maxed => vec![("Maximum quality reached: ".into(), false), (fmt_mb(e.size), true), (format!(" · quality 100 · {}×{}px — already under your limit, extra bytes wouldn't add detail.", e.w, e.h), false)],
+                Some(Ok(e)) => vec![("Estimated file: ".into(), false), (fmt_mb(e.size), true), (format!(" · quality {} · {}×{}px", e.quality, e.w, e.h), false)],
+                Some(Err(_)) => vec![("Estimate unavailable".into(), false)],
+                None => vec![("Calculating size…".into(), false)],
             }
         };
-        let galley = ui.painter().layout(txt, FontId::proportional(12.0), if d.calculating { p.muted } else { p.text }, r.width() - 24.0);
-        ui.painter().galley(r.left_center() + vec2(12.0, -galley.size().y / 2.0), galley, p.text);
+        let dim = d.calculating && d.shown.is_some();
+        let col = if dim { p.text.gamma_multiply(0.55) } else { p.text };
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = r.width() - 24.0 - if d.calculating { 22.0 } else { 0.0 };
+        for (t, strong) in parts {
+            let font = if strong { FontId::new(12.0, egui::FontFamily::Name("sfmono600".into())) } else { FontId::proportional(12.0) };
+            job.append(&t, 0.0, egui::TextFormat { font_id: font, color: col, ..Default::default() });
+        }
+        let galley = ui.painter().layout_job(job);
+        let mut x = r.left() + 12.0;
+        if d.calculating {
+            // .spin
+            let c = egui::pos2(x + 7.0, r.center().y);
+            let t = ui.input(|i| i.time) as f32;
+            ui.painter().circle_stroke(c, 6.0, Stroke::new(2.0, p.stroke));
+            let a0 = t * std::f32::consts::TAU / 0.7;
+            let pts: Vec<egui::Pos2> = (0..=10).map(|i| { let a = a0 + i as f32 / 10.0 * std::f32::consts::FRAC_PI_2; c + vec2(a.cos(), a.sin()) * 6.0 }).collect();
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, p.accent)));
+            ui.ctx().request_repaint();
+            x += 22.0;
+        }
+        ui.painter().galley(egui::pos2(x, r.center().y - galley.size().y / 2.0), galley, p.text);
         ui.add_space(12.0);
         label(ui, "Save as preset");
         ui.horizontal(|ui| {
@@ -239,8 +262,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let pr = json!({"name": d.preset_name.trim(), "format": if o.format == Format::Webp { "webp" } else { "jpeg" }, "targetMB": o.target_mb, "scale": o.scale, "template": "{name}", "keepExif": o.keep_exif, "dir": dir.to_string_lossy(), "id": uuid::Uuid::new_v4().to_string()});
                     let mut list = presets.clone();
                     list.push(pr);
+                    let name = d.preset_name.trim().to_string();
                     d.preset_name.clear();
                     app.set_setting("exportPresets", Value::Array(list));
+                    app.toast_lib(&format!("Preset \"{name}\" saved → {}", dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
                 }
             }
         });
@@ -262,6 +287,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if let Some((o, dir)) = run_with {
         let items = std::mem::take(&mut d.items);
         run(app, items, o, dir, ctx);
+        if let Some(pg) = &app.export_progress {
+            pg.lock().unwrap().preset = preset_name;
+        }
         return;
     }
     if !close {

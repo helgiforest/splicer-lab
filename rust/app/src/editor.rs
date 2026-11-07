@@ -51,7 +51,7 @@ impl Editor {
             dev: Develop::new(it),
             mode: Mode::Develop,
             tab: Tab::Develop,
-            collapsed: [false; 3],
+            collapsed: sections_closed(),
             comparing: false,
             strip_centered: false,
             hist: None,
@@ -72,6 +72,7 @@ impl Editor {
             "remove" => self.mode = Mode::Remove,
             "clone" => self.mode = Mode::Clone,
             "redeye" => self.mode = Mode::RedEye,
+            "wb" => self.mode = Mode::Wb,
             _ => {}
         }
     }
@@ -162,6 +163,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
             app.toast_lib(&msg);
         }
     });
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("wb-picking"), app.editor.as_ref().is_some_and(|e| e.mode == Mode::Wb)));
     // the white-balance picker from the Color group's header, and shortcuts
     let wb_req = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wb-pick"))).unwrap_or(false);
     let (ks, ke, kw) = ctx.input(|i| (i.key_pressed(Key::S) && !i.modifiers.command, i.key_pressed(Key::E) && !i.modifiers.command, i.key_pressed(Key::W) && !i.modifiers.command));
@@ -222,6 +224,9 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
                 app.mark_dirty();
             }
             app.flush_preview();
+            if std::env::var("SPLICER_TRACE").is_ok() {
+                eprintln!("[editor] closed by Esc");
+            }
             app.editor = None;
             return;
         }
@@ -635,10 +640,20 @@ fn right_panel(app: &mut App, root: &mut egui::Ui, p: Pal, changed: &mut bool) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match tab {
             Tab::Develop => {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                // keep the CPU copy current in every mode (crop included)
+                {
+                    let ctx = ui.ctx().clone();
+                    let ed = app.editor.as_mut().unwrap();
+                    ed.dev.update(&ctx, &app.lib.items[ed.idx]);
+                }
                 histogram(app, ui, p);
                 let idx = app.editor.as_ref().unwrap().idx;
                 let ed = app.editor.as_mut().unwrap();
+                let before = ed.collapsed;
                 *changed |= develop::panel(ui, &mut app.lib.items[idx], &mut ed.dev, &mut ed.collapsed);
+                if ed.collapsed != before {
+                    save_sections_closed(ed.collapsed);
+                }
             }
             Tab::Info => info(app, ui, p),
         });
@@ -840,6 +855,21 @@ fn fmt_date(secs: f64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     format!("{d:02}.{m:02}.{y}")
+}
+
+/// which develop sections are folded — App.jsx keeps it per viewer in
+/// localStorage (SECTIONS_KEY); here a small file next to the library
+fn sections_file() -> std::path::PathBuf {
+    splicer_core::data_dir().join("rust-ui.json")
+}
+fn sections_closed() -> [bool; 3] {
+    let v: serde_json::Value = std::fs::read(sections_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let get = |k: &str| v.get("sections").and_then(|s| s.get(k)).and_then(|x| x.as_bool()).unwrap_or(false);
+    [get("Color"), get("Light & Shadows"), get("Presence")]
+}
+fn save_sections_closed(c: [bool; 3]) {
+    let v = serde_json::json!({ "sections": { "Color": c[0], "Light & Shadows": c[1], "Presence": c[2] } });
+    let _ = std::fs::write(sections_file(), v.to_string());
 }
 
 /// App.jsx FILMSTRIP_MIN_H / FILMSTRIP_MAX_H

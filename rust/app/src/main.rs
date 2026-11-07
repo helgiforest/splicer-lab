@@ -30,8 +30,11 @@ const SIDEBAR_MIN_W: f32 = 208.0;
 const SIDEBAR_MAX_W: f32 = 416.0;
 
 fn main() -> eframe::Result {
+    // screenshot runs stay on top: an occluded window isn't painted
+    let shot = std::env::var("SPLICER_SHOT").is_ok();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_window_level(if shot { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal })
             .with_title("Splicer Lab")
             .with_inner_size([1440.0, 920.0])
             .with_min_inner_size([900.0, 560.0])
@@ -342,6 +345,9 @@ impl App {
         self.flush_preview();
         self.cursor = Some(idx);
         self.editor = Some(editor::Editor::new(&self.lib.items[idx], idx));
+        if std::env::var("SPLICER_TRACE").is_ok() {
+            eprintln!("[editor] open {idx}");
+        }
     }
 
     pub fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -861,12 +867,8 @@ impl eframe::App for App {
         library_ops::menu(self, &ctx);
         library_ops::drop_hint(&ctx);
         library_ops::toast(self, &ctx);
-        if ctx.input(|i| i.key_pressed(Key::Enter)) && self.export_dialog.is_none() {
-            if let Some(c) = self.cursor {
-                self.open_editor(c);
-            }
-        }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // Esc cancels a selection (not with a menu or the export dialog open)
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !self.selected.is_empty() && self.ctx_menu.is_none() && self.export_dialog.is_none() {
             self.selected.clear();
             self.select_mode = false;
         }
