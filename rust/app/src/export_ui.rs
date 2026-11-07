@@ -163,11 +163,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
     let presets: Vec<Value> = app.lib.settings.get("exportPresets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let modal = egui::Modal::new(egui::Id::new("export-dialog")).frame(egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.stroke)).corner_radius(14.0).inner_margin(egui::Margin::same(22))).show(ctx, |ui| {
-        ui.set_width(420.0);
+    // .veil rgba(5,6,8,.66); .dialog: 380px, surface, stroke, radius 14,
+    // padding 22, box-shadow 0 24px 60px rgba(0,0,0,.5)
+    let modal = egui::Modal::new(egui::Id::new("export-dialog")).backdrop_color(Color32::from_rgba_unmultiplied(5, 6, 8, 168)).frame(egui::Frame::NONE).show(ctx, |ui| {
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let fr = egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.stroke)).corner_radius(14.0).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
+        ui.set_width(380.0 - 44.0);
         ui.label(RichText::new("Export").size(16.0).family(crate::theme::family(crate::theme::W_SEMIBOLD)).color(p.text));
-        ui.label(RichText::new(if single { d.items[0].name.clone() } else { format!("{} photos selected", d.items.len()) }).size(12.5).color(p.muted));
-        ui.add_space(14.0);
+        ui.add_space(3.0);
+        ui.label(RichText::new(if single { d.items[0].name.clone() } else { format!("{} photos selected", d.items.len()) }).size(12.0).monospace().color(p.faint));
+        ui.add_space(18.0);
         let label = |ui: &mut egui::Ui, t: &str| {
             ui.label(RichText::new(t).size(11.5).color(p.muted));
             ui.add_space(4.0);
@@ -278,6 +283,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
+        });
+        ui.painter().set(slot, crate::shadow::shape(ui.ctx(), fr.response.rect, 14.0, &crate::shadow::DIALOG, 1.0));
     });
     if modal.should_close() {
         close = true;

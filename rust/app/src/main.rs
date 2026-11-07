@@ -11,6 +11,7 @@ mod export_ui;
 mod library_ops;
 mod loader;
 mod mac;
+mod shadow;
 mod theme;
 mod tools;
 mod gpu;
@@ -859,8 +860,12 @@ impl eframe::App for App {
         // screenshot runs: a steady scroll to time frames under
         if let Some(px) = std::env::var("SPLICER_SHOT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
             let at = std::env::var("SPLICER_SHOT_SCROLL_AT").ok().and_then(|v| { let mut it = v.split(',').filter_map(|x| x.parse::<f32>().ok()); Some(egui::pos2(it.next()?, it.next()?)) }).unwrap_or(egui::pos2(700.0, 400.0));
-            raw.events.push(egui::Event::PointerMoved(at));
-            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -px), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() });
+            // a still pointer (px 0) is placed once, so tooltips can show
+            static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if px != 0.0 || !PLACED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                raw.events.push(egui::Event::PointerMoved(at));
+            }
+            if px != 0.0 { raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -px), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() }); }
             ctx.request_repaint();
         }
         if self.wheel.is_empty() {

@@ -1024,14 +1024,16 @@ fn ai_field(app: &mut App, ui: &mut egui::Ui, p: Pal) -> bool {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     let (r, _) = ui.allocate_exact_size(vec2(64.0, 40.0), Sense::hover());
-    ui.painter().text(r.left_center() + vec2(6.0, -6.0), Align2::LEFT_CENTER, "✦ AI fill", crate::theme::font(13.0, crate::theme::W_650), p.text);
+    // .ai-name: the SPARKLE svg (12px, accent) + "AI fill", gap 5
+    paint_icon(ui, "sparkle", Rect::from_center_size(r.left_center() + vec2(12.0, -6.0), vec2(12.0, 12.0)), p.accent);
+    ui.painter().text(r.left_center() + vec2(23.0, -6.0), Align2::LEFT_CENTER, "AI fill", crate::theme::font(13.0, crate::theme::W_650), p.text);
     let sub = match (&dl, cur) {
         (Download::Running(pct), _) => format!("LaMa {pct}%"),
         (_, AiMode::Max) => (if lama { "LaMa" } else { "MI-GAN" }).to_string(),
         (_, AiMode::Fast) => "MI-GAN".into(),
         _ => "plain fill".into(),
     };
-    ui.painter().text(r.left_center() + vec2(20.0, 9.0), Align2::LEFT_CENTER, sub, crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
+    ui.painter().text(r.left_center() + vec2(23.0, 9.0), Align2::LEFT_CENTER, sub, crate::theme::font(10.5, crate::theme::W_SEMIBOLD), p.muted);
     let (seg, _) = ui.allocate_exact_size(vec2(150.0, 38.0), Sense::hover());
     ui.painter().rect_filled(seg, 10.0, if p.dark { Color32::from_black_alpha(71) } else { Color32::from_rgba_unmultiplied(18, 20, 26, 15) });
     let lama_mb = (neural::LAMA_BYTES as f64 / 1048576.0).round();

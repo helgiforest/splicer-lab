@@ -35,6 +35,8 @@ pub fn seg_bg(ui: &egui::Ui, id: Id, rect: egui::Rect, radius: f32, on: bool, ho
         }
     }
     if ton > 0.0 {
+        // .hud-seg button[aria-pressed]: box-shadow 0 1px 3px rgba(0,0,0,.25)
+        crate::shadow::paint_alpha(ui.painter(), rect, radius, &[crate::shadow::layer(0.0, 1.0, 3.0, [0, 0, 0, 64])], ton);
         ui.painter().rect_filled(rect, radius, fade(on_fill, ton));
     }
     ton.max(th)

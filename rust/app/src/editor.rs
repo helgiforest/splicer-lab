@@ -636,7 +636,9 @@ fn rail(app: &mut App, ui: &mut egui::Ui, dock: Rect, p: Pal) {
             ui.painter().rect_filled(r2, 9.0, crate::anim::fade(p.glass_hover, th));
         }
         if ton > 0.0 {
-            ui.painter().rect_filled(r2.translate(vec2(0.0, 2.0)).expand(2.0), 11.0, Color32::from_rgba_unmultiplied(243, 195, 79, (30.0 * ton) as u8));
+            // box-shadow: 0 2px 8px rgba(243,195,79,.25)
+            let glow = [crate::shadow::Layer { dx: 0.0, dy: 2.0, blur: 8.0, spread: 0.0, color: Color32::from_rgba_unmultiplied(243, 195, 79, 64) }];
+            crate::shadow::paint_alpha(ui.painter(), r2, 9.0, &glow, ton);
             ui.painter().rect_filled(r2, 9.0, crate::anim::fade(p.accent, ton));
             ui.painter().hline(r2.left() + 6.0..=r2.right() - 6.0, r2.top() + 0.5, Stroke::new(1.0, Color32::from_white_alpha((89.0 * ton) as u8)));
         }

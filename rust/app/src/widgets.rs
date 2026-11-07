@@ -14,7 +14,7 @@ macro_rules! icons {
         }
     };
 }
-icons!(back, check, close, compare, done, export, flip, folder, level, moon, photos, reset, rotateLeft, rotateRight, select, sort, sun, tool_clone, tool_crop, tool_heal, tool_level, tool_redeye, tool_remove, tool_wb, upload);
+icons!(sparkle, back, check, close, compare, done, export, flip, folder, level, moon, photos, reset, rotateLeft, rotateRight, select, sort, sun, tool_clone, tool_crop, tool_heal, tool_level, tool_redeye, tool_remove, tool_wb, upload);
 
 /// an icon, tinted (the SVGs are white)
 pub fn icon(name: &str, size: f32, tint: Color32) -> egui::Image<'static> {
@@ -168,7 +168,10 @@ pub fn range_track_b(ui: &mut Ui, value: &mut f64, min: f64, max: f64, origin: f
     if act_t > 0.0 {
         painter.circle_filled(c, r + 6.0 * act_t, crate::anim::fade(p.accent_soft, act_t));
     }
-    painter.circle_filled(c + vec2(0.0, 1.0), r + 1.5, Color32::from_black_alpha(45));
+    // .thumb box-shadow: 0 1px 4px rgba(0,0,0,.3) (sizes snapped to ½pt so
+    // the hover/drag growth reuses a few cached shadows)
+    let rs = (r * 2.0).round() / 2.0;
+    crate::shadow::paint(painter, Rect::from_center_size(c, vec2(rs * 2.0, rs * 2.0)), rs, &[crate::shadow::layer(0.0, 1.0, 4.0, [0, 0, 0, 77])]);
     painter.circle(c, r, p.thumb, Stroke::new(1.0, p.thumb_ring));
     if let (Some(text), true) = (bubble, bub_t > 0.0) {
         let g = painter.layout_no_wrap(text, theme::font(11.5, theme::W_650), p.tip_text);
@@ -177,7 +180,7 @@ pub fn range_track_b(ui: &mut Ui, value: &mut f64, min: f64, max: f64, origin: f
         let sc = 0.9 + 0.1 * bub_t;
         let br = Rect::from_center_size(pos2(c.x, rect.bottom() - 21.0 - 11.0 + 4.0 * (1.0 - bub_t)), vec2(bw, 22.0) * sc);
         let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("bubble")));
-        fg.add(egui::epaint::Shadow { offset: [0, 6], blur: 16, spread: 0, color: Color32::from_black_alpha(77) }.as_shape(br, CornerRadius::same(7)));
+        crate::shadow::paint_alpha(&fg, Rect::from_center_size(br.center(), vec2(bw, 22.0)), 7.0, &crate::shadow::BUBBLE, bub_t);
         let bg = crate::anim::fade(p.tip_bg, bub_t);
         fg.rect_filled(br, 7.0, bg);
         let tip = [pos2(br.center().x - 4.0, br.bottom() - 0.5), pos2(br.center().x + 4.0, br.bottom() - 0.5), pos2(br.center().x, br.bottom() + 4.0)];
@@ -191,8 +194,11 @@ pub fn range_track_b(ui: &mut Ui, value: &mut f64, min: f64, max: f64, origin: f
 pub fn glass(ui: &Ui, rect: Rect, radius: f32) {
     let p = theme::pal(ui.ctx());
     let painter = ui.painter();
-    painter.add(egui::epaint::Shadow { offset: [0, 12], blur: 34, spread: 0, color: Color32::from_black_alpha(110) }.as_shape(rect, CornerRadius::same(radius as u8)));
+    // .glass: var(--glass-shadow) (outside only, like CSS), the translucent
+    // fill, a 1px --glass-stroke border and the inset 0 1px 0 --glass-hi line
+    crate::shadow::paint(painter, rect, radius, &crate::shadow::glass(p.dark));
     painter.rect(rect, radius, p.glass, Stroke::new(1.0, p.glass_stroke), StrokeKind::Inside);
+    painter.hline(rect.left() + radius..=rect.right() - radius, rect.top() + 1.5, Stroke::new(1.0, p.glass_hi));
 }
 
 /// `.badge`: small uppercase label on a dark translucent pill

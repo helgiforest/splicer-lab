@@ -209,7 +209,9 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
     let mut clicked = false;
     egui::Area::new(egui::Id::new("lib-toast")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -26.0 + 8.0 * (1.0 - ease))).show(ctx, |ui| {
         ui.set_opacity(ease);
-        egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(18, 10)).shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: egui::Color32::from_black_alpha(115) }).show(ui, |ui| {
+        // .toast box-shadow, slotted under the frame once its size is known
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let fr = egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(18, 10)).show(ui, |ui| {
             ui.set_max_width(screen.width() - 80.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -227,6 +229,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
+        ui.painter().set(slot, crate::shadow::shape(ui.ctx(), fr.response.rect, 10.0, &crate::shadow::TOAST, 1.0));
     });
     if clicked {
         app.lib_toast = None;
@@ -300,7 +303,8 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
     let mut drop_preset: Option<usize> = None;
     let resp = egui::Area::new(egui::Id::new("ctx-menu")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.set_opacity(fade_in);
-        egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::same(6)).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: egui::Color32::from_black_alpha(110) }).show(ui, |ui| {
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let fr = egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.stroke)).corner_radius(10.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(260.0);
             let item = |ui: &mut egui::Ui, name: &str, sub: &str, danger: bool| -> bool {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if sub.is_empty() { 30.0 } else { 40.0 }), Sense::click());
@@ -371,6 +375,8 @@ pub fn menu(app: &mut App, ctx: &egui::Context) {
                 }
             }
         });
+        // .ctxmenu box-shadow: 0 16px 48px rgba(0,0,0,.45)
+        ui.painter().set(slot, crate::shadow::shape(ui.ctx(), fr.response.rect, 10.0, &crate::shadow::MENU, 1.0));
     });
     if let Some(i) = drop_preset {
         let mut list = presets.clone();
