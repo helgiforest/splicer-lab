@@ -38,6 +38,8 @@ contextBridge.exposeInMainWorld("meridian", {
   },
   // resolves the absolute path of a dropped File object
   getPathForFile: (file) => webUtils.getPathForFile(file),
+  // rescan every watched folder (after the library has loaded)
+  rescanRoots: () => ipcRenderer.invoke("rescan-roots"),
   // fires whenever a watched folder changes on disk
   onFolderScan: (cb) => {
     const handler = (_e, payload) => cb(payload);

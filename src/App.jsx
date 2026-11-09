@@ -5800,6 +5800,9 @@ export default function App() {
       if (AI_MODES.some((m) => m.key === settings?.aiMode)) setAiMode(settings.aiMode);
       setWatchedRoots(roots || []);
       setLibLoaded(true);
+      // pick up what changed on disk while the app was closed — only now,
+      // with the library in place, so the scan merges into it
+      window.meridian.rescanRoots?.();
       if (missing > 0) toast(`${missing} photo${missing > 1 ? "s" : ""} removed — files no longer on disk`);
     })();
   }, [toast]);

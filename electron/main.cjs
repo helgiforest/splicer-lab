@@ -681,6 +681,15 @@ ipcMain.handle("pick-files-or-folder", async () => {
   return res.filePaths;
 });
 
+/* Rescan every watched folder now — the renderer asks once its library has
+   loaded, so changes made while the app was closed show up at launch
+   (fs.watch only reports changes while running, and the window's first
+   "focus" can arrive before the renderer is listening, or not at all) */
+ipcMain.handle("rescan-roots", () => {
+  for (const root of watchers.keys()) scheduleScan(root);
+  return [...watchers.keys()];
+});
+
 /* Turn syncing on for a set of existing folder roots (e.g. folders that
    were imported before watching existed, or re-enabling from the sidebar) */
 ipcMain.handle("watch-roots", (_e, roots) => {
