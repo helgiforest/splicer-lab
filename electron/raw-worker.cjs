@@ -9,7 +9,7 @@ parentPort.on("message", ({ id, op, path }) => {
     const buf = fs.readFileSync(path);
     let out = null;
     if (op === "thumb") out = dcraw(buf, { extractThumbnail: true });
-    else if (op === "tiff") out = dcraw(buf, { exportAsTiff: true });
+    else if (op === "tiff") out = dcraw(buf, { exportAsTiff: true, useCameraWhiteBalance: true, highlightMode: 2 });
     parentPort.postMessage({ id, data: out ? Buffer.from(out) : null });
   } catch (e) {
     parentPort.postMessage({ id, error: String(e) });

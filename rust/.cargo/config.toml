@@ -1,3 +1,0 @@
-[env]
-# ONNX Runtime's prebuilt objects target macOS 13.4
-MACOSX_DEPLOYMENT_TARGET = "13.4"

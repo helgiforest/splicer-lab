@@ -374,7 +374,7 @@ export function planeNormals(segments, w, h, f) {
     const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
     if (len < minLen) continue;
     const p = [(s.x1 - cx) / f, (s.y1 - cy) / f, 1], q = [(s.x2 - cx) / f, (s.y2 - cy) / f, 1];
-    out.push({ n: norm3(cross(p, q)), len });
+    out.push({ n: norm3(cross(p, q)), len, mx: (s.x1 + s.x2) / (2 * w), my: (s.y1 + s.y2) / (2 * h) });
   }
   return out;
 }
@@ -423,8 +423,36 @@ function refine(lines, d) {
    IN_PLANE_Z, see the roll below): a point INSIDE the frame "explains" any
    segment passing within ~f·1.5° (≈25 px) of it, so random texture piles
    up there and used to take the vertical's segments with it. */
+function vpStats(inliers, d, L) {
+  let s = 0, maxLen = 0, longLen = 0;
+  const vertical = Math.abs(d[1]) > Math.abs(d[0]);
+  // Deduplicate tightly-packed SHORT parallel stripes (striped shirt,
+  // blinds, ribbed fabric) in 48 narrow bands across the frame, while
+  // letting genuinely long architectural edges (>= 18% of long edge, e.g.
+  // a window frame or doorframe) keep their full weight.
+  const longThr = L ? 0.18 * L : Infinity;
+  const bins = new Float64Array(48);
+  for (const l of inliers) {
+    s += l.len;
+    if (l.len > maxLen) maxLen = l.len;
+    if (l.len >= longThr) {
+      longLen += l.len;
+    } else {
+      const pos = vertical ? l.mx : l.my;
+      if (pos !== undefined) {
+        const b = Math.max(0, Math.min(47, Math.floor(pos * 48)));
+        if (l.len > bins[b]) bins[b] = l.len;
+      } else {
+        longLen += l.len;
+      }
+    }
+  }
+  let dedupLen = longLen;
+  for (let i = 0; i < 48; i++) dedupLen += bins[i];
+  return { d, s, n: inliers.length, maxLen, dedupLen: dedupLen || s, inliers };
+}
 const VP_MAX = 10, VP_MIN_SHARE = 0.015, VP_MIN_COUNT = 4, VP_TRIALS = 6000;
-export function vanishingDirections(lines, rand) {
+export function vanishingDirections(lines, rand, L = 0) {
   const total = lines.reduce((t, l) => t + l.len, 0);
   let remaining = lines;
   const out = [];
@@ -449,7 +477,7 @@ export function vanishingDirections(lines, rand) {
     if (Math.abs(d[2]) >= IN_PLANE_Z) d = best.d;
     const inliers = remaining.filter((l) => Math.abs(dot(l.n, d)) < VP_TOL);
     if (inliers.length < VP_MIN_COUNT) break;
-    out.push({ d, s: inliers.reduce((t, l) => t + l.len, 0), n: inliers.length });
+    out.push(vpStats(inliers, d, L));
     remaining = remaining.filter((l) => Math.abs(dot(l.n, d)) >= VP_TOL);
   }
   // no vertical among them (a pedestal's few edges drowned by hundreds of
@@ -469,7 +497,8 @@ export function vanishingDirections(lines, rand) {
       let d = best.d;
       for (let r = 0; r < 3; r++) d = refine(vert, d);
       const inliers = vert.filter((l) => Math.abs(dot(l.n, d)) < VP_TOL);
-      if (inliers.length >= VP_MIN_COUNT) out.push({ d, s: inliers.reduce((t, l) => t + l.len, 0), n: inliers.length });
+      const hasMajorVert = L > 0 && inliers.some((l) => l.len >= 0.28 * L);
+      if (inliers.length >= (hasMajorVert ? 2 : VP_MIN_COUNT)) out.push(vpStats(inliers, d, L));
     }
   }
   return out;
@@ -505,7 +534,7 @@ export function rollFromVanishing(vps, total) {
     const roll = vertical
       ? Math.atan2(d[1] < 0 ? -d[0] : d[0], Math.abs(d[1])) * 180 / Math.PI
       : Math.atan2(d[0] < 0 ? d[1] : -d[1], Math.abs(d[0])) * 180 / Math.PI;
-    return { d, s: vp.s, n: vp.n, vertical, roll: fold45(roll) };
+    return { d, s: vp.s, n: vp.n, maxLen: vp.maxLen || 0, dedupLen: vp.dedupLen || vp.s, inliers: vp.inliers || [], vertical, roll: fold45(roll) };
   });
   // a scene axis is backed by its own segments and by the other axes it is
   // square to (a stray diagonal family rarely is); a big roll needs more
@@ -520,7 +549,7 @@ export function rollFromVanishing(vps, total) {
     if (c.vertical) { if (!V || c.score > V.score) V = c; }
     else if (!H || c.score > H.score) H = c;
   }
-  const out = (c) => c && { roll: c.roll, share: c.s / total, len: c.s, count: c.n, z: Math.abs(c.d[2]) };
+  const out = (c) => c && { roll: c.roll, share: c.s / total, len: c.s, dedupLen: c.dedupLen, maxLen: c.maxLen, inliers: c.inliers, count: c.n, z: Math.abs(c.d[2]) };
   return { V: out(V), H: out(H) };
 }
 
@@ -715,9 +744,13 @@ export function horizonRoll(gray, w, h, contrastImg = null, lineScale = 1) {
   // while the far shore or the skyline covers the frame with sky above it
   let top = -1;
   for (let i = 0; i < n; i++) {
-    if (best[i].score < HZ_MIN_COVER) continue;
+    // Full horizon needs >= HZ_MIN_COVER (0.4); a partially occluded horizon
+    // (e.g. a portrait in front of sky/treeline) is accepted down to 0.28
+    // when the sky-over-land contrast across the frame is strong.
+    if (best[i].score < 0.28) continue;
     best[i].line = fitLine(best[i].members.map((j) => recs[j].s));
     best[i].contrast = contrastImg ? horizonContrast(contrastImg, best[i].line, lineScale) : 1;
+    if (best[i].score < HZ_MIN_COVER && best[i].contrast < 0.035) continue;
     // …and the plausibility of its tilt (a pier's edge in perspective at 9°
     // vs the far shore at 0°, both water below)
     let t = Math.atan2(-best[i].line.a, best[i].line.b) * 180 / Math.PI;
@@ -787,24 +820,27 @@ export function autoStraightenAngle(pixels, width, height, channels = 4, focal35
   const f = Math.hypot(w, h) / DIAG_35MM * (focal35 > 4 ? focal35 : DEFAULT_FOCAL_35);
   const lines = planeNormals(segments, w, h, f);
   const total = lines.reduce((s, l) => s + l.len, 0);
-  const vp = total > 0 ? rollFromVanishing(vanishingDirections(lines, rng(0x5eed)), total) : { V: null, H: null };
-  // Lightroom's Manhattan branch decides whenever its vertical axis is
-  // found: a vertical vanishing point backed by several segments, at a
-  // plausible tilt (or by a big share of the photo), settles it outright —
-  // a quay's tactile strip in perspective can't outvote a pedestal's edges
-  // evidence in absolute terms — total length of a vanishing point's
-  // segments, in units of the photo's long edge: on a portrait a few
-  // strands of hair or a coat's seams can be a big SHARE of the few lines
-  // there are, but they add up to far less than one building edge does
   const L = Math.max(w, h);
-  const V = vp.V, vAbs = V ? V.len / L : 0;
-  if (V && V.count >= STRONG_V_COUNT && ((vAbs >= STRONG_V_ABS && Math.abs(V.roll) <= STRONG_V_TILT) || vAbs >= HUGE_V_ABS)) return V.roll;
+  const vp = total > 0 ? rollFromVanishing(vanishingDirections(lines, rng(0x5eed), L), total) : { V: null, H: null };
+  const V = vp.V;
+  // Use column-deduplicated length for short stripes and require genuine
+  // structural edges (>= 10% of long edge) so wrinkled striped shirts or
+  // dense foliage can't impersonate architectural verticals, while a real
+  // window/door frame on the edge of a portrait still counts.
+  const vLongCount = V ? V.inliers.filter((l) => l.len >= 0.08 * L).length : 0;
+  const vMaxFrac = V ? V.maxLen / L : 0;
+  const vAbs = V ? V.dedupLen / L : 0;
+  const vHasStructure = (vMaxFrac >= 0.10 && vLongCount >= 2) || vMaxFrac >= 0.28;
+  if (V && vHasStructure && V.count >= STRONG_V_COUNT && ((vAbs >= STRONG_V_ABS && Math.abs(V.roll) <= STRONG_V_TILT) || vAbs >= HUGE_V_ABS)) return V.roll;
   const g = analysisGray(pixels, width, height, channels, HORIZON_SIZE);
   const hz = horizonRoll(g.gray, g.w, g.h, horizonContrastImage(pixels, width, height, channels), g.w / width);
   const cands = [];
   // verticals first, as in Upright (its roll is read off the scene's
   // vertical): a building's walls outweigh a roofline in perspective
-  if (V) cands.push({ src: "vertical", roll: V.roll, weight: VERTICAL_TRUST * vAbs });
+  if (V) {
+    const structFactor = Math.min(1, vMaxFrac / 0.10) ** 2 * (vLongCount >= 2 ? 1 : 0.4);
+    cands.push({ src: "vertical", roll: V.roll, weight: VERTICAL_TRUST * vAbs * structFactor });
+  }
   // horizontal lines are the weaker evidence: even far off, a family of
   // them can be a curb or a railing that isn't level in the scene
   if (vp.H) cands.push({ src: "horizontal", roll: vp.H.roll, weight: HORIZONTAL_TRUST * (vp.H.len / L) * Math.exp(-0.5 * (vp.H.z / 0.2) ** 2) });

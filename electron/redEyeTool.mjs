@@ -54,18 +54,15 @@
 export const REDEYE_DEFAULT_SIZE = 1;
 export const REDEYE_DEFAULT_DARKEN = 0.5;
 const REDEYE_MIN_PIXELS = 4;         // a "pupil" smaller than this is noise, not an eye
-// Redness scale for reference: skin ≈ 0.2, a brown iris ≈ 0.3, a lip ≈
-// 0.6, a flash-lit red pupil ≈ 0.7-0.85.
-const REDEYE_MIN_REDNESS = 0.4;      // box's reddest pixel must be at least this red to count as a red eye at all
-const REDEYE_THRESHOLD_FRAC = 0.45;  // pixel joins the blob if its redness ≥ this × the box's peak redness
-const REDEYE_GATE_LO = 0.35;         // redness gate: below this a pixel is left alone (skin, brown iris)...
-const REDEYE_GATE_HI = 0.6;          // ...above this it's fully corrected
-const REDEYE_EDGE_CENTER = 1.35;     // mask is 50% at this × pupil radius — deliberately PAST the fitted edge:
-                                     // the fit's own edge pixels are half-red/half-iris and still need fixing,
-                                     // and the redness gate (not the mask) is what protects the iris
-const REDEYE_EDGE_SHARPNESS = 12;    // logistic slope of the mask around that point (higher = harder edge);
-                                     // with the center above: ≈0.985 at the fitted edge, ≈0.0004 at the reach
-const REDEYE_MASK_REACH = 2.0;       // mask evaluated out to this × pupil radius, zero beyond
+// Redness scale for reference: neutral skin ≈ 0.20, warm film skin/eyelid ≈ 0.28-0.33,
+// a flash-lit red pupil ≈ 0.45-0.85.
+const REDEYE_MIN_REDNESS = 0.36;     // box's reddest pixel must be at least this red to count as a red eye
+const REDEYE_GATE_LO = 0.34;         // redness gate: below this a pixel is left alone (protects warm skin & eyelids)...
+const REDEYE_GATE_HI = 0.56;         // ...above this it's fully corrected
+const REDEYE_EDGE_CENTER = 1.20;     // mask is 50% slightly past fitted pupil edge
+const REDEYE_EDGE_SHARPNESS = 12;    // logistic slope of the mask around that point
+const REDEYE_MASK_REACH = 1.75;      // mask evaluated out to this × pupil radius, zero beyond
+const REDEYE_MAX_ASPECT = 1.3;       // real pupils are round (only slightly oval in 3/4 view)
 const REDEYE_RHO_LIMIT = 0.95;       // keeps the ellipse's (1 − rho²) denominator away from 0
 
 export function isEmptyRedEye(list) {
@@ -126,64 +123,130 @@ export function detectRedEye(buf, width, height, channels, box) {
 
   const red = new Float32Array(bw * bh);
   let peak = 0;
+  let borderSum = 0, borderN = 0;
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
       const o = ((y + y0) * width + x + x0) * channels;
-      // very dark pixels have a meaningless redness ratio (tiny R over
-      // tinier G/B) — require some actual red light before it counts
-      const v = buf[o] < 40 ? 0 : redness(buf[o], buf[o + 1], buf[o + 2]);
+      const r = buf[o], g = buf[o + 1], b = buf[o + 2];
+      // very dark pixels have a meaningless redness ratio; also skip bright
+      // warm-toned skin (high G & B) when searching for a dark-background pupil
+      const v = r < 32 ? 0 : redness(r, g, b);
       red[y * bw + x] = v;
       if (v > peak) peak = v;
+      if (x === 0 || x === bw - 1 || y === 0 || y === bh - 1) { borderSum += v; borderN++; }
     }
   }
   if (peak < REDEYE_MIN_REDNESS) return null;
-  const thr = peak * REDEYE_THRESHOLD_FRAC;
-
-  // seed = the above-threshold pixel closest to the box center, so the
-  // fill starts in the eye the user boxed rather than at whatever red
-  // thing happens to be strongest (a lip, a skin blotch at the edge)
+  const skinBase = borderN ? borderSum / borderN : 0;
   const cx = (bw - 1) / 2, cy = (bh - 1) / 2;
-  let seed = -1, bestD = Infinity;
-  for (let i = 0; i < red.length; i++) {
-    if (red[i] < thr) continue;
-    const dx = (i % bw) - cx, dy = Math.floor(i / bw) - cy;
-    const d = dx * dx + dy * dy;
-    if (d < bestD) { bestD = d; seed = i; }
-  }
-  if (seed < 0) return null;
 
-  const seen = new Uint8Array(red.length);
-  const stack = [seed];
-  seen[seed] = 1;
-  let sw = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, count = 0;
-  while (stack.length) {
-    const i = stack.pop();
-    const px = i % bw, py = (i - px) / bw;
-    const w = red[i];
-    sw += w; sx += w * px; sy += w * py;
-    sxx += w * px * px; syy += w * py * py; sxy += w * px * py;
-    count++;
-    for (let ny = py - 1; ny <= py + 1; ny++) {
-      if (ny < 0 || ny >= bh) continue;
-      for (let nx = px - 1; nx <= px + 1; nx++) {
-        if (nx < 0 || nx >= bw) continue;
-        const j = ny * bw + nx;
-        if (seen[j] || red[j] < thr) continue;
-        seen[j] = 1;
-        stack.push(j);
+  // Helper: flood-fill from the above-threshold pixel closest to box center,
+  // fill enclosed catchlight holes, and fit moments.
+  const tryThreshold = (thr) => {
+    let seed = -1, bestD = Infinity;
+    for (let i = 0; i < red.length; i++) {
+      if (red[i] < thr) continue;
+      const dx = (i % bw) - cx, dy = Math.floor(i / bw) - cy;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; seed = i; }
+    }
+    if (seed < 0) return null;
+
+    const seen = new Uint8Array(red.length);
+    const stack = [seed];
+    seen[seed] = 1;
+    let count = 0, touchesBorder = false;
+    while (stack.length) {
+      const i = stack.pop();
+      const px = i % bw, py = (i - px) / bw;
+      if (px === 0 || px === bw - 1 || py === 0 || py === bh - 1) touchesBorder = true;
+      count++;
+      for (let ny = py - 1; ny <= py + 1; ny++) {
+        if (ny < 0 || ny >= bh) continue;
+        for (let nx = px - 1; nx <= px + 1; nx++) {
+          if (nx < 0 || nx >= bw) continue;
+          const j = ny * bw + nx;
+          if (seen[j] || red[j] < thr) continue;
+          seen[j] = 1;
+          stack.push(j);
+        }
       }
     }
-  }
-  if (count < REDEYE_MIN_PIXELS || sw <= 0) return null;
+    if (count < REDEYE_MIN_PIXELS) return null;
 
-  const mx = sx / sw, my = sy / sw;
-  // +1/12: variance of a single uniformly-covered pixel cell — keeps a
-  // 1-2 px wide blob from collapsing to a zero-width ellipse
-  const vx = Math.max(sxx / sw - mx * mx, 0) + 1 / 12;
-  const vy = Math.max(syy / sw - my * my, 0) + 1 / 12;
-  const cxy = sxy / sw - mx * my;
-  const rho = Math.max(-REDEYE_RHO_LIMIT, Math.min(REDEYE_RHO_LIMIT, cxy / Math.sqrt(vx * vy)));
-  return { x: mx + x0, y: my + y0, sx: Math.sqrt(vx), sy: Math.sqrt(vy), rho };
+    // Fill enclosed catchlight holes (only when the blob didn't flood to the box border)
+    const outside = new Uint8Array(red.length);
+    const extStack = [];
+    const pushExt = (j) => { if (!seen[j] && !outside[j]) { outside[j] = 1; extStack.push(j); } };
+    for (let x = 0; x < bw; x++) { pushExt(x); pushExt((bh - 1) * bw + x); }
+    for (let y = 1; y < bh - 1; y++) { pushExt(y * bw); pushExt(y * bw + bw - 1); }
+    while (extStack.length) {
+      const i = extStack.pop();
+      const px = i % bw, py = (i - px) / bw;
+      if (px > 0) pushExt(i - 1);
+      if (px + 1 < bw) pushExt(i + 1);
+      if (py > 0) pushExt(i - bw);
+      if (py + 1 < bh) pushExt(i + bw);
+    }
+
+    let sw = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, filledCount = 0;
+    const holeWeight = peak * 0.85;
+    for (let i = 0; i < red.length; i++) {
+      if (!seen[i] && outside[i]) continue;
+      const px = i % bw, py = (i - px) / bw;
+      const w = seen[i] ? red[i] : holeWeight;
+      sw += w; sx += w * px; sy += w * py;
+      sxx += w * px * px; syy += w * py * py; sxy += w * px * py;
+      filledCount++;
+    }
+    if (sw <= 0) return null;
+
+    const mx = sx / sw, my = sy / sw;
+    const vx = Math.max(sxx / sw - mx * mx, 0) + 1 / 12;
+    const vy = Math.max(syy / sw - my * my, 0) + 1 / 12;
+    const cxy = sxy / sw - mx * my;
+    // Eigenvalues of covariance matrix → principal radii
+    const tr = vx + vy;
+    const disc = Math.sqrt(Math.max(0, (vx - vy) * (vx - vy) + 4 * cxy * cxy));
+    const l1 = Math.max(1 / 12, (tr + disc) / 2);
+    const l2 = Math.max(1 / 12, (tr - disc) / 2);
+    const aspect = Math.sqrt(l1 / l2);
+    const areaFrac = filledCount / (bw * bh);
+    return { mx, my, vx, vy, cxy, l1, l2, aspect, areaFrac, touchesBorder };
+  };
+
+  // Start above warm skin baseline; if the blob leaks into eyelids/skin
+  // (touches border, too big, or stretched like a banana), raise threshold.
+  const baseThr = Math.max(0.32, skinBase + 0.10, peak * 0.55);
+  let fit = null;
+  for (const mult of [1.0, 1.15, 1.3, 1.45]) {
+    const thr = Math.min(peak * 0.92, baseThr * mult);
+    const cand = tryThreshold(thr);
+    if (!cand) break;
+    fit = cand;
+    if (!cand.touchesBorder && cand.areaFrac <= 0.30 && cand.aspect <= 1.55) break;
+  }
+  if (!fit) return null;
+
+  // Enforce physically plausible pupil shape: human pupils are round (aspect ≤ 1.3),
+  // never a stretched oval covering the eyelids. Clamp major eigenvalue to
+  // REDEYE_MAX_ASPECT² × minor, and cap max radius to 35% of the search box.
+  const maxSigma = 0.18 * Math.min(bw, bh); // 2·sigma = 36% of box side
+  const clampedL2 = Math.min(fit.l2, maxSigma * maxSigma);
+  const clampedL1 = Math.min(fit.l1, clampedL2 * REDEYE_MAX_ASPECT * REDEYE_MAX_ASPECT, maxSigma * maxSigma);
+  let vx = fit.vx, vy = fit.vy, cxy = fit.cxy;
+  if (clampedL1 < fit.l1 || clampedL2 < fit.l2) {
+    // Reconstruct covariance from original eigenvectors with clamped eigenvalues
+    const angle = 0.5 * Math.atan2(2 * cxy, vx - vy);
+    const cs = Math.cos(angle), sn = Math.sin(angle);
+    vx = clampedL1 * cs * cs + clampedL2 * sn * sn;
+    vy = clampedL1 * sn * sn + clampedL2 * cs * cs;
+    cxy = (clampedL1 - clampedL2) * cs * sn;
+  }
+  const sxOut = Math.sqrt(Math.max(1 / 12, vx));
+  const syOut = Math.sqrt(Math.max(1 / 12, vy));
+  const rho = Math.max(-REDEYE_RHO_LIMIT, Math.min(REDEYE_RHO_LIMIT, cxy / (sxOut * syOut)));
+  return { x: fit.mx + x0, y: fit.my + y0, sx: sxOut, sy: syOut, rho };
 }
 
 function applyOne(buf, width, height, channels, e) {
@@ -196,7 +259,40 @@ function applyOne(buf, width, height, channels, e) {
   const bx0 = Math.max(0, Math.floor(e.x) - ex), bx1 = Math.min(width - 1, Math.ceil(e.x) + ex);
   const by0 = Math.max(0, Math.floor(e.y) - ey), by1 = Math.min(height - 1, Math.ceil(e.y) + ey);
   if (bx1 < bx0 || by1 < by0) return;
-  const k = 1 - 0.8 * e.darken;
+  // Non-linear darkening curve (Lightroom-like): default 0.5 produces a deep,
+  // natural dark pupil rather than washed-out gray on flash-overexposed eyes.
+  const k = Math.pow(1 - 0.90 * e.darken, 1.6);
+
+  // Lightroom-style adaptivePupilColor: sample non-red, non-bright dark pixels
+  // in the iris/lash ring (1.1 <= u <= 1.65) so the corrected pupil picks up a
+  // subtle natural color cast matching the photo (e.g. warm film tone) rather
+  // than looking like a cold synthetic gray dot.
+  let ar = 0, ag = 0, ab = 0, an = 0;
+  for (let y = by0; y <= by1; y++) {
+    const dy = (y - e.y) / sy;
+    for (let x = bx0; x <= bx1; x++) {
+      const dx = (x - e.x) / sx;
+      const u = Math.sqrt((dx * dx - 2 * rho * dx * dy + dy * dy) * inv) / 2;
+      if (u < 1.1 || u > 1.65) continue;
+      const o = (y * width + x) * channels;
+      const r = buf[o], g = buf[o + 1], b = buf[o + 2];
+      if (redness(r, g, b) > 0.30) continue; // skip red-eye bleed
+      const lum = (r + g + b) / 765;
+      if (lum > 0.45 || lum < 0.03) continue; // dark iris/lash pixels only
+      ar += SRGB_TO_LINEAR_LUT[r]; ag += SRGB_TO_LINEAR_LUT[g]; ab += SRGB_TO_LINEAR_LUT[b];
+      an++;
+    }
+  }
+  let tintR = 1, tintG = 1, tintB = 1;
+  if (an >= 6) {
+    const mr = ar / an, mg = ag / an, mb = ab / an;
+    const avg = (mr + mg + mb) / 3 || 1;
+    // Clamp tint gently (±18% around neutral) and fade slightly at max darken
+    const strength = 0.55 * (1 - 0.4 * e.darken);
+    const clampTint = (v) => 1 + Math.max(-0.18, Math.min(0.18, v / avg - 1)) * strength;
+    tintR = clampTint(mr); tintG = clampTint(mg); tintB = clampTint(mb);
+  }
+
   for (let y = by0; y <= by1; y++) {
     const dy = (y - e.y) / sy;
     for (let x = bx0; x <= bx1; x++) {
@@ -206,13 +302,25 @@ function applyOne(buf, width, height, channels, e) {
       const m = 1 / (1 + Math.exp(REDEYE_EDGE_SHARPNESS * (u - REDEYE_EDGE_CENTER)));
       const o = (y * width + x) * channels;
       const r = buf[o], g = buf[o + 1], b = buf[o + 2];
-      const w = m * smoothstep(REDEYE_GATE_LO, REDEYE_GATE_HI, redness(r, g, b));
+      // Protect genuine bright white catchlights (high in both G and B)
+      const minGB = Math.min(g, b) / 255;
+      const catchlightProtect = 1 - smoothstep(0.58, 0.84, minGB);
+      if (catchlightProtect <= 0.001) continue;
+      const red = redness(r, g, b);
+      // Only slightly relax the redness gate right inside the core pupil (u <= 0.95)
+      // while keeping warm skin/eyelids outside strictly untouched.
+      const coreBoost = 1 - smoothstep(0.75, 1.05, u);
+      const lo = REDEYE_GATE_LO - 0.04 * coreBoost;
+      const hi = REDEYE_GATE_HI - 0.06 * coreBoost;
+      const w = m * smoothstep(lo, hi, red) * catchlightProtect;
       if (w <= 0.001) continue;
       const lr = SRGB_TO_LINEAR_LUT[r], lg = SRGB_TO_LINEAR_LUT[g], lb = SRGB_TO_LINEAR_LUT[b];
-      const t = 0.5 * (lg + lb) * k;
-      buf[o] = Math.round(linearToSrgb(lr + (t - lr) * w) * 255);
-      buf[o + 1] = Math.round(linearToSrgb(lg + (t - lg) * w) * 255);
-      buf[o + 2] = Math.round(linearToSrgb(lb + (t - lb) * w) * 255);
+      const neutral = Math.min(lg, lb) * 0.65 + 0.5 * (lg + lb) * 0.35;
+      const t = neutral * k;
+      const tr = t * tintR, tg = t * tintG, tb = t * tintB;
+      buf[o] = Math.round(linearToSrgb(lr + (tr - lr) * w) * 255);
+      buf[o + 1] = Math.round(linearToSrgb(lg + (tg - lg) * w) * 255);
+      buf[o + 2] = Math.round(linearToSrgb(lb + (tb - lb) * w) * 255);
     }
   }
 }

@@ -38,18 +38,38 @@ const MODEL_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "mode
 const MAX_THREADS = 8;
 
 let ort = null;
+let isNativeOrt = false;
 let sessionP = null;
 
-async function createSession(threads) {
-  ort = ort || require("onnxruntime-web");
+function loadOrt() {
+  if (ort) return ort;
+  try {
+    ort = require("onnxruntime-node");
+    isNativeOrt = true;
+  } catch {
+    ort = require("onnxruntime-web");
+    isNativeOrt = false;
+  }
+  return ort;
+}
+
+async function createSessionFor(modelPath, threads) {
+  loadOrt();
+  if (isNativeOrt) {
+    return ort.InferenceSession.create(modelPath, {
+      executionProviders: ["cpu"],
+      intraOpNumThreads: threads,
+      graphOptimizationLevel: "all",
+    });
+  }
   ort.env.wasm.numThreads = threads;
-  return ort.InferenceSession.create(fs.readFileSync(MODEL_PATH));
+  return ort.InferenceSession.create(fs.readFileSync(modelPath));
 }
 
 function session() {
   if (!sessionP) {
     const threads = Math.max(1, Math.min(MAX_THREADS, (os.cpus() || []).length || 1));
-    sessionP = createSession(threads).catch(() => createSession(1));
+    sessionP = createSessionFor(MODEL_PATH, threads).catch(() => createSessionFor(MODEL_PATH, 1));
     // a failed load must not poison every later call
     sessionP.catch(() => { sessionP = null; });
   }
@@ -75,9 +95,11 @@ const LAMA_DILATE = 6; // mask growth, in 512-grid cells
 let lamaP = null;
 function lamaSession() {
   if (!lamaP) {
-    // MI-GAN's session first: it's what initializes the shared WASM runtime
-    // (thread count, single-thread fallback)
-    lamaP = session().then(() => ort.InferenceSession.create(fs.readFileSync(lamaPath())));
+    const threads = Math.max(1, Math.min(MAX_THREADS, (os.cpus() || []).length || 1));
+    // Initialize runtime via MI-GAN first when on WASM (thread count is process-wide there)
+    lamaP = (isNativeOrt ? Promise.resolve() : session()).then(() =>
+      createSessionFor(lamaPath(), threads).catch(() => createSessionFor(lamaPath(), 1))
+    );
     lamaP.catch(() => { lamaP = null; });
   }
   return lamaP;

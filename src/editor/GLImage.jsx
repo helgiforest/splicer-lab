@@ -1,0 +1,964 @@
+import { memo, useRef, useEffect, useCallback, useSyncExternalStore } from "react";
+import {
+  compileAdjust, needsGuides, computeGuides, DEHAZE_T_MIN, DEHAZE_OMEGA,
+} from "../../electron/colorAdjust.mjs";
+import { autoStraightenAngle } from "../../electron/autoStraighten.mjs";
+import {
+  isEmptyStamp, applyStampToRGBBuffer, setStrokeCacheSink, packStrokeEntry,
+  restoreStrokeCache, stampPending,
+} from "../../electron/stampTool.mjs";
+import {
+  setNeuralEnabled, takeNeuralJobs, putNeuralResult, setAsyncFill, takeFillJobs, putFillResult,
+  fillsInProgress, inpaint,
+} from "../../electron/removeTool.mjs";
+import { isEmptyRedEye, applyRedEyeToRGBBuffer, mapRedEye } from "../../electron/redEyeTool.mjs";
+import { NATIVE, loadImage } from "../utils/photoUtils.js";
+
+/* ============================================================
+   GLImage — WebGL-backed drop-in replacement for a plain <img>.
+   Renders the same bitmap `<img>` would, but through a shader that
+   applies the live tone/color adjustment (see electron/colorAdjust.mjs
+   for the CPU twin these uniforms are compiled from). Sized and
+   positioned purely by CSS (className/style), exactly like the <img>
+   it replaces — the parent .imgspace transform math is untouched.
+   ============================================================ */
+const GL_VERT = `
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+/* Live-paint budget: total brush DABS across every stroke on the photo
+   (not stroke count) — a stroke is a path of small circular dabs, so this
+   caps at, e.g., ~6 medium strokes rather than 64 clicks. GLImage recomposites
+   the whole stamp list on the CPU on every change (see below), so this bound
+   keeps that recomposite cheap enough to stay smooth while painting; the CPU
+   export path has no such limit. Enforced at paint time (StampOverlay). */
+const MAX_STAMP_DABS = 300;
+
+const GL_FRAG = `
+// highp, not mediump: this shader round-trips through pow() twice
+// (sRGB<->linear, see below) — on genuine mediump precision (~10-bit
+// mantissa) that round-trip alone can band visibly, especially in
+// shadow detail where the sRGB curve is steepest. Desktop GPUs (this is
+// an Electron app, not a mobile WebView) reliably implement highp in
+// fragment shaders even though the GLSL ES spec only guarantees it in
+// vertex shaders.
+precision highp float;
+uniform sampler2D u_tex;
+// guide planes (colorAdjust.mjs computeGuides): r = fine base, g = mid
+// base, b = coarse base, a = smoothed dark channel (sRGB-encoded linear).
+// Same extent as u_tex, LINEAR-filtered — the GPU twin of sampleGuide().
+uniform sampler2D u_guide;
+uniform float u_useGuide;
+// white balance as one 3×3 on linear sRGB: pv 1's per-channel gains are
+// its diagonal, pv 2's is the Bradford white-balance matrix
+uniform mat3 u_wbMat;
+uniform float u_satGain;
+uniform float u_exposureGain;
+uniform float u_contrastAmt;
+uniform float u_highlightGain;
+uniform float u_shadowGain;
+uniform float u_whiteShift;
+uniform float u_blackShift;
+uniform float u_pv;
+uniform float u_vibrance, u_textureAmt, u_clarityAmt, u_dehazeAmt, u_airlight;
+uniform float u_shoulderKnee, u_hiStops, u_shStops, u_contrastS, u_whitesAmt, u_blacksAmt;
+uniform sampler2D u_curve;
+uniform float u_useCurve;
+uniform float u_useHsl;
+uniform float u_hslH[8], u_hslS[8], u_hslL[8];
+uniform float u_sharpenAmt, u_sharpenMask;
+uniform float u_vigAmt, u_vigFeather;
+uniform vec4 u_vigBox;   // cx, cy, hx, hy in top-down 0..1 texture UV
+uniform vec2 u_vigRot;   // cos(theta), sin(theta)
+uniform vec2 u_vigAspect; // iw/max, ih/max for isotropic rotation
+uniform float u_showClip;
+varying vec2 v_uv;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+float smoothstepClamp(float e0, float e1, float x) {
+  float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+/* Standard sRGB (IEC 61966-2-1) transfer function — see
+   electron/colorAdjust.mjs's header for why white balance/exposure/
+   saturation happen in LINEAR light rather than directly on the
+   gamma-encoded texture values, and why contrast/highlights/shadows/
+   levels deliberately don't move too. KEEP IN SYNC WITH colorAdjust.mjs
+   (srgbToLinear/linearToSrgb/adjustPixel). */
+vec3 srgbToLinear(vec3 c) {
+  vec3 lo = c / 12.92;
+  vec3 hi = pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4));
+  return mix(lo, hi, step(0.04045, c));
+}
+vec3 linearToSrgb(vec3 c) {
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(0.0031308, c));
+}
+float srgbToLinear1(float c) { return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4); }
+float linearToSrgb1(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055; }
+
+// texture + clarity luminance shift (colorAdjust.mjs detailShift)
+float detailShift(vec3 c, vec4 gd, float lumIn) {
+  float lum = clamp(dot(c, LUMA), 0.0, 1.0);
+  float mid = 1.0 - (2.0 * lum - 1.0) * (2.0 * lum - 1.0);
+  return u_textureAmt * (lumIn - gd.r) + u_clarityAmt * (lumIn - gd.g) * (0.3 + 0.7 * mid);
+}
+
+vec3 rgbToHsl(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+  float l = 0.5 * (mx + mn);
+  float d = mx - mn;
+  if (d < 1e-6) return vec3(0.0, 0.0, l);
+  float s = l > 0.5 ? d / (2.0 - mx - mn) : d / (mx + mn);
+  float h;
+  if (mx == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+  else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+  else h = (c.r - c.g) / d + 4.0;
+  return vec3(h / 6.0, s, l);
+}
+
+float hue2rgb(float p, float q, float t) {
+  float x = fract(t);
+  if (x < 1.0 / 6.0) return p + (q - p) * 6.0 * x;
+  if (x < 0.5) return q;
+  if (x < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - x) * 6.0;
+  return p;
+}
+
+vec3 hslToRgb(vec3 hsl) {
+  float h = fract(hsl.x), s = hsl.y, l = hsl.z;
+  if (s <= 1e-6) return vec3(l);
+  float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+  float p = 2.0 * l - q;
+  return vec3(hue2rgb(p, q, h + 1.0 / 3.0), hue2rgb(p, q, h), hue2rgb(p, q, h - 1.0 / 3.0));
+}
+
+// WebGL1-safe constant-index interpolation across the 8 Lightroom hue bands
+vec3 sampleHslBand(float h) {
+  float t;
+  if (h < 30.0 / 360.0) {
+    t = h / (30.0 / 360.0);
+    return mix(vec3(u_hslH[0], u_hslS[0], u_hslL[0]), vec3(u_hslH[1], u_hslS[1], u_hslL[1]), t);
+  } else if (h < 60.0 / 360.0) {
+    t = (h - 30.0 / 360.0) / (30.0 / 360.0);
+    return mix(vec3(u_hslH[1], u_hslS[1], u_hslL[1]), vec3(u_hslH[2], u_hslS[2], u_hslL[2]), t);
+  } else if (h < 120.0 / 360.0) {
+    t = (h - 60.0 / 360.0) / (60.0 / 360.0);
+    return mix(vec3(u_hslH[2], u_hslS[2], u_hslL[2]), vec3(u_hslH[3], u_hslS[3], u_hslL[3]), t);
+  } else if (h < 180.0 / 360.0) {
+    t = (h - 120.0 / 360.0) / (60.0 / 360.0);
+    return mix(vec3(u_hslH[3], u_hslS[3], u_hslL[3]), vec3(u_hslH[4], u_hslS[4], u_hslL[4]), t);
+  } else if (h < 240.0 / 360.0) {
+    t = (h - 180.0 / 360.0) / (60.0 / 360.0);
+    return mix(vec3(u_hslH[4], u_hslS[4], u_hslL[4]), vec3(u_hslH[5], u_hslS[5], u_hslL[5]), t);
+  } else if (h < 280.0 / 360.0) {
+    t = (h - 240.0 / 360.0) / (40.0 / 360.0);
+    return mix(vec3(u_hslH[5], u_hslS[5], u_hslL[5]), vec3(u_hslH[6], u_hslS[6], u_hslL[6]), t);
+  } else if (h < 320.0 / 360.0) {
+    t = (h - 280.0 / 360.0) / (40.0 / 360.0);
+    return mix(vec3(u_hslH[6], u_hslS[6], u_hslL[6]), vec3(u_hslH[7], u_hslS[7], u_hslL[7]), t);
+  } else {
+    t = (h - 320.0 / 360.0) / (40.0 / 360.0);
+    return mix(vec3(u_hslH[7], u_hslS[7], u_hslL[7]), vec3(u_hslH[0], u_hslS[0], u_hslL[0]), t);
+  }
+}
+
+vec4 finishEffects(vec3 c, vec4 gd, float lumIn, bool useGuide) {
+  c = clamp(c, 0.0, 1.0);
+  if (useGuide && u_sharpenAmt > 0.0) {
+    float det = lumIn - gd.r;
+    float mask = u_sharpenMask > 0.0 ? smoothstepClamp(0.01 * u_sharpenMask, 0.09 * u_sharpenMask, abs(det)) : 1.0;
+    c = clamp(c + u_sharpenAmt * det * mask, 0.0, 1.0);
+  }
+  if (u_useCurve > 0.5) {
+    float mr = texture2D(u_curve, vec2((c.r * 255.0 + 0.5) / 256.0, 0.5)).a;
+    float mg = texture2D(u_curve, vec2((c.g * 255.0 + 0.5) / 256.0, 0.5)).a;
+    float mb = texture2D(u_curve, vec2((c.b * 255.0 + 0.5) / 256.0, 0.5)).a;
+    c = vec3(
+      texture2D(u_curve, vec2((mr * 255.0 + 0.5) / 256.0, 0.5)).r,
+      texture2D(u_curve, vec2((mg * 255.0 + 0.5) / 256.0, 0.5)).g,
+      texture2D(u_curve, vec2((mb * 255.0 + 0.5) / 256.0, 0.5)).b
+    );
+  }
+  if (u_useHsl > 0.5) {
+    vec3 hsl = rgbToHsl(c);
+    float satGate = smoothstepClamp(0.0, 0.08, hsl.y);
+    if (satGate > 1e-4) {
+      vec3 adj = sampleHslBand(hsl.x);
+      float nh = hsl.x + adj.x * satGate;
+      float ns = clamp(hsl.y * (1.0 + adj.y), 0.0, 1.0);
+      float nl = clamp(hsl.z + adj.z * satGate * (1.0 - abs(2.0 * hsl.z - 1.0) * 0.5), 0.0, 1.0);
+      c = hslToRgb(vec3(nh, ns, nl));
+    }
+  }
+  if (u_vigAmt != 0.0) {
+    vec2 p = vec2(v_uv.x, 1.0 - v_uv.y) - u_vigBox.xy;
+    vec2 ps = p * u_vigAspect;
+    vec2 pr = vec2(u_vigRot.x * ps.x - u_vigRot.y * ps.y, u_vigRot.y * ps.x + u_vigRot.x * ps.y);
+    vec2 n = pr / max(u_vigBox.zw, vec2(1e-4));
+    float dist = length(n);
+    float feath = 0.15 + 0.85 * u_vigFeather;
+    float vig = smoothstepClamp(0.55, 0.55 + feath, dist);
+    if (u_vigAmt < 0.0) c *= 1.0 + u_vigAmt * 0.85 * vig;
+    else c += (1.0 - c) * (u_vigAmt * 0.75 * vig);
+  }
+  c = clamp(c, 0.0, 1.0);
+  if (u_showClip > 0.5) {
+    if (max(c.r, max(c.g, c.b)) >= 0.996) return vec4(1.0, 0.18, 0.12, 1.0);
+    if (min(c.r, min(c.g, c.b)) <= 0.004) return vec4(0.12, 0.45, 1.0, 1.0);
+  }
+  return vec4(c, 1.0);
+}
+
+void main() {
+  vec3 tex = texture2D(u_tex, v_uv).rgb;
+  vec4 gd = texture2D(u_guide, v_uv);
+  bool useGuide = u_useGuide > 0.5;
+
+  vec3 lin = srgbToLinear(tex);
+  float lumIn = linearToSrgb1(dot(lin, LUMA));
+
+  if (useGuide && u_dehazeAmt != 0.0) {
+    float A = u_airlight;
+    float t = max(${DEHAZE_T_MIN.toFixed(6)}, 1.0 - ${DEHAZE_OMEGA.toFixed(6)} * srgbToLinear1(gd.a) / A);
+    if (u_dehazeAmt > 0.0) {
+      float shGuard = 0.35 + 0.65 * smoothstepClamp(0.0, 0.08, dot(lin, LUMA));
+      lin += ((lin - A) / t + A - lin) * (u_dehazeAmt * shGuard);
+    } else {
+      lin += (A - lin) * (-u_dehazeAmt * 0.5 * (0.4 + 0.6 * (1.0 - t)));
+    }
+    lin = max(lin, 0.0);
+  }
+
+  lin = max(u_wbMat * lin, 0.0);
+  lin *= u_exposureGain;
+
+  if (u_vibrance != 0.0) {
+    float mx = max(lin.r, max(lin.g, lin.b)), mn = min(lin.r, min(lin.g, lin.b));
+    float sat = mx > 0.0 ? (mx - mn) / mx : 0.0;
+    float skin = 1.0;
+    if (lin.r > lin.g && lin.g >= lin.b && mx - mn > 1e-4) {
+      float h = (lin.g - lin.b) / (lin.r - lin.b);
+      float skinMask = smoothstepClamp(0.08, 0.24, h) * (1.0 - smoothstepClamp(0.58, 0.80, h));
+      skin = 1.0 - 0.55 * skinMask;
+    }
+    float gain = 1.0 + u_vibrance * (1.0 - sat) * (1.0 - sat) * skin;
+    float grayV = dot(lin, LUMA);
+    lin = grayV + (lin - grayV) * gain;
+  }
+
+  float grayLin = dot(lin, LUMA);
+  lin = grayLin + (lin - grayLin) * u_satGain;
+
+  if (useGuide && (u_hiStops != 0.0 || u_shStops != 0.0)) {
+    float midLin = srgbToLinear1(gd.g), coarseLin = srgbToLinear1(gd.b);
+    float edge = smoothstepClamp(0.05, 0.25, abs(gd.g - gd.b));
+    float base = max(1e-4, mix(coarseLin, midLin, 0.25 + 0.45 * edge) * u_exposureGain);
+    float lb2 = log2(base);
+    float stops = u_hiStops * smoothstepClamp(-2.5, 0.0, lb2) + u_shStops * (1.0 - smoothstepClamp(-6.5, -2.0, lb2));
+    lin *= exp2(stops);
+  }
+  if (u_shoulderKnee < 1.0) {
+    float y = dot(lin, LUMA);
+    float kn = u_shoulderKnee;
+    if (y > kn) lin *= (kn + (1.0 - kn) * (1.0 - exp(-(y - kn) / (1.0 - kn)))) / y;
+  }
+
+  vec3 c = linearToSrgb(max(lin, 0.0));
+
+  if (u_pv >= 1.5) {
+    // pv 2 tail (colorAdjust.mjs finishPv2)
+    if (u_contrastS != 0.0) {
+      c = clamp(c, 0.0, 1.0);
+      c -= u_contrastS * sin(6.283185307 * c);
+    }
+    if (useGuide && (u_textureAmt != 0.0 || u_clarityAmt != 0.0)) c += detailShift(c, gd, lumIn);
+    if (u_whitesAmt != 0.0 || u_blacksAmt != 0.0) {
+      float lum = dot(c, LUMA);
+      c += u_whitesAmt * smoothstepClamp(0.45, 1.0, lum) + u_blacksAmt * (1.0 - smoothstepClamp(0.0, 0.55, lum));
+    }
+    gl_FragColor = finishEffects(c, gd, lumIn, useGuide);
+    return;
+  }
+
+  c = (c - 0.5) * (1.0 + u_contrastAmt) + 0.5;
+
+  float lumH = dot(c, LUMA);
+  float hd = smoothstepClamp(0.35, 1.0, lumH) * u_highlightGain;
+  c += hd >= 0.0 ? hd * (1.0 - c) : hd * c;
+  float lumS = dot(c, LUMA);
+  float sd = (1.0 - smoothstepClamp(0.0, 0.5, lumS)) * u_shadowGain;
+  c += sd >= 0.0 ? sd * (1.0 - c) : sd * c;
+
+  if (useGuide && (u_textureAmt != 0.0 || u_clarityAmt != 0.0)) c += detailShift(c, gd, lumIn);
+
+  float lo2 = u_blackShift, hi2 = 1.0 - u_whiteShift;
+  c = (c - lo2) / max(0.05, hi2 - lo2);
+
+  gl_FragColor = finishEffects(c, gd, lumIn, useGuide);
+}`;
+
+/* compileAdjust()'s white balance as the shader's mat3 (GLSL matrices are
+   column-major): pv 2's matrix transposed, or pv 1's gains on the diagonal. */
+function wbMatColumnMajor(c) {
+  const m = c.wbMat;
+  if (m) return new Float32Array([m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]);
+  return new Float32Array([c.wbGainR, 0, 0, 0, c.wbGainG, 0, 0, 0, c.wbGainB]);
+}
+
+function compileGLShader(gl, type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const msg = `GLImage shader compile error: ${gl.getShaderInfoLog(sh)}`;
+    console.error(msg);
+    if (typeof window !== "undefined" && window.meridian?.logError) window.meridian.logError(msg);
+  }
+  return sh;
+}
+
+/* Converts stamp strokes (original-image absolute px) into the pixel space
+   of WHATEVER texture is currently uploaded, given texRegion = {sx, sy, sw}:
+   the original-image-px sub-rectangle that texture depicts (sx=sy=0, sw=iw
+   for the full proxy; tile.sx/sy/sw for a deep-zoom tile). This is what lets
+   the same stamp state render correctly on both the base proxy image and a
+   higher-res tile without Editor needing to know which texture size a given
+   GLImage instance actually uploaded. */
+function mapStampToTexSpace(stamp, texRegion, texW) {
+  if (!stamp || !stamp.length || !texRegion || !texRegion.sw || !texW) return [];
+  const s0 = texW / texRegion.sw;
+  return stamp.map((s) => ({
+    radius: s.radius * s0,
+    dx: s.dx * s0,
+    dy: s.dy * s0,
+    feather: s.feather,
+    opacity: s.opacity,
+    mode: s.mode,
+    points: s.points.map((p) => ({
+      x: (p.x - texRegion.sx) * s0, y: (p.y - texRegion.sy) * s0,
+      // per-dab offset override (see stampTool.mjs header) — a relative
+      // vector, so only scale applies, same as the stroke-level dx/dy above
+      ...(p.dx !== undefined ? { dx: p.dx * s0, dy: p.dy * s0 } : null),
+    })),
+  }));
+}
+
+/* Same as mapStampToTexSpace, for red-eye entries: the uploaded texture is
+   the UNROTATED original (CSS rotates it), so only translate + scale. */
+function mapRedEyeToTexSpace(redeye, texRegion, texW) {
+  if (isEmptyRedEye(redeye) || !texRegion || !texRegion.sw || !texW) return [];
+  const s0 = texW / texRegion.sw;
+  return mapRedEye(redeye, (x, y) => [(x - texRegion.sx) * s0, (y - texRegion.sy) * s0], 0, s0);
+}
+
+/* How long the composited texture has to sit unchanged before GLImage
+   recomputes its guide planes (colorAdjust.mjs computeGuides — hundreds
+   of ms at proxy size). Painting a stamp stroke re-uploads every frame;
+   recomputing on each of those would stall the brush, so the guides lag
+   slightly behind retouching instead (still correct for the image as a
+   whole, just not yet aware of the newest stroke for a moment). */
+const GUIDE_RECOMPUTE_DELAY = 350;
+
+/* Remove mode's fills, both off the UI thread. PatchMatch: a GLImage
+   composite queues it (removeTool's setAsyncFill) and it runs in a Web
+   Worker (src/fillWorker.js). The networks (MI-GAN / LaMa): queued once
+   PatchMatch's crop exists, sent over IPC to main.cjs, which runs them in
+   their own utility process. Both go through main's disk cache first
+   (fill-cache-*), so a photo reopened later doesn't recompute its strokes.
+   As results land, EVERY GLImage recomposites (a job queued by the base
+   image may be taken by the deep-zoom tile's drain, or vice versa — the
+   module queues are shared). */
+const fillRedraws = new Set();
+// number of fills still running, for the "Filling…" pill (useFillsBusy)
+const fillBusy = { n: 0, subs: new Set() };
+function updateFillBusy() {
+  const n = fillsInProgress();
+  if (n === fillBusy.n) return;
+  fillBusy.n = n;
+  for (const notify of fillBusy.subs) notify();
+}
+function useFillsBusy() {
+  return useSyncExternalStore((notify) => { fillBusy.subs.add(notify); return () => fillBusy.subs.delete(notify); }, () => fillBusy.n);
+}
+// coalesced: fills landing close together cost one recomposite, not one each
+let redrawQueued = false;
+function redrawFills() {
+  updateFillBusy();
+  if (redrawQueued) return;
+  redrawQueued = true;
+  setTimeout(() => {
+    redrawQueued = false;
+    for (const redraw of fillRedraws) redraw();
+    updateFillBusy();
+  }, 40);
+}
+
+let fillWorker;
+function getFillWorker() {
+  if (fillWorker === undefined) {
+    try {
+      fillWorker = new Worker(new URL("../fillWorker.js", import.meta.url), { type: "module" });
+      fillWorker.onmessage = ({ data }) => {
+        if (data.straighten != null) { straightenCalls.get(data.straighten)?.(data.angle); straightenCalls.delete(data.straighten); return; }
+        finishFill(data.key, data.pm, true);
+      };
+    } catch {
+      fillWorker = null; // no worker: same fill, on this thread
+    }
+  }
+  return fillWorker;
+}
+function finishFill(key, pm, fresh) {
+  putFillResult(key, pm);
+  if (fresh && pm && NATIVE) window.meridian.fillCachePut(`pm|${key}`, pm).catch(() => {});
+  redrawFills();
+}
+function runFill(job) {
+  const worker = getFillWorker();
+  if (worker) { worker.postMessage(job, [job.img.buffer]); return; }
+  setTimeout(() => {
+    let pm = null;
+    try { inpaint(job.img, job.w, job.h, job.hole, job.seed); pm = Uint8Array.from(Uint8ClampedArray.from(job.img)); } catch {}
+    finishFill(job.key, pm, true);
+  }, 0);
+}
+function drainFillJobs() {
+  for (const j of takeFillJobs()) {
+    if (!NATIVE) { runFill(j); continue; }
+    window.meridian.fillCacheGet(`pm|${j.key}`, j.w * j.h * 3)
+      .then((hit) => (hit ? finishFill(j.key, new Uint8Array(hit), false) : runFill(j)))
+      .catch(() => runFill(j));
+  }
+  updateFillBusy();
+}
+function drainNeuralJobs() {
+  if (!NATIVE || !window.meridian?.neuralInpaint) return;
+  for (const j of takeNeuralJobs()) {
+    window.meridian.neuralInpaint({ key: j.key, w: j.w, h: j.h, rgb: j.rgb, hole: j.hole, engine: j.engine })
+      .then((r) => putNeuralResult(j.key, r ? new Uint8Array(r) : null))
+      .catch(() => putNeuralResult(j.key, null))
+      .then(redrawFills);
+  }
+  updateFillBusy();
+}
+
+/* Auto Straighten (electron/autoStraighten.mjs, run in the same worker):
+   the photo as the user sees it — its quarter turns applied, uncropped —
+   at Lightroom's analysis size, 1024 px on the long edge. Resolves to the
+   fine angle that levels it (degrees, Splicer's theta sign) or null. */
+const straightenCalls = new Map();
+let straightenSeq = 0;
+async function autoStraightenPhoto(srcUrl, quarterTurns, focal35) {
+  const img = await loadImage(srcUrl);
+  const s = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * s)), h = Math.max(1, Math.round(img.naturalHeight * s));
+  const q = ((quarterTurns % 4) + 4) % 4;
+  const canvas = document.createElement("canvas");
+  canvas.width = q % 2 ? h : w;
+  canvas.height = q % 2 ? w : h;
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(q * Math.PI / 2);
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const worker = getFillWorker();
+  if (!worker) return autoStraightenAngle(data, width, height, 4, focal35);
+  return new Promise((resolve) => {
+    const id = ++straightenSeq;
+    straightenCalls.set(id, resolve);
+    worker.postMessage({ straighten: id, pixels: data, width, height, focal35 }, [data.buffer]);
+  });
+}
+
+/* finished strokes of the on-screen composite go to the disk cache too
+   (stampTool's restoreStrokeCache brings them back on the next open) —
+   only while strokePersist is on: not for small bakes, not mid-drag */
+let strokePersist = false;
+if (NATIVE) {
+  setStrokeCacheSink((key, entry) => {
+    if (strokePersist) window.meridian.fillCachePut(`st|${key}`, packStrokeEntry(entry)).catch(() => {});
+  });
+}
+
+/* Composites left unfinished: a photo switched away from (or the editor
+   closed) while some of its Remove strokes were still filling. Their fills
+   keep running and land on disk (pm|/nn|), but a stroke's FINAL output
+   (st|, what restoreStrokeCache replays on the next open) is only stored by
+   a composite that sees its result land — so an unfinished one is handed
+   over here and recomposited off-screen as results land, until nothing is
+   pending. Without this, reopening such a photo showed "Filling…" and
+   rebuilt it stroke by stroke. */
+const orphanComposites = new Map(); // src → { data, width, height, stamp }
+const ORPHANS_MAX = 3;
+function adoptOrphan(o) {
+  orphanComposites.delete(o.src);
+  orphanComposites.set(o.src, o);
+  while (orphanComposites.size > ORPHANS_MAX) orphanComposites.delete(orphanComposites.keys().next().value);
+  redrawFills();
+}
+function finishOrphans() {
+  if (!orphanComposites.size) return;
+  for (const [src, o] of orphanComposites) {
+    setNeuralEnabled(NATIVE && !!window.meridian?.neuralInpaint);
+    setAsyncFill(true);
+    strokePersist = true;
+    applyStampToRGBBuffer(new Uint8ClampedArray(o.data), o.width, o.height, 4, o.stamp);
+    const pending = stampPending();
+    strokePersist = false;
+    setAsyncFill(false);
+    setNeuralEnabled(false);
+    if (!pending) orphanComposites.delete(src);
+  }
+  drainFillJobs();
+  drainNeuralJobs();
+  // nothing left running means nothing more will land (e.g. a network run
+  // that failed): what's stored is all there will be
+  if (!fillsInProgress()) orphanComposites.clear();
+}
+fillRedraws.add(finishOrphans);
+
+
+
+/* AI for Remove: opt-in modes (main.cjs's "AI for Remove" section) */
+const AI_MODES = [
+  { key: "off", label: "Off", tip: "No AI — content-aware fill only" },
+  { key: "fast", label: "Fast", tip: "MI-GAN — quick neural fill, included" },
+  { key: "max", label: "Max", tip: "LaMa for big objects — best structure, slower" },
+];
+
+const GLImage = memo(function GLImage({ className, style, src, draggable, adjust, stamp, redeye, texRegion, origDiag, showClipping = false, vigCrop = null }) {
+  const canvasRef = useRef(null);
+  const glRef = useRef(null);
+  const texRef = useRef(null);
+  const curveTexRef = useRef(null);
+  const rafRef = useRef(0);
+  const adjustRef = useRef(adjust);
+  adjustRef.current = adjust;
+  const showClipRef = useRef(showClipping);
+  showClipRef.current = showClipping;
+  const vigCropRef = useRef(vigCrop);
+  vigCropRef.current = vigCrop;
+  const stampRef = useRef(stamp);
+  stampRef.current = stamp;
+  const redeyeRef = useRef(redeye);
+  redeyeRef.current = redeye;
+  const origDiagRef = useRef(origDiag);
+  origDiagRef.current = origDiag;
+  // guide planes for the CURRENT composite: { version, airlight } once
+  // uploaded to guideTexRef; `compositeRef` is what they get computed from
+  const guideTexRef = useRef(null);
+  const guideRef = useRef(null);
+  const compositeRef = useRef(null); // { version, data, width, height, scale }
+  const guideTimerRef = useRef(0);
+  const texRegionRef = useRef(texRegion);
+  texRegionRef.current = texRegion;
+  const srcRef = useRef(src);
+  srcRef.current = src;
+  const pristineRef = useRef(null); // { src, width, height, data, img } — decoded once per unique `src`
+  const uploadTokenRef = useRef(0);
+  const uploadRafRef = useRef(0);
+  const restoredRef = useRef(null); // { src, done }: the image whose strokes are restored from disk (restoreStrokeCache)
+  const unfinishedRef = useRef(null); // the last composite, while some stroke in it is still filling (see adoptOrphan)
+
+  /* Guide planes for the latest composite (see GUIDE_RECOMPUTE_DELAY).
+     Only ever runs when a guide-reading slider is actually in use — draw()
+     is what asks for it — so photos edited with per-pixel sliders only
+     never pay for it. */
+  const scheduleGuides = useCallback((delay) => {
+    clearTimeout(guideTimerRef.current);
+    guideTimerRef.current = setTimeout(() => {
+      const comp = compositeRef.current;
+      const g = glRef.current;
+      if (!comp || !g) return;
+      const guides = computeGuides(comp.data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current });
+      const { gl } = g;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, guides.width, guides.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, guides.data);
+      gl.activeTexture(gl.TEXTURE0);
+      guideRef.current = { src: comp.src, version: comp.version, airlight: guides.airlight };
+      // via ref: scheduleDraw is defined below (and itself depends on draw,
+      // which depends on this)
+      if (redrawRef.current) redrawRef.current();
+    }, delay);
+  }, []);
+  const redrawRef = useRef(null);
+
+  const draw = useCallback(() => {
+    const g = glRef.current;
+    const canvas = canvasRef.current;
+    if (!g || !texRef.current || !canvas) return;
+    const { gl } = g;
+    const c = compileAdjust(adjustRef.current);
+    // guides: usable if they belong to this image (possibly one composite
+    // behind — see GUIDE_RECOMPUTE_DELAY); (re)computed on demand
+    const comp = compositeRef.current;
+    const gr = guideRef.current;
+    const wantGuides = needsGuides(c);
+    const useGuide = wantGuides && gr && comp && gr.src === comp.src;
+    if (wantGuides && comp && (!gr || gr.version !== comp.version)) {
+      scheduleGuides(gr && gr.src === comp.src ? GUIDE_RECOMPUTE_DELAY : 0);
+    }
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.useProgram(g.prog);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
+    gl.uniform1i(g.uGuide, 1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texRef.current);
+    gl.uniform1i(g.uTex, 0);
+    gl.uniform1f(g.uUseGuide, useGuide ? 1 : 0);
+    gl.uniformMatrix3fv(g.uWbMat, false, wbMatColumnMajor(c));
+    gl.uniform1f(g.uSat, c.satGain);
+    gl.uniform1f(g.uExp, c.exposureGain);
+    gl.uniform1f(g.uContrast, c.contrastAmt);
+    gl.uniform1f(g.uHi, c.highlightGain);
+    gl.uniform1f(g.uSh, c.shadowGain);
+    gl.uniform1f(g.uWhite, c.whiteShift);
+    gl.uniform1f(g.uBlack, c.blackShift);
+    gl.uniform1f(g.uPv, c.pv);
+    gl.uniform1f(g.uVibrance, c.vibrance);
+    gl.uniform1f(g.uTextureAmt, c.textureAmt);
+    gl.uniform1f(g.uClarityAmt, c.clarityAmt);
+    gl.uniform1f(g.uDehazeAmt, c.dehazeAmt);
+    gl.uniform1f(g.uAirlight, useGuide ? gr.airlight : 1);
+    gl.uniform1f(g.uShoulderKnee, c.shoulderKnee);
+    gl.uniform1f(g.uHiStops, c.hiStops);
+    gl.uniform1f(g.uShStops, c.shStops);
+    gl.uniform1f(g.uContrastS, c.contrastS);
+    gl.uniform1f(g.uWhitesAmt, c.whitesAmt);
+    gl.uniform1f(g.uBlacksAmt, c.blacksAmt);
+    if (c.useCurve && c.curveLut && curveTexRef.current) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, curveTexRef.current);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, c.curveLut);
+      gl.uniform1i(g.uCurve, 2);
+      gl.activeTexture(gl.TEXTURE0);
+    } else if (curveTexRef.current) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, curveTexRef.current);
+      gl.uniform1i(g.uCurve, 2);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    gl.uniform1f(g.uUseCurve, c.useCurve ? 1 : 0);
+    gl.uniform1f(g.uUseHsl, c.useHsl ? 1 : 0);
+    if (c.useHsl) {
+      gl.uniform1fv(g.uHslH, c.hslH);
+      gl.uniform1fv(g.uHslS, c.hslS);
+      gl.uniform1fv(g.uHslL, c.hslL);
+    }
+    gl.uniform1f(g.uSharpenAmt, c.sharpenAmt);
+    gl.uniform1f(g.uSharpenMask, c.sharpenMask);
+    gl.uniform1f(g.uVigAmt, c.vignetteAmt);
+    gl.uniform1f(g.uVigFeather, c.vignetteFeather);
+    const vc = vigCropRef.current;
+    if (vc) {
+      gl.uniform4f(g.uVigBox, vc.cx, vc.cy, vc.hx, vc.hy);
+      gl.uniform2f(g.uVigRot, vc.cs, vc.sn);
+      gl.uniform2f(g.uVigAspect, vc.ax, vc.ay);
+    } else {
+      gl.uniform4f(g.uVigBox, 0.5, 0.5, 0.5, 0.5);
+      gl.uniform2f(g.uVigRot, 1, 0);
+      gl.uniform2f(g.uVigAspect, 1, 1);
+    }
+    gl.uniform1f(g.uShowClip, showClipRef.current ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }, [scheduleGuides]);
+
+  const scheduleDraw = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      draw();
+    });
+  }, [draw]);
+  redrawRef.current = scheduleDraw;
+
+  /* mount-once: WebGL context + program + fullscreen-quad + texture object */
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const gl = canvas.getContext("webgl", { premultipliedAlpha: false });
+    if (!gl) return;
+    const vs = compileGLShader(gl, gl.VERTEX_SHADER, GL_VERT);
+    const fs = compileGLShader(gl, gl.FRAGMENT_SHADER, GL_FRAG);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const msg = `GLImage program link error: ${gl.getProgramInfoLog(prog)}`;
+      console.error(msg);
+      if (typeof window !== "undefined" && window.meridian?.logError) window.meridian.logError(msg);
+    }
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const posLoc = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    // NPOT textures (our proxy/tile images aren't power-of-two): CLAMP_TO_EDGE
+    // + LINEAR with no mipmaps, or WebGL1 renders black.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    texRef.current = tex;
+
+    // guide planes texture (unit 1) — starts as a 1×1 placeholder so the
+    // sampler is never unbound; u_useGuide gates every read of it
+    const guideTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, guideTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    gl.activeTexture(gl.TEXTURE0);
+    guideTexRef.current = guideTex;
+
+    // 1D tone curve LUT texture (unit 2, 256×1 RGBA)
+    const curveTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, curveTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    gl.activeTexture(gl.TEXTURE0);
+    curveTexRef.current = curveTex;
+
+    glRef.current = {
+      gl, prog,
+      uTex: gl.getUniformLocation(prog, "u_tex"),
+      uGuide: gl.getUniformLocation(prog, "u_guide"),
+      uUseGuide: gl.getUniformLocation(prog, "u_useGuide"),
+      uCurve: gl.getUniformLocation(prog, "u_curve"),
+      uUseCurve: gl.getUniformLocation(prog, "u_useCurve"),
+      uUseHsl: gl.getUniformLocation(prog, "u_useHsl"),
+      uHslH: gl.getUniformLocation(prog, "u_hslH"),
+      uHslS: gl.getUniformLocation(prog, "u_hslS"),
+      uHslL: gl.getUniformLocation(prog, "u_hslL"),
+      uSharpenAmt: gl.getUniformLocation(prog, "u_sharpenAmt"),
+      uSharpenMask: gl.getUniformLocation(prog, "u_sharpenMask"),
+      uVigAmt: gl.getUniformLocation(prog, "u_vigAmt"),
+      uVigFeather: gl.getUniformLocation(prog, "u_vigFeather"),
+      uVigBox: gl.getUniformLocation(prog, "u_vigBox"),
+      uVigRot: gl.getUniformLocation(prog, "u_vigRot"),
+      uVigAspect: gl.getUniformLocation(prog, "u_vigAspect"),
+      uShowClip: gl.getUniformLocation(prog, "u_showClip"),
+      uPv: gl.getUniformLocation(prog, "u_pv"),
+      uVibrance: gl.getUniformLocation(prog, "u_vibrance"),
+      uTextureAmt: gl.getUniformLocation(prog, "u_textureAmt"),
+      uClarityAmt: gl.getUniformLocation(prog, "u_clarityAmt"),
+      uDehazeAmt: gl.getUniformLocation(prog, "u_dehazeAmt"),
+      uAirlight: gl.getUniformLocation(prog, "u_airlight"),
+      uShoulderKnee: gl.getUniformLocation(prog, "u_shoulderKnee"),
+      uHiStops: gl.getUniformLocation(prog, "u_hiStops"),
+      uShStops: gl.getUniformLocation(prog, "u_shStops"),
+      uContrastS: gl.getUniformLocation(prog, "u_contrastS"),
+      uWhitesAmt: gl.getUniformLocation(prog, "u_whitesAmt"),
+      uBlacksAmt: gl.getUniformLocation(prog, "u_blacksAmt"),
+      uWbMat: gl.getUniformLocation(prog, "u_wbMat"),
+      uSat: gl.getUniformLocation(prog, "u_satGain"),
+      uExp: gl.getUniformLocation(prog, "u_exposureGain"),
+      uContrast: gl.getUniformLocation(prog, "u_contrastAmt"),
+      uHi: gl.getUniformLocation(prog, "u_highlightGain"),
+      uSh: gl.getUniformLocation(prog, "u_shadowGain"),
+      uWhite: gl.getUniformLocation(prog, "u_whiteShift"),
+      uBlack: gl.getUniformLocation(prog, "u_blackShift"),
+    };
+
+    return () => {
+      const lose = gl.getExtension("WEBGL_lose_context");
+      if (lose) lose.loseContext();
+      glRef.current = null;
+      texRef.current = null;
+      guideTexRef.current = null;
+      curveTexRef.current = null;
+      clearTimeout(guideTimerRef.current);
+    };
+  }, []);
+
+  /* Recomposite (if there are any stamp strokes) + upload the texture,
+     reading the LATEST stamp/draft/texRegion from refs rather than whatever
+     was current when this got scheduled (see scheduleUpload). Stamps are
+     composited on the CPU — via the exact same electron/stampTool.mjs
+     function the export bake paths use — against a pristine pixel buffer
+     decoded once per `src`. This is deliberately NOT a shader-side per-dab
+     loop sampling a single static texture: that would make every stroke's
+     source always read the UNEDITED original, so a second stroke sourcing
+     from an area an earlier stroke had already cloned over would show the
+     old, pre-edit content instead of what's actually on screen.
+
+     `draft` (Editor's in-progress stroke, while a drag is still down — see
+     StampOverlay) gets folded into the SAME composite call, not rendered
+     any other way. It used to drive only an SVG outline while the drag was
+     live, showing literally the untouched original underneath — which
+     read as "looks great while editing" for no reason other than nothing
+     had actually been cloned yet, then looked different the instant the
+     real algorithm ran for the first time at commit. Running the identical
+     function on the identical merged stroke list here means there is no
+     longer a second, different code path to diverge from: what's on
+     screen during the drag IS what gets committed, pixel for pixel. */
+  const uploadTexture = useCallback(() => {
+    const p = pristineRef.current;
+    const g = glRef.current;
+    const canvas = canvasRef.current;
+    // p.src !== srcRef.current: `src` and `texRegion` typically change
+    // together (a deep-zoom tile swapping in brings both a new crop window
+    // AND a new image URL at once), but the new pristine buffer only exists
+    // once its own decode effect finishes — an async step. Without this
+    // check, a texRegion-change here would fire first, this recomposite
+    // would run using the OLD pristine buffer's pixel data, and resize the
+    // canvas to the OLD image's dimensions — while the CSS box driving this
+    // canvas's on-screen position/size has already jumped to the NEW tile's
+    // (different) bounds, since that's driven directly by React state, not
+    // by this decode. The result is one visible frame of the previous
+    // tile's content stretched/repositioned into the new tile's box (looks
+    // like the same photo "blinking" with a shift) before the real decode
+    // lands and the src-decode effect below calls scheduleUpload() again
+    // with the correct buffer.
+    if (!p || !g || !canvas || p.src !== srcRef.current) return;
+    canvas.width = p.width;
+    canvas.height = p.height;
+    g.gl.bindTexture(g.gl.TEXTURE_2D, texRef.current);
+    // only committed strokes: one being drawn shows as its outline only
+    // (StampOverlay) and takes effect when the drag ends — recompositing a
+    // full-size photo on every pointermove made drawing stutter (the user's
+    // call: see the outline while painting, the result on release)
+    const texStamp = mapStampToTexSpace(stampRef.current, texRegionRef.current, p.width);
+    const texRedEye = mapRedEyeToTexSpace(redeyeRef.current, texRegionRef.current, p.width);
+    // same order as every bake path: stamp/heal → red eye → (color, in the shader)
+    // first composite of a newly decoded image: bring its finished strokes
+    // back from disk first (a few ms each), so opening an edited photo
+    // replays them instead of recomputing every one; the photo shows once
+    // that's done
+    if (texStamp.length && NATIVE && restoredRef.current?.src !== p.src) {
+      const r = restoredRef.current = { src: p.src, done: false };
+      restoreStrokeCache(new Uint8ClampedArray(p.data), p.width, p.height, 4, texStamp,
+        (key) => window.meridian.fillCacheGet(`st|${key}`, 0).catch(() => null))
+        .catch(() => {})
+        .then(() => { r.done = true; scheduleUpload(); });
+      return;
+    }
+    // still restoring: a composite now would recompute what's being loaded
+    if (restoredRef.current?.src === p.src && !restoredRef.current.done) return;
+    let pixels = p.data;
+    if (texStamp.length || texRedEye.length) {
+      pixels = new Uint8ClampedArray(p.data);
+      if (texStamp.length) {
+        // background fills and neural jobs only for THIS on-screen composite
+        // (not for the histogram's or thumbnails' own small bakes) — see
+        // drainFillJobs / drainNeuralJobs
+        setNeuralEnabled(NATIVE && !!window.meridian?.neuralInpaint);
+        setAsyncFill(true);
+        strokePersist = true;
+        applyStampToRGBBuffer(pixels, p.width, p.height, 4, texStamp);
+        unfinishedRef.current = stampPending() ? { src: p.src, data: p.data, width: p.width, height: p.height, stamp: texStamp } : null;
+        strokePersist = false;
+        setAsyncFill(false);
+        setNeuralEnabled(false);
+        drainFillJobs();
+        drainNeuralJobs();
+      }
+      if (texRedEye.length) applyRedEyeToRGBBuffer(pixels, p.width, p.height, 4, texRedEye);
+      g.gl.texImage2D(g.gl.TEXTURE_2D, 0, g.gl.RGBA, p.width, p.height, 0, g.gl.RGBA, g.gl.UNSIGNED_BYTE, pixels);
+    } else {
+      g.gl.texImage2D(g.gl.TEXTURE_2D, 0, g.gl.RGBA, g.gl.RGBA, g.gl.UNSIGNED_BYTE, p.img);
+    }
+    // what the guide planes get computed from (see scheduleGuides); version
+    // bumps on every upload so draw() knows the current guides are stale
+    const tr = texRegionRef.current;
+    compositeRef.current = {
+      src: p.src,
+      version: (compositeRef.current ? compositeRef.current.version : 0) + 1,
+      data: pixels, width: p.width, height: p.height,
+      scale: tr && tr.sw ? p.width / tr.sw : 1,
+    };
+    scheduleDraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scheduleDraw]);
+
+  /* Coalesced via requestAnimationFrame, same idea as scheduleDraw — a fast
+     drag can emit a new dab well under 16ms apart, and recompositing (a
+     typed-array clone + a handful of feathered-circle blends) plus a GPU
+     upload is real CPU work, not a cheap uniform tweak; doing it once per
+     dab rather than once per frame was measured to occasionally run long
+     enough on a large brush to eat into the next pointermove's turn, which
+     is a plausible cause of a drag feeling like it "drops" the gesture
+     partway through. Only the latest stamp state as of the next frame is
+     ever applied — nothing is lost, intermediate dabs just don't each get
+     their own upload. */
+  const scheduleUpload = useCallback(() => {
+    if (uploadRafRef.current) return;
+    uploadRafRef.current = requestAnimationFrame(() => {
+      uploadRafRef.current = 0;
+      uploadTexture();
+    });
+  }, [uploadTexture]);
+
+  useEffect(() => {
+    fillRedraws.add(scheduleUpload);
+    return () => { fillRedraws.delete(scheduleUpload); };
+  }, [scheduleUpload]);
+
+  /* Decode `src` into a pristine pixel buffer once per unique URL. */
+  useEffect(() => {
+    let alive = true;
+    if (!src) return undefined;
+    const token = ++uploadTokenRef.current;
+    loadImage(src).then((img) => {
+      if (!alive || token !== uploadTokenRef.current) return;
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+      pristineRef.current = { src, width: c.width, height: c.height, data: ctx.getImageData(0, 0, c.width, c.height).data, img };
+      scheduleUpload();
+    }).catch(() => {});
+    return () => {
+      alive = false;
+      // leaving this image (another photo, or the editor closing) with
+      // strokes still filling: finish them off-screen so they're stored
+      const o = unfinishedRef.current;
+      unfinishedRef.current = null;
+      if (o && o.src === src) adoptOrphan(o);
+    };
+  }, [src, scheduleUpload]);
+
+  /* Recomposite + reupload whenever the committed stamp strokes, red eye
+     or texRegion change (never per pointermove of a stroke being drawn) */
+  useEffect(() => { scheduleUpload(); }, [stamp, redeye, texRegion, scheduleUpload]);
+
+  /* redraw (GPU-cheap: uniform update + one quad) on every adjust/clipping/crop change */
+  useEffect(() => { scheduleDraw(); }, [adjust, showClipping, vigCrop, scheduleDraw]);
+
+  useEffect(() => () => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    if (uploadRafRef.current) cancelAnimationFrame(uploadRafRef.current);
+  }, []);
+
+  return <canvas ref={canvasRef} className={className} style={style} draggable={draggable} />;
+});
+
+export {
+  GLImage, MAX_STAMP_DABS, fillRedraws, AI_MODES,
+  useFillsBusy, redrawFills, drainFillJobs, drainNeuralJobs,
+  autoStraightenPhoto, adoptOrphan, finishOrphans,
+};

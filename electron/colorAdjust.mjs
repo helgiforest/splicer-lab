@@ -136,6 +136,141 @@ export const DEHAZE_T_MIN = 0.3;          // floor on estimated transmission: br
                                    // too and would otherwise get their grain amplified up to 1/t
 export const DEHAZE_OMEGA = 0.9;          // fraction of the dark channel attributed to haze (He et al. use 0.95; a bit gentler here)
 
+export const HSL_BANDS = [
+  { key: "red",     label: "Red",     hue: 0,   color: "#e04848" },
+  { key: "orange",  label: "Orange",  hue: 30,  color: "#e88b3a" },
+  { key: "yellow",  label: "Yellow",  hue: 60,  color: "#e2c844" },
+  { key: "green",   label: "Green",   hue: 120, color: "#4fb35a" },
+  { key: "aqua",    label: "Aqua",    hue: 180, color: "#3ab7b7" },
+  { key: "blue",    label: "Blue",    hue: 240, color: "#4b7ee0" },
+  { key: "purple",  label: "Purple",  hue: 280, color: "#8c5ee0" },
+  { key: "magenta", label: "Magenta", hue: 320, color: "#d64da6" },
+];
+
+export function defaultHsl() {
+  return { h: [0, 0, 0, 0, 0, 0, 0, 0], s: [0, 0, 0, 0, 0, 0, 0, 0], l: [0, 0, 0, 0, 0, 0, 0, 0] };
+}
+
+export function isDefaultHsl(hsl) {
+  if (!hsl) return true;
+  for (const ch of ["h", "s", "l"]) {
+    const arr = hsl[ch];
+    if (Array.isArray(arr)) for (let i = 0; i < 8; i++) if ((arr[i] || 0) !== 0) return false;
+  }
+  return true;
+}
+
+export function defaultCurve() {
+  return {
+    rgb: [[0, 0], [1, 1]],
+    r: [[0, 0], [1, 1]],
+    g: [[0, 0], [1, 1]],
+    b: [[0, 0], [1, 1]],
+  };
+}
+
+function isIdentityCurvePts(pts) {
+  if (!Array.isArray(pts) || pts.length < 2) return true;
+  if (pts.length !== 2) return false;
+  return Math.abs(pts[0][0]) < 1e-4 && Math.abs(pts[0][1]) < 1e-4 && Math.abs(pts[1][0] - 1) < 1e-4 && Math.abs(pts[1][1] - 1) < 1e-4;
+}
+
+export function isDefaultCurve(curve) {
+  if (!curve) return true;
+  return isIdentityCurvePts(curve.rgb) && isIdentityCurvePts(curve.r) && isIdentityCurvePts(curve.g) && isIdentityCurvePts(curve.b);
+}
+
+/* Monotone Fritsch-Carlson cubic Hermite spline → 256-entry 0..255 LUT.
+   Guarantees zero overshoot between control points, matching Lightroom's Point Curve. */
+export function evalCurveLUT(pts) {
+  const lut = new Uint8Array(256);
+  if (!Array.isArray(pts) || pts.length < 2) {
+    for (let i = 0; i < 256; i++) lut[i] = i;
+    return lut;
+  }
+  const p = pts
+    .filter((q) => Array.isArray(q) && Number.isFinite(q[0]) && Number.isFinite(q[1]))
+    .map(([x, y]) => [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))])
+    .sort((a, b) => a[0] - b[0]);
+  if (p.length < 2) {
+    for (let i = 0; i < 256; i++) lut[i] = i;
+    return lut;
+  }
+  // Deduplicate near-identical x values
+  const u = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    if (p[i][0] - u[u.length - 1][0] > 1e-4) u.push(p[i]);
+    else u[u.length - 1] = p[i];
+  }
+  const n = u.length;
+  if (n < 2) {
+    const v = Math.round(u[0][1] * 255);
+    lut.fill(v);
+    return lut;
+  }
+  const dx = new Float64Array(n - 1), dy = new Float64Array(n - 1), d = new Float64Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = u[i + 1][0] - u[i][0];
+    dy[i] = u[i + 1][1] - u[i][1];
+    d[i] = dy[i] / dx[i];
+  }
+  const m = new Float64Array(n);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] * d[i] <= 0) m[i] = 0;
+    else {
+      const w1 = 2 * dx[i] + dx[i - 1], w2 = dx[i] + 2 * dx[i - 1];
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(d[i]) < 1e-9) { m[i] = 0; m[i + 1] = 0; }
+    else {
+      const a = m[i] / d[i], b = m[i + 1] / d[i], s = a * a + b * b;
+      if (s > 9) {
+        const tau = 3 / Math.sqrt(s);
+        m[i] = tau * a * d[i];
+        m[i + 1] = tau * b * d[i];
+      }
+    }
+  }
+  let seg = 0;
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255;
+    let y;
+    if (x <= u[0][0]) y = u[0][1];
+    else if (x >= u[n - 1][0]) y = u[n - 1][1];
+    else {
+      while (seg < n - 2 && x > u[seg + 1][0]) seg++;
+      const h = dx[seg], t = (x - u[seg][0]) / h, t2 = t * t, t3 = t2 * t;
+      y = (2 * t3 - 3 * t2 + 1) * u[seg][1]
+        + (t3 - 2 * t2 + t) * h * m[seg]
+        + (-2 * t3 + 3 * t2) * u[seg + 1][1]
+        + (t3 - t2) * h * m[seg + 1];
+    }
+    lut[i] = Math.round(Math.min(1, Math.max(0, y)) * 255);
+  }
+  return lut;
+}
+
+/* Packs 4×256 curve LUTs into a 256×1 RGBA Uint8Array (R, G, B, A=RGB master)
+   for both CPU lookup and WebGL 1D texture upload. */
+export function buildCurveLUT(curve) {
+  const r = evalCurveLUT(curve?.r);
+  const g = evalCurveLUT(curve?.g);
+  const b = evalCurveLUT(curve?.b);
+  const rgb = evalCurveLUT(curve?.rgb);
+  const rgba = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    rgba[i * 4] = r[i];
+    rgba[i * 4 + 1] = g[i];
+    rgba[i * 4 + 2] = b[i];
+    rgba[i * 4 + 3] = rgb[i];
+  }
+  return rgba;
+}
+
 export function defaultAdjust() {
   return {
     pv: CURRENT_PV,
@@ -143,6 +278,10 @@ export function defaultAdjust() {
     exposure: 0, contrast: 0, highlights: 0, shadows: 0,
     whitePoint: 0, blackPoint: 0,
     texture: 0, clarity: 0, dehaze: 0,
+    sharpen: 0, sharpenMask: 0,
+    vignette: 0, vignetteFeather: 50,
+    hsl: null,
+    curve: null,
   };
 }
 
@@ -173,7 +312,11 @@ export function isDefaultAdjust(adjust) {
     (adjust.blackPoint || 0) === 0 &&
     (adjust.texture || 0) === 0 &&
     (adjust.clarity || 0) === 0 &&
-    (adjust.dehaze || 0) === 0
+    (adjust.dehaze || 0) === 0 &&
+    (adjust.sharpen || 0) === 0 &&
+    (adjust.vignette || 0) === 0 &&
+    isDefaultHsl(adjust.hsl) &&
+    isDefaultCurve(adjust.curve)
   );
 }
 
@@ -208,6 +351,16 @@ export function compileAdjust(adjust) {
     textureAmt: (a.texture / 100) * TEXTURE_STRENGTH,
     clarityAmt: (a.clarity / 100) * CLARITY_STRENGTH,
     dehazeAmt: a.dehaze / 100,
+    sharpenAmt: (Math.max(0, a.sharpen || 0) / 100) * 1.4,
+    sharpenMask: Math.max(0, Math.min(100, a.sharpenMask || 0)) / 100,
+    vignetteAmt: (a.vignette || 0) / 100,
+    vignetteFeather: Math.max(0, Math.min(100, a.vignetteFeather ?? 50)) / 100,
+    useHsl: !isDefaultHsl(a.hsl),
+    hslH: Array.from({ length: 8 }, (_, i) => ((a.hsl?.h?.[i] || 0) / 100) * (30 / 360)),
+    hslS: Array.from({ length: 8 }, (_, i) => (a.hsl?.s?.[i] || 0) / 100),
+    hslL: Array.from({ length: 8 }, (_, i) => ((a.hsl?.l?.[i] || 0) / 100) * 0.35),
+    useCurve: !isDefaultCurve(a.curve),
+    curveLut: !isDefaultCurve(a.curve) ? buildCurveLUT(a.curve) : null,
     airlight: 1, // replaced by the image's own estimate from computeGuides()
     // pv 2 only (zeroed for pv 1 so nothing downstream has to re-check pv)
     wbMat: null, // pv 2 white balance (3×3, row-major) — set below
@@ -259,7 +412,7 @@ export function neutralizeWhiteBalance(rgb, pv) {
    skip computeGuides() (the only expensive step) whenever only the
    per-pixel sliders are in use. */
 export function needsGuides(c) {
-  return c.textureAmt !== 0 || c.clarityAmt !== 0 || c.dehazeAmt !== 0 || c.hiStops !== 0 || c.shStops !== 0;
+  return c.textureAmt !== 0 || c.clarityAmt !== 0 || c.dehazeAmt !== 0 || c.hiStops !== 0 || c.shStops !== 0 || c.sharpenAmt !== 0;
 }
 
 function smoothstep(edge0, edge1, x) {
@@ -302,7 +455,7 @@ const SRGB_TO_LINEAR_LUT = (() => {
    computeGuides/sampleGuide) — only read when needsGuides(c); may be
    omitted otherwise.
    KEEP IN SYNC WITH the GLSL fragment shader in src/App.jsx (GLImage). */
-export function adjustPixel(r, g, b, c, gd) {
+export function adjustPixel(r, g, b, c, gd, nx = 0, ny = 0) {
   // white balance, exposure, saturation: all physically multiplicative
   // gains on LIGHT, done here in LINEAR space — see this module's header.
   let lr = SRGB_TO_LINEAR_LUT[r], lg = SRGB_TO_LINEAR_LUT[g], lb = SRGB_TO_LINEAR_LUT[b];
@@ -317,7 +470,11 @@ export function adjustPixel(r, g, b, c, gd) {
     const A = c.airlight;
     const t = Math.max(DEHAZE_T_MIN, 1 - (DEHAZE_OMEGA * srgbToLinear(gd[3])) / A);
     if (c.dehazeAmt > 0) {
-      const k = c.dehazeAmt;
+      // Soft shadow guard (Lightroom PV5+ style): ease dehaze off in deep
+      // shadows so dark regions don't crush to solid black at high +Dehaze
+      const lumLin = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+      const shGuard = 0.35 + 0.65 * smoothstep(0.0, 0.08, lumLin);
+      const k = c.dehazeAmt * shGuard;
       lr += ((lr - A) / t + A - lr) * k;
       lg += ((lg - A) / t + A - lg) * k;
       lb += ((lb - A) / t + A - lb) * k;
@@ -339,12 +496,18 @@ export function adjustPixel(r, g, b, c, gd) {
   }
   lr *= c.exposureGain; lg *= c.exposureGain; lb *= c.exposureGain;
 
-  // vibrance: saturation gain weighted toward LOW-saturation colors, eased
-  // off on skin-like (R ≥ G ≥ B) hues
+  // vibrance: saturation gain weighted toward LOW-saturation colors, with
+  // smooth skin-hue protection (warm peach/orange band ~9°-43°, so red cars
+  // and yellow flowers still pop while faces stay natural)
   if (c.vibrance !== 0) {
     const mx = Math.max(lr, lg, lb), mn = Math.min(lr, lg, lb);
     const sat = mx > 0 ? (mx - mn) / mx : 0;
-    const skin = lr >= lg && lg >= lb ? 0.5 : 1;
+    let skin = 1;
+    if (lr > lg && lg >= lb && mx - mn > 1e-4) {
+      const h = (lg - lb) / (lr - lb); // 0 = pure red, 1 = pure yellow; skin ≈ 0.15..0.72
+      const skinMask = smoothstep(0.08, 0.24, h) * (1 - smoothstep(0.58, 0.80, h));
+      skin = 1 - 0.55 * skinMask;
+    }
     const gain = 1 + c.vibrance * (1 - sat) * (1 - sat) * skin;
     const gray = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
     lr = gray + (lr - gray) * gain;
@@ -359,10 +522,15 @@ export function adjustPixel(r, g, b, c, gd) {
     lb = gray + (lb - gray) * c.satGain;
   }
 
-  // pv 2 local highlights/shadows: gain in stops from the COARSE base's
-  // brightness (post-exposure), applied to the whole pixel — see header
+  // pv 2 local highlights/shadows: multi-scale blend of mid (gd[1]) and
+  // coarse (gd[2]) guided bases — follows mid tighter along high-contrast
+  // edges (dark silhouette vs bright sky) to suppress haloing while keeping
+  // smooth macro tone-mapping elsewhere.
   if ((c.hiStops !== 0 || c.shStops !== 0) && gd) {
-    const base = Math.max(1e-4, srgbToLinear(gd[2]) * c.exposureGain);
+    const midLin = srgbToLinear(gd[1]), coarseLin = srgbToLinear(gd[2]);
+    const edge = smoothstep(0.05, 0.25, Math.abs(gd[1] - gd[2]));
+    const blend = 0.25 + 0.45 * edge;
+    const base = Math.max(1e-4, (coarseLin + (midLin - coarseLin) * blend) * c.exposureGain);
     const lb2 = Math.log2(base);
     const stops = c.hiStops * smoothstep(-2.5, 0, lb2) + c.shStops * (1 - smoothstep(-6.5, -2, lb2));
     const k = Math.pow(2, stops);
@@ -385,7 +553,7 @@ export function adjustPixel(r, g, b, c, gd) {
   let cr = linearToSrgb(Math.max(0, lr)), cg = linearToSrgb(Math.max(0, lg)), cb = linearToSrgb(Math.max(0, lb));
 
   if (c.pv >= 2) {
-    return finishPv2(cr, cg, cb, c, gd, lumIn);
+    return finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny);
   }
 
   // contrast: linear pivot around mid-gray
@@ -436,11 +604,7 @@ export function adjustPixel(r, g, b, c, gd) {
     cb = (cb - lo) / denom;
   }
 
-  return [
-    Math.round(Math.min(1, Math.max(0, cr)) * 255),
-    Math.round(Math.min(1, Math.max(0, cg)) * 255),
-    Math.round(Math.min(1, Math.max(0, cb)) * 255),
-  ];
+  return applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny);
 }
 
 /* Texture + Clarity, as one luminance shift added equally to R/G/B (so it
@@ -454,13 +618,119 @@ function detailShift(cr, cg, cb, c, gd, lumIn) {
   return c.textureAmt * (lumIn - gd[0]) + c.clarityAmt * (lumIn - gd[1]) * (0.3 + 0.7 * mid);
 }
 
+const HSL_HUE_NORM = [0, 30 / 360, 60 / 360, 120 / 360, 180 / 360, 240 / 360, 280 / 360, 320 / 360, 1];
+
+function rgbToHsl(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  const l = 0.5 * (mx + mn);
+  const d = mx - mn;
+  if (d < 1e-6) return [0, 0, l];
+  const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+  let h;
+  if (mx === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (mx === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return [h / 6, s, l];
+}
+
+function hue2rgb(p, q, t) {
+  let x = t;
+  if (x < 0) x += 1;
+  if (x > 1) x -= 1;
+  if (x < 1 / 6) return p + (q - p) * 6 * x;
+  if (x < 0.5) return q;
+  if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+  return p;
+}
+
+function hslToRgb(h, s, l) {
+  h = h - Math.floor(h);
+  if (s <= 1e-6) return [l, l, l];
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3)];
+}
+
+function sampleLut(lut, ch, v) {
+  const f = Math.min(255, Math.max(0, v * 255));
+  const i0 = Math.floor(f), i1 = Math.min(255, i0 + 1);
+  const t = f - i0;
+  return (lut[i0 * 4 + ch] + (lut[i1 * 4 + ch] - lut[i0 * 4 + ch]) * t) / 255;
+}
+
+/* Shared final stage for both pv 1 & pv 2: Detail Sharpening + Masking,
+   Point Tone Curve (RGB + R/G/B), 8-band HSL Color Mixer, and Post-Crop
+   Vignette. KEEP IN SYNC WITH GLImage.jsx GL_FRAG. */
+function applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny) {
+  cr = Math.min(1, Math.max(0, cr));
+  cg = Math.min(1, Math.max(0, cg));
+  cb = Math.min(1, Math.max(0, cb));
+
+  // 1) Detail Sharpening + Masking (uses fine guided base gd[0])
+  if (c.sharpenAmt > 0 && gd) {
+    const det = lumIn - gd[0];
+    const mask = c.sharpenMask > 0 ? smoothstep(0.01 * c.sharpenMask, 0.09 * c.sharpenMask, Math.abs(det)) : 1;
+    const sh = c.sharpenAmt * det * mask;
+    cr = Math.min(1, Math.max(0, cr + sh));
+    cg = Math.min(1, Math.max(0, cg + sh));
+    cb = Math.min(1, Math.max(0, cb + sh));
+  }
+
+  // 2) Point Tone Curve: master RGB (alpha) then per-channel R, G, B
+  if (c.useCurve && c.curveLut) {
+    const lut = c.curveLut;
+    cr = sampleLut(lut, 0, sampleLut(lut, 3, cr));
+    cg = sampleLut(lut, 1, sampleLut(lut, 3, cg));
+    cb = sampleLut(lut, 2, sampleLut(lut, 3, cb));
+  }
+
+  // 3) 8-band HSL Color Mixer (Lightroom-style piecewise smooth interpolation)
+  if (c.useHsl) {
+    const [h, s, l] = rgbToHsl(cr, cg, cb);
+    const satGate = smoothstep(0.0, 0.08, s);
+    if (satGate > 1e-4) {
+      let i0 = 0;
+      for (let i = 0; i < 8; i++) {
+        if (h >= HSL_HUE_NORM[i] && h <= HSL_HUE_NORM[i + 1]) { i0 = i; break; }
+      }
+      const i1 = (i0 + 1) % 8;
+      const t = (h - HSL_HUE_NORM[i0]) / (HSL_HUE_NORM[i0 + 1] - HSL_HUE_NORM[i0]);
+      const dh = c.hslH[i0] + (c.hslH[i1] - c.hslH[i0]) * t;
+      const ds = c.hslS[i0] + (c.hslS[i1] - c.hslS[i0]) * t;
+      const dl = c.hslL[i0] + (c.hslL[i1] - c.hslL[i0]) * t;
+      const nh = h + dh * satGate;
+      const ns = Math.min(1, Math.max(0, s * (1 + ds)));
+      const nl = Math.min(1, Math.max(0, l + dl * satGate * (1 - Math.abs(2 * l - 1) * 0.5)));
+      [cr, cg, cb] = hslToRgb(nh, ns, nl);
+    }
+  }
+
+  // 4) Post-Crop Vignette (normalized coords nx, ny in -1..+1)
+  if (c.vignetteAmt !== 0) {
+    const dist = Math.hypot(nx, ny);
+    const mid = 0.55;
+    const feath = 0.15 + 0.85 * c.vignetteFeather;
+    const vig = smoothstep(mid, mid + feath, dist);
+    if (c.vignetteAmt < 0) {
+      const m = 1 + c.vignetteAmt * 0.85 * vig;
+      cr *= m; cg *= m; cb *= m;
+    } else {
+      const m = c.vignetteAmt * 0.75 * vig;
+      cr += (1 - cr) * m; cg += (1 - cg) * m; cb += (1 - cb) * m;
+    }
+  }
+
+  return [
+    Math.round(Math.min(1, Math.max(0, cr)) * 255),
+    Math.round(Math.min(1, Math.max(0, cg)) * 255),
+    Math.round(Math.min(1, Math.max(0, cb)) * 255),
+  ];
+}
+
 /* pv 2's display-referred tail: S-curve contrast, texture/clarity, soft
-   whites/blacks. KEEP IN SYNC WITH the GLSL twin's pv-2 branch. */
-function finishPv2(cr, cg, cb, c, gd, lumIn) {
+   whites/blacks, then shared final effects. KEEP IN SYNC WITH GL_FRAG. */
+function finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny) {
   if (c.contrastS !== 0) {
-    // endpoints fixed (sin(0) = sin(2π) = 0), steeper middle for +, flatter
-    // for −; PV2_CONTRAST_AMP < 1/2π keeps it monotonic. Clamped first: the
-    // sine is periodic, so an out-of-range value would fold back.
     const k = c.contrastS, tau = 2 * Math.PI;
     cr = Math.min(1, Math.max(0, cr)); cg = Math.min(1, Math.max(0, cg)); cb = Math.min(1, Math.max(0, cb));
     cr -= k * Math.sin(tau * cr); cg -= k * Math.sin(tau * cg); cb -= k * Math.sin(tau * cb);
@@ -474,11 +744,7 @@ function finishPv2(cr, cg, cb, c, gd, lumIn) {
     const d = c.whitesAmt * smoothstep(0.45, 1.0, lum) + c.blacksAmt * (1 - smoothstep(0.0, 0.55, lum));
     cr += d; cg += d; cb += d;
   }
-  return [
-    Math.round(Math.min(1, Math.max(0, cr)) * 255),
-    Math.round(Math.min(1, Math.max(0, cg)) * 255),
-    Math.round(Math.min(1, Math.max(0, cb)) * 255),
-  ];
+  return applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny);
 }
 
 /* ============================================================
@@ -657,6 +923,27 @@ export function sampleGuide(guides, x, y, width, height, out) {
   return out;
 }
 
+/* Processes a horizontal strip [yStart, yEnd) of `buf` in place using an
+   already-compiled adjust object and optional precomputed guides. Used both
+   by applyAdjustToRGBBuffer and by parallel worker_threads during export. */
+export function applyAdjustRows(buf, width, height, channels, compiled, guides, yStart = 0, yEnd = height) {
+  const gd = guides ? [0, 0, 0, 0] : undefined;
+  const y0 = Math.max(0, yStart | 0);
+  const y1 = Math.min(height, yEnd | 0);
+  const needVig = compiled.vignetteAmt !== 0;
+  for (let y = y0; y < y1; y++) {
+    const ny = needVig ? ((y + 0.5) / height) * 2 - 1 : 0;
+    for (let x = 0; x < width; x++) {
+      const o = (y * width + x) * channels;
+      if (gd) sampleGuide(guides, x, y, width, height, gd);
+      const nx = needVig ? ((x + 0.5) / width) * 2 - 1 : 0;
+      const [r, g, b] = adjustPixel(buf[o], buf[o + 1], buf[o + 2], compiled, gd, nx, ny);
+      buf[o] = r; buf[o + 1] = g; buf[o + 2] = b;
+    }
+  }
+  return buf;
+}
+
 /* Mutates buf in place (works on a Node Buffer or a Uint8ClampedArray
    alike) and returns it. Only touches the first 3 bytes/pixel — alpha,
    if present, is left untouched. No-ops (and skips the compile step)
@@ -669,14 +956,113 @@ export function applyAdjustToRGBBuffer(buf, width, height, channels, adjust, opt
   const c = compileAdjust(adjust);
   const guides = needsGuides(c) ? opts.guides || computeGuides(buf, width, height, channels, opts) : null;
   if (guides) c.airlight = guides.airlight;
-  const gd = guides ? [0, 0, 0, 0] : undefined;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const o = (y * width + x) * channels;
-      if (gd) sampleGuide(guides, x, y, width, height, gd);
-      const [r, g, b] = adjustPixel(buf[o], buf[o + 1], buf[o + 2], c, gd);
-      buf[o] = r; buf[o + 1] = g; buf[o + 2] = b;
-    }
+  return applyAdjustRows(buf, width, height, channels, c, guides, 0, height);
+}
+
+/* ---- Auto Tone & Shift+Double-Click Whites/Blacks (Lightroom-style) ---- */
+function percentileFromHist(hist, total, frac) {
+  const target = total * frac;
+  let acc = 0;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= target) return i / 255;
   }
-  return buf;
+  return 1;
+}
+
+/* Computes balanced Lightroom-like Light & Shadows settings from an RGB(A)
+   sample buffer (typically the 480px cropped histogram buffer). Returns
+   integer slider values for { exposure, contrast, highlights, shadows,
+   whitePoint, blackPoint }. */
+export function computeAutoTone(buf, width, height, channels = 4) {
+  const n = width * height;
+  if (!n) return { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whitePoint: 0, blackPoint: 0 };
+  const hist = new Uint32Array(256);
+  let meanLin = 0;
+  for (let i = 0; i < n; i++) {
+    const o = i * channels;
+    const r = buf[o], g = buf[o + 1], b = buf[o + 2];
+    const lin = 0.2126 * SRGB_TO_LINEAR_LUT[r] + 0.7152 * SRGB_TO_LINEAR_LUT[g] + 0.0722 * SRGB_TO_LINEAR_LUT[b];
+    meanLin += lin;
+    const lum = Math.min(255, Math.max(0, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
+    hist[lum]++;
+  }
+  meanLin /= n;
+  const p02 = percentileFromHist(hist, n, 0.002);
+  const p05 = percentileFromHist(hist, n, 0.05);
+  const p50 = percentileFromHist(hist, n, 0.50);
+  const p95 = percentileFromHist(hist, n, 0.95);
+  const p998 = percentileFromHist(hist, n, 0.998);
+
+  const clampInt = (v, lo, hi) => Math.round(Math.min(hi, Math.max(lo, v)));
+
+  // 1) Exposure: gently pull median/mean toward balanced midtone (~0.45 sRGB)
+  //    without ruining intentional night scenes (p95 < 0.35) or high-key
+  const targetMid = p95 < 0.38 ? 0.32 : p05 > 0.45 ? 0.56 : 0.46;
+  const curMid = 0.65 * p50 + 0.35 * linearToSrgb(meanLin);
+  const evDelta = Math.log2(Math.max(0.05, srgbToLinear(targetMid)) / Math.max(0.015, srgbToLinear(curMid)));
+  const exposure = clampInt((evDelta / EV_RANGE) * 100 * 0.55, -35, 40);
+
+  // Estimate shifted percentiles after exposure
+  const expGain = Math.pow(2, (exposure / 100) * EV_RANGE);
+  const shift = (v) => linearToSrgb(Math.min(1, srgbToLinear(v) * expGain));
+  const s02 = shift(p02), s05 = shift(p05), s95 = shift(p95), s998 = shift(p998);
+
+  // 2) Highlights & Shadows: tame bright highlights and open crushed shadows
+  let highlights = 0;
+  if (s95 > 0.78) highlights = clampInt(-((s95 - 0.78) / 0.22) * 60, -55, 0);
+  else if (s95 < 0.65) highlights = clampInt(((0.65 - s95) / 0.25) * 20, 0, 20);
+
+  let shadows = 0;
+  if (s05 < 0.18) shadows = clampInt(((0.18 - s05) / 0.18) * 48, 0, 48);
+  else if (s05 > 0.30) shadows = clampInt(-((s05 - 0.30) / 0.25) * 18, -18, 0);
+
+  // 3) Contrast: subtle punch on flat scenes, soften extreme dynamic range
+  const spread = s95 - s05;
+  let contrast = 0;
+  if (spread < 0.65) contrast = clampInt(((0.65 - spread) / 0.35) * 22, 4, 22);
+  else if (spread > 0.86) contrast = clampInt(-((spread - 0.86) / 0.14) * 12, -12, 0);
+
+  // 4) Whites & Blacks: stretch endpoints cleanly toward [0.02, 0.98]
+  const whitePoint = clampInt((0.975 - s998) * 140, -30, 35);
+  const blackPoint = clampInt((0.022 - s02) * 160, -35, 25);
+
+  return { exposure, contrast, highlights, shadows, whitePoint, blackPoint };
+}
+
+/* Lightroom's Shift+Double-Click on Whites or Blacks: finds the slider value
+   that places the 0.1% clipping edge right at white (253) or black (2),
+   accounting for all other currently active develop sliders. */
+export function computeAutoWhiteBlack(buf, width, height, channels, adjust, which) {
+  const n = width * height;
+  if (!n || (which !== "whitePoint" && which !== "blackPoint")) return 0;
+  const baseAdj = { ...normalizeAdjust(adjust), [which]: 0 };
+  const cBase = compileAdjust(baseAdj);
+  const guides = needsGuides(cBase) ? computeGuides(buf, width, height, channels, { scale: 1, origDiag: Math.hypot(width, height) }) : null;
+
+  const evalMetric = (val) => {
+    const tmp = new Uint8Array(buf);
+    applyAdjustToRGBBuffer(tmp, width, height, channels, { ...baseAdj, [which]: val }, { guides });
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < n; i++) {
+      const o = i * channels;
+      const v = which === "whitePoint"
+        ? Math.max(tmp[o], tmp[o + 1], tmp[o + 2])
+        : Math.min(tmp[o], tmp[o + 1], tmp[o + 2]);
+      hist[v]++;
+    }
+    return which === "whitePoint"
+      ? percentileFromHist(hist, n, 0.999)
+      : percentileFromHist(hist, n, 0.001);
+  };
+
+  const target = which === "whitePoint" ? 253 / 255 : 2 / 255;
+  let lo = -100, hi = 100;
+  for (let it = 0; it < 8; it++) {
+    const mid = Math.round((lo + hi) / 2);
+    const m = evalMetric(mid);
+    if (m < target) lo = mid;
+    else hi = mid;
+  }
+  return Math.round((lo + hi) / 2);
 }
