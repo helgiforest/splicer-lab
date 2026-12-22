@@ -1,103 +1,109 @@
 # Splicer Lab
 
-**A fast, fully local photo editor** — library, non-destructive develop tools, precision crop, clone stamp retouching, and size-targeted export. One app, no bloat, nothing leaves your machine.
+**A fast, fully local desktop photo editor** for macOS, Windows, and Linux. Library, non-destructive RAW & photo development, local AI retouching, precision crop, and size-targeted export — in one lightweight app.
 
-![Splicer Lab](https://img.shields.io/badge/version-3.3.0-f3c34f) ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-1c1f26)
+[![Latest Release](https://img.shields.io/github/v/release/helgiforest/splicer-lab?color=f3c34f&label=release)](https://github.com/helgiforest/splicer-lab/releases/latest)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-1c1f26)
+![Offline](https://img.shields.io/badge/100%25-local%20%26%20offline-2b303b)
+
+**[Download Latest Release →](https://github.com/helgiforest/splicer-lab/releases/latest)**
+
+---
+
+## Philosophy
+
+- **100% local, zero cloud.** No accounts, no subscriptions, no telemetry. Your photos never leave your machine — including AI retouching, which runs entirely locally.
+- **Your folders, untouched.** No proprietary catalog lock-in. Splicer Lab mirrors your real folders on disk, keeps every edit non-destructive, and never modifies originals.
+- **Fast and focused.** Built for the core workflow — culling, color, tone, retouching, cropping, and exporting — without bloated workspaces or sluggish UI.
 
 ---
 
 ## Features
 
-- **Photo library** that mirrors your real folders — import once and it stays in sync with disk, even while the app is closed. Filter by rating, an "Edited" view, or folder; multi-select for batch export or reset. Removing a folder from the library (right-click it in the sidebar) never touches the files on disk. Originals are **never modified**; every edit is non-destructive.
-- **Develop module**: Temperature, Tint, Vibrance, Saturation, Exposure, Contrast, Highlights, Shadows, Whites, Blacks, plus Texture, Clarity and Dehaze — all live, all reversible, in collapsible sections with per-section reset. A white-balance eyedropper (`W`) sets Temperature and Tint from anything that should be neutral. A real-time histogram reflects the current crop and shows red clipping bars when the black or white point pushes pixels past 0% or 100%.
-- **Clone Stamp**: paint from any source point to duplicate or remove detail — a raw, pixel-for-pixel copy, exactly like Photoshop's real Clone Stamp, with no automatic color correction. Adjustable brush size, feather and opacity. Fully non-destructive — edit it again anytime.
-- **Heal**: like Clone Stamp, but the copied texture takes on the light and color around the spot, so blemishes, dust and small distractions vanish seamlessly. The source is found automatically, and re-searched whenever you change the stroke.
-- **Remove**: paint over something and it's rebuilt from the photo itself — no source point to pick. Optional local AI decides the shape and light — you choose on first use: **Off** (content-aware fill only), **Fast** (MI-GAN, included) or **Max** (adds LaMa for big objects, a one-time 208 MB download) — with grain matched to the photo around it. Everything runs on your machine, in the background: the app stays responsive while a fill is computed, and finished fills are cached, so an edited photo reopens instantly.
-- **Red-eye removal**: drag a box around a red eye (or just click it) and the pupil is found and darkened naturally, with adjustable pupil size and darkness.
-- **Before/After**: hold Compare (or `\`) to see the untouched original in the exact same crop and framing, then let go to snap back to your edit.
-- **Precision crop**: aspect presets (Free, Original, 1:1, 3:2, 4:3, 16:9, 4:5, flip any of them), rule-of-thirds grid, quarter-turn rotation (works from the viewer too, not just inside Crop), a fine ±45° leveling slider, deep-zoom sharpening for pixel-precise framing, full undo/redo.
-- **Size-targeted export**: type "9 MB" and Splicer Lab binary-searches the encoder to land just under it. MozJPEG and high-effort WebP, with a live estimate before you save. Save reusable **export presets** (size, format, destination folder) for one-click batch export.
-- **Big files welcome**: a proxy pyramid keeps 200-megapixel files smooth to pan and zoom, with on-demand full-resolution tiles the moment you zoom in past the proxy.
-- **Wide format support**: JPEG, PNG, WebP, GIF, AVIF, BMP, TIFF, HEIC/HEIF, and camera RAW (CR2, CR3, NEF, ARW, ORF, RW2, RAF, DNG, PEF and more).
-- Star ratings, an EXIF panel, dark & light themes, drag-and-drop import, a resizable filmstrip and library sidebar that remember their size.
+### Library
+- Mirrors your real folders on disk and stays in sync automatically.
+- Collapsible folder tree with cover thumbnails and hover contact-sheet previews.
+- Star ratings (`0`–`5`), Edited filter, dark/light themes, EXIF info panel, and multi-select batch export or reset.
+- Removing a folder from the sidebar never deletes files from disk.
+
+### Develop
+- **Color & Light:** White Balance (with `W` eyedropper), Vibrance, Saturation, Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze.
+- **Advanced Tone & Color:** Tone Curve (RGB + per-channel point curves), HSL Color Mixer, 3-way Color Grading (Shadows / Midtones / Highlights), Vignette, Grain, Sharpening, Noise Reduction.
+- **Live Feedback:** HiDPI Retina histogram with clipping indicators (plus a floating overlay when scrolled down) and instant Before/After compare (`\`).
+
+### Retouch
+- **Remove:** paint over unwanted objects to rebuild the background locally. Three modes:
+  - **Basic** — fast algorithmic content-aware fill.
+  - **Fast** — local MI-GAN neural inpainting (bundled).
+  - **Max** — local LaMa neural inpainting for larger objects (optional one-time 208 MB open-source model download, only with your consent).
+- **Heal:** copies surrounding texture while matching local light and color.
+- **Clone Stamp:** raw pixel-for-pixel copy with size, feather, and opacity controls.
+- **Red-Eye Removal:** click or drag to detect and naturally darken red pupils.
+
+### Crop & Straighten
+- Aspect presets (`Free`, `Original`, `1:1`, `3:2`, `4:3`, `16:9`, `4:5`, flippable), rule-of-thirds grid, 90° rotation, ±45° fine leveling, and **Auto Straighten**.
+
+### Export
+- **Size-targeted export:** enter a target size (e.g. `9 MB`) and Splicer Lab finds the highest quality that fits under it, with a live size estimate.
+- MozJPEG, WebP, and PNG output, plus reusable **Export Presets** for one-click batch export.
+
+### Formats & Performance
+- Proxy pyramid + on-demand 1:1 tiles keep 200 MP+ files smooth when panning and zooming.
+- Supports JPEG, PNG, WebP, AVIF, GIF, BMP, TIFF, HEIC/HEIF, and camera RAW (`CR2`, `CR3`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`, `DNG`, `PEF`, and more).
+- Built-in one-click updates directly from GitHub Releases (no re-installing).
 
 ---
 
-## Download & install
+## Download & Install
 
-Grab the file for your system from the **[latest release](../../releases/latest)**.
+Download the installer for your platform from **[Releases → Latest](https://github.com/helgiforest/splicer-lab/releases/latest)**:
 
-| System | File | Notes |
+| Platform | File | Notes |
 |---|---|---|
-| **Windows 10/11** | `Splicer Lab Setup X.X.X.exe` | Regular installer |
-| **macOS — Apple Silicon** | `Splicer Lab-X.X.X-arm64.dmg` | |
-| **Linux** | `Splicer Lab-X.X.X.AppImage` | No installation needed |
+| **macOS (Apple Silicon)** | `Splicer.Lab-X.X.X-arm64.dmg` | Drag to Applications *(ignore `-mac.zip`, used for auto-updates)* |
+| **Windows 10/11** | `Splicer Lab Setup X.X.X.exe` | Standard installer |
+| **Linux** | `Splicer Lab-X.X.X.AppImage` | Portable, no install needed |
 
-The app isn't code-signed with a paid certificate, so each OS shows a one-time warning on first launch — this is expected:
+### First-launch notes (unsigned builds)
 
-**Windows** — if SmartScreen appears: **More info → Run anyway**.
+Splicer Lab is not signed with a paid developer certificate, so your OS will show a one-time warning on first launch:
 
-**macOS** — first launch: **right-click the app → Open → Open** (a plain double-click is blocked once). If it says the app *"is damaged"*, that's the quarantine flag on unsigned downloads, not real damage:
-```bash
-xattr -cr "/Applications/Splicer Lab.app"
-```
-
-**Linux**
-```bash
-chmod +x "Splicer Lab"*.AppImage
-./"Splicer Lab"*.AppImage
-```
-FUSE error? `sudo apt install libfuse2`.
+- **macOS:** drag `Splicer Lab.app` to `Applications`, then clear the download quarantine flag once in Terminal:
+  ```bash
+  xattr -cr "/Applications/Splicer Lab.app"
+  ```
+  Future updates install in one click directly inside the app without repeating this step.
+- **Windows:** if SmartScreen appears, click **More info → Run anyway**.
+- **Linux:**
+  ```bash
+  chmod +x "Splicer Lab"*.AppImage
+  ./"Splicer Lab"*.AppImage
+  ```
+  *(If FUSE is missing: `sudo apt install libfuse2`.)*
 
 ---
 
-## Usage guide
+## Shortcuts
 
-### Quick start
-
-1. **Import a folder** — it appears in the sidebar and stays in sync with disk.
-2. Click a photo to open the viewer.
-3. **Crop**: press `Enter` or click Crop, pick an aspect or drag the frame, `Enter` to apply.
-4. **Develop**: adjust sliders in the right-hand panel — changes are live and non-destructive. Double-click any slider to reset it to 0.
-5. **Retouch**: press `S` for the Clone Stamp, drag to paint over what you want gone.
-6. **Export**: set a target size in MB and watch the live estimate, or use a saved preset for one click.
-
-### Working the canvas
-
-- **Mouse wheel** zooms in and out on the point under your cursor.
-- **Double-click** empty space to fit the whole photo/crop to the window — the fast way back out after zooming in for detail work.
-- **Drag** empty space to pan. Hold **Space** for a temporary pan tool while another tool (e.g. Clone Stamp) is active.
-- The **bottom filmstrip** and **left sidebar** can be resized by dragging their edge — the size is remembered next time you open the app.
-
-### Keyboard shortcuts
+All shortcuts work by physical key position regardless of keyboard layout.
 
 | Key | Action |
 |---|---|
-| `Enter` | Apply current edits (crop + develop + clone stamp) |
-| `Esc` | Apply & return to library — or clear the library's photo selection, if one is active |
+| `Enter` / `Esc` | Apply edits / return to library |
 | `←` `→` | Previous / next photo |
-| `[` `]` | Rotate 90° — works in the viewer and in Crop |
-| `\` (hold) | Compare with the original |
-| `S` | Open the Clone Stamp tool |
-| `[` `]`, `+` `-` | Shrink / grow the clone stamp brush (while the tool is open) |
-| Double-click a stroke | Delete that clone stamp stroke |
-| `Delete` / `Backspace` | Delete the selected clone stamp stroke |
-| `Space` (hold) | Temporary pan tool |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
-| `1`–`5`, `0` | Rate photo / clear rating |
-| `Ctrl+Click`, `Shift+Click` | Select photos / select a range (library) |
-
-All of the above work by physical key position, so they land in the same place on a Cyrillic (or any other) keyboard layout, not just US English.
-
-### Good to know
-
-- Removing a folder from the library **never deletes files from disk** — there's an Undo in the toast either way.
-- A deep-zoomed view sharpens to true 1:1 pixels a moment after you stop zooming — that's the full-resolution tile catching up with the proxy.
-- If export says *"Maximum quality reached"*, your size limit is generous enough that quality 100 already fits under it.
+| `\` (hold) | Compare before / after |
+| `Space` (hold) | Pan canvas |
+| `W` | White-balance eyedropper |
+| `S` | Clone Stamp |
+| `[` `]` | Rotate 90° (or resize brush while retouching) |
+| `1`–`5`, `0` | Set / clear star rating |
+| `Ctrl/Cmd + Z` / `Shift + Z` | Undo / redo |
+| Double-click slider | Reset slider to 0 |
+| Double-click canvas | Fit photo to window |
 
 ---
 
-## Building from source
+## Build from Source
 
 Requires [Node.js](https://nodejs.org) 18+.
 
@@ -105,16 +111,16 @@ Requires [Node.js](https://nodejs.org) 18+.
 git clone https://github.com/helgiforest/splicer-lab.git
 cd splicer-lab
 npm install
-npm start          # build & run
-npm run dist       # create the installer for your OS in release/
+npm start          # build and run locally
+npm run dist       # build installer into release/
 ```
 
-Tech: Electron + React + Vite; sharp/libvips with MozJPEG for encoding; dcraw (in a worker thread) for RAW development.
+Stack: Electron, React, Vite, WebGL, `sharp` / libvips (MozJPEG), `dcraw`, ONNX Runtime.
 
 ---
 
-## Third-party components
+## Third-Party Models & Runtime
 
-- **MI-GAN** inpainting model (`electron/models/migan_pipeline_v2.onnx`) — © 2024 Picsart AI Research, MIT License (code and weights), see `electron/models/LICENSE-MIGAN`.
-- **LaMa** inpainting model (downloaded on demand from Carve/LaMa-ONNX into the app's data folder) — big-lama by Samsung AI Center (advimman/lama), ONNX port by Carve, Apache License 2.0, see `electron/models/LICENSE-LAMA`.
-- **ONNX Runtime Web** (`onnxruntime-web`) — © Microsoft Corporation, MIT License.
+- **MI-GAN** (`electron/models/migan_pipeline_v2.onnx`) — Picsart AI Research, MIT License (`electron/models/LICENSE-MIGAN`).
+- **LaMa** (downloaded on demand from `Carve/LaMa-ONNX`) — Samsung AI Center (`advimman/lama`), Apache License 2.0 (`electron/models/LICENSE-LAMA`).
+- **ONNX Runtime** — Microsoft Corporation, MIT License.
