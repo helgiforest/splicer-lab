@@ -1364,7 +1364,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
      Every control is the same native input with the same handlers as the
      old toolbelt rows; only the layout and drawing changed. */
   const doneBtn = (
-    <button className="hud-done" onClick={apply}>Done <span className="kbd">⏎</span></button>
+    <Tip text="Apply (Enter)">
+      <button className="hud-done" onClick={apply}>Done</button>
+    </Tip>
   );
   const brushMin = Math.max(2, Math.round(Math.min(iw, ih) * 0.0012));
   const brushMax = Math.round(Math.min(iw, ih) * 0.15);
@@ -1407,16 +1409,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
             min={brushMin} max={brushMax} step={1} value={brushRadius}
             onChange={(e) => setBrushRadius(parseFloat(e.target.value))}
           />)}
-        {/* Remove picks its own edge per pixel (removeTool's textureFill)
-            and always removes fully — no Feather/Opacity to set */}
-        {(selStroke ? selStroke.mode === "remove" : stampMode === "remove") ? (
-          <Tip text="Remove blends its edge automatically: it fades into matching background and stays solid over what's being removed">
-            <div className="edge-auto">
-              <b>Edge</b>
-              <span>Auto</span>
-            </div>
-          </Tip>
-        ) : (
+        {/* Remove picks its own edge automatically — no Feather/Opacity needed */}
+        {!(selStroke ? selStroke.mode === "remove" : stampMode === "remove") && (
           <>
           {hudField("Feather", Math.round(curFeather * 100), "%", !!selStroke,
             <RangeTrack
@@ -1449,27 +1443,19 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         {NATIVE && stampMode === "remove" && (
           <>
             <div className="hsep" />
-            <div className="ai-field">
-              <span className="ai-lab">
-                <span className="ai-name">{SPARKLE}AI fill</span>
-                <span className="ai-sub">
-                  {lamaDl ? `${lamaDl.name} ${lamaDl.pct}%`
-                    : aiMode === "max" ? (aiInfo?.lamaReady ? "LaMa" : "MI-GAN")
-                    : aiMode === "fast" ? "MI-GAN" : "plain fill"}
-                </span>
-              </span>
-              <div className="hud-seg">
-                {AI_MODES.map((m) => {
-                  const needsDl = m.key === "max" && aiInfo && !aiInfo.lamaReady;
-                  return (
-                    <Tip key={m.key} text={needsDl ? `${m.tip} · click to review & download` : m.tip}>
-                      <button aria-pressed={(aiMode || "off") === m.key} onClick={() => onAiMode(m.key)}>
-                        {m.label}{needsDl && !lamaDl && " ↓"}
-                      </button>
-                    </Tip>
-                  );
-                })}
-              </div>
+            <div className="hud-seg">
+              {AI_MODES.map((m) => {
+                const needsDl = m.key === "max" && aiInfo && !aiInfo.lamaReady;
+                const isAi = m.key !== "off";
+                return (
+                  <Tip key={m.key} text={needsDl ? `${m.tip} · click to review & download` : m.tip}>
+                    <button aria-pressed={(aiMode || "off") === m.key} onClick={() => onAiMode(m.key)}>
+                      {isAi && <span className="ai-spark">✦</span>}
+                      {m.label}{needsDl && !lamaDl && " ↓"}
+                    </button>
+                  </Tip>
+                );
+              })}
             </div>
           </>
         )}
@@ -1523,9 +1509,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
             onDoubleClick={() => { snapshot(); applyRotation(rot90Steps * 90); }}
           />
         </div>
-        <Tip text="Auto — level the photo by its lines, like Lightroom's Auto straighten">
-          <button className="hud-btn auto-straighten" onClick={autoStraighten} disabled={straightening}>
-            {TOOL_ICON.level}{straightening ? "…" : "Auto"}
+        <Tip text="Auto — level the photo by its lines">
+          <button className="hud-auto" onClick={autoStraighten} disabled={straightening}>
+            {straightening ? "…" : "Auto"}
           </button>
         </Tip>
         <div className="hsep" />

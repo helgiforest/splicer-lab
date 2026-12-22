@@ -529,7 +529,7 @@ fillRedraws.add(finishOrphans);
 
 /* AI for Remove: opt-in modes (main.cjs's "AI for Remove" section) */
 const AI_MODES = [
-  { key: "off", label: "Off", tip: "No AI — content-aware fill only" },
+  { key: "off", label: "Basic", tip: "Basic — classic content-aware fill, no AI" },
   { key: "fast", label: "Fast", tip: "MI-GAN + full-res texture synthesis — fast & sharp, included" },
   { key: "max", label: "Max", tip: "LaMa + full-res texture synthesis — best structure for big objects" },
 ];
