@@ -44,7 +44,10 @@
       "output": "release"
     },
     "mac": {
-      "target": "dmg",
+      "target": [
+        "dmg",
+        "zip"
+      ],
       "category": "public.app-category.photography",
       "icon": "build/icon.icns"
     },

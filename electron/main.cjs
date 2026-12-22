@@ -769,6 +769,8 @@ app.whenReady().then(() => {
     app.dock.setIcon(path.join(__dirname, "..", "build", "icon.png"));
   }
   createWindow();
+  // Quietly check GitHub Releases for OTA updates 5s after launch
+  if (app.isPackaged) setTimeout(() => { checkForUpdates(); }, 5000);
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -1178,6 +1180,124 @@ ipcMain.handle("lama-download", async (e) => {
     appendLog(`[main] LaMa download failed: ${err?.stack || err}`);
     return { ok: false, error: String(err?.message || err) };
   }
+});
+
+/* ---------------- Free OTA Auto-Updates (GitHub Releases) ----------------
+   Checks github.com/helgiforest/splicer-lab/releases/latest. Downloads via
+   Node/Electron net.fetch (never sets browser com.apple.quarantine!), so on
+   macOS the new .app replaces the running bundle cleanly with zero terminal
+   commands or Gatekeeper prompts. */
+const GH_RELEASES_API = "https://api.github.com/repos/helgiforest/splicer-lab/releases/latest";
+let updateInfo = null; // { version, url, assetName, downloadedPath }
+function cmpSemver(a, b) {
+  const pa = String(a || "").replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || "").replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+function pickUpdateAsset(assets) {
+  if (!Array.isArray(assets)) return null;
+  if (process.platform === "darwin") {
+    const archTag = process.arch === "arm64" ? "arm64" : "x64";
+    return assets.find((a) => a.name.endsWith(".zip") && a.name.includes(archTag))
+      || assets.find((a) => a.name.endsWith(".zip"))
+      || assets.find((a) => a.name.endsWith(".dmg") && a.name.includes(archTag))
+      || assets.find((a) => a.name.endsWith(".dmg"));
+  }
+  if (process.platform === "win32") return assets.find((a) => a.name.endsWith(".exe"));
+  return assets.find((a) => a.name.endsWith(".AppImage"));
+}
+function sendUpdateStatus(payload) {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!w.isDestroyed()) w.webContents.send("update-status", payload);
+  }
+}
+async function checkForUpdates() {
+  try {
+    let res;
+    const opts = { headers: { "User-Agent": `Splicer-Lab/${app.getVersion()}`, Accept: "application/vnd.github+json" } };
+    try { res = await net.fetch(GH_RELEASES_API, opts); } catch { res = await fetch(GH_RELEASES_API, opts); }
+    if (!res.ok) return { available: false };
+    const rel = await res.json();
+    const latest = String(rel.tag_name || "").replace(/^v/, "");
+    if (!latest || cmpSemver(latest, app.getVersion()) <= 0) return { available: false, version: app.getVersion() };
+    const asset = pickUpdateAsset(rel.assets);
+    if (!asset) return { available: false };
+    updateInfo = { version: latest, url: asset.browser_download_url, assetName: asset.name, size: asset.size || 0, downloadedPath: null };
+    sendUpdateStatus({ state: "available", version: latest, assetName: asset.name });
+    return { available: true, version: latest, assetName: asset.name };
+  } catch (err) {
+    appendLog(`[main] update check failed: ${err?.message || err}`);
+    return { available: false };
+  }
+}
+ipcMain.handle("check-for-updates", () => checkForUpdates());
+ipcMain.handle("download-update", async () => {
+  if (!updateInfo || !updateInfo.url) return { ok: false, error: "No update available" };
+  try {
+    const dir = path.join(app.getPath("userData"), "updates");
+    await fsp.mkdir(dir, { recursive: true });
+    const dest = path.join(dir, updateInfo.assetName);
+    const tmp = dest + ".part";
+    sendUpdateStatus({ state: "downloading", version: updateInfo.version, pct: 0 });
+    let res;
+    try { res = await net.fetch(updateInfo.url); } catch { res = await fetch(updateInfo.url); }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const total = Number(res.headers.get("content-length")) || updateInfo.size || 1;
+    const out = fs.createWriteStream(tmp);
+    let received = 0, lastPct = -1;
+    try {
+      for await (const chunk of res.body) {
+        received += chunk.length;
+        if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
+        const pct = Math.min(99, Math.floor((received / total) * 100));
+        if (pct !== lastPct) { lastPct = pct; sendUpdateStatus({ state: "downloading", version: updateInfo.version, pct }); }
+      }
+    } finally {
+      await new Promise((r) => out.end(r));
+    }
+    await fsp.rename(tmp, dest);
+    updateInfo.downloadedPath = dest;
+    sendUpdateStatus({ state: "ready", version: updateInfo.version });
+    return { ok: true };
+  } catch (err) {
+    appendLog(`[main] update download failed: ${err?.stack || err}`);
+    sendUpdateStatus({ state: "available", version: updateInfo.version, error: String(err?.message || err) });
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+ipcMain.handle("install-update", async () => {
+  if (!updateInfo?.downloadedPath || !fs.existsSync(updateInfo.downloadedPath)) {
+    return { ok: false, error: "Update file missing" };
+  }
+  const filePath = updateInfo.downloadedPath;
+  if (process.platform === "darwin" && filePath.endsWith(".zip") && app.isPackaged) {
+    try {
+      const { execFileSync, spawn } = require("child_process");
+      const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "splicer-upd-"));
+      execFileSync("/usr/bin/ditto", ["-xk", filePath, stageDir]);
+      const extracted = fs.readdirSync(stageDir).find((f) => f.endsWith(".app"));
+      if (!extracted) throw new Error("No .app bundle inside update zip");
+      const newApp = path.join(stageDir, extracted);
+      // Resolve running .app path (…/Splicer Lab.app/Contents/MacOS/Splicer Lab)
+      const curApp = path.resolve(process.execPath, "..", "..", "..");
+      if (!curApp.endsWith(".app")) throw new Error("Not running from an .app bundle");
+      const pid = process.pid;
+      const script = `while kill -0 ${pid} 2>/dev/null; do sleep 0.2; done; rm -rf "${curApp}" && mv "${newApp}" "${curApp}" && rm -rf "${stageDir}" && open "${curApp}"`;
+      const child = spawn("/bin/sh", ["-c", script], { detached: true, stdio: "ignore" });
+      child.unref();
+      app.quit();
+      return { ok: true };
+    } catch (err) {
+      appendLog(`[main] macOS OTA install failed: ${err?.stack || err}`);
+      await shell.openPath(filePath);
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+  await shell.openPath(filePath);
+  return { ok: true };
 });
 
 ipcMain.handle("render-tile", async (_e, p, t) => {

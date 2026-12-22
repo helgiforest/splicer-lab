@@ -12,6 +12,7 @@ import { I, Tip, Stars, RangeTrack, CtxMenu, Thumb } from "./components/ui.jsx";
 import { AI_MODES, redrawFills, drainFillJobs, drainNeuralJobs, adoptOrphan, finishOrphans } from "./editor/GLImage.jsx";
 import Editor from "./editor/Editor.jsx";
 import ExportDialog from "./components/ExportDialog.jsx";
+import ModelDownloadDialog from "./components/ModelDownloadDialog.jsx";
 
 /* ============================================================
    APP
@@ -36,7 +37,9 @@ export default function App() {
   // LaMa downloads
   const [aiMode, setAiMode] = useState(null);
   const [aiInfo, setAiInfo] = useState(null);
-  const [lamaDl, setLamaDl] = useState(null);
+  const [lamaDl, setLamaDl] = useState(null); // { model: "max"|"gen", name: string, pct: number }
+  const [pendingModelDl, setPendingModelDl] = useState(null); // "max" | "gen" | null
+  const [appUpdate, setAppUpdate] = useState(null); // { state: "available"|"downloading"|"ready", version, pct }
   const [presets, setPresets] = useState([]);      // export presets {id,name,format,targetMB,scale,dir}
   const [filmstripHeight, setFilmstripHeight] = useState(FILMSTRIP_MIN_H); // persisted like theme — see the settings load/save effects below
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_MIN_W);         // persisted the same way — see the settings load/save effects below
@@ -226,28 +229,41 @@ export default function App() {
   useEffect(() => {
     if (!NATIVE) return;
     window.meridian.aiInfo().then(setAiInfo).catch(() => {});
-    return window.meridian.onLamaDownloadProgress(({ received, total }) => setLamaDl({ pct: Math.floor((received / total) * 100) }));
+    const offLama = window.meridian.onLamaDownloadProgress(({ received, total }) => {
+      setLamaDl({ model: "max", name: "LaMa", pct: Math.floor((received / total) * 100) });
+    });
+    const offUpd = window.meridian.onUpdateStatus?.((st) => setAppUpdate(st));
+    return () => { offLama?.(); offUpd?.(); };
   }, []);
   useEffect(() => {
     if (!NATIVE) return;
-    setNeuralMode(aiMode, !!aiInfo?.lamaReady);
-    window.meridian.aiSetMode(aiMode);
+    const safeMode = aiMode === "gen" ? "fast" : aiMode;
+    if (aiMode === "gen") setAiMode("fast");
+    setNeuralMode(safeMode, !!aiInfo?.lamaReady, false);
+    window.meridian.aiSetMode(safeMode);
     redrawFills();
   }, [aiMode, aiInfo?.lamaReady]);
-  const chooseAiMode = useCallback(async (m) => {
-    setAiMode(m);
-    if (m !== "max" || aiInfo?.lamaReady || lamaDl) return;
-    // "Max" without LaMa yet: the click is the go-ahead for its download;
-    // MI-GAN covers every hole until it's in
-    setLamaDl({ pct: 0 });
+  const startModelDownload = useCallback(async (m) => {
+    setPendingModelDl(null);
+    if (lamaDl || m !== "max") return;
+    setLamaDl({ model: "max", name: "LaMa", pct: 0 });
     const r = await window.meridian.downloadLama().catch((err) => ({ ok: false, error: String(err?.message || err) }));
     setLamaDl(null);
     if (r.ok) {
       setAiInfo((i) => ({ ...i, lamaReady: true }));
-      toast("LaMa downloaded — Max quality is on");
+      setAiMode("max");
+      toast("LaMa downloaded — Max mode is ready");
     } else {
-      toast(`Couldn't download LaMa (${r.error}) — using Fast until it's in. Click Max to retry.`);
+      toast(`Couldn't download LaMa (${r.error})`);
     }
+  }, [lamaDl, toast]);
+  const chooseAiMode = useCallback((m) => {
+    if (m === "max" && !aiInfo?.lamaReady) {
+      if (lamaDl) { toast(`Downloading ${lamaDl.name} (${lamaDl.pct}%)…`); return; }
+      setPendingModelDl("max");
+      return;
+    }
+    setAiMode(m);
   }, [aiInfo, lamaDl, toast]);
 
   /* ---- import: native records [{path, name, folder}] ---- */
@@ -678,6 +694,10 @@ export default function App() {
     setGridSize({ w: el.clientWidth, h: el.clientHeight });
     return () => ro.disconnect();
   }, [photos.length > 0]);
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.scrollTop = 0;
+    setGridScroll(0);
+  }, [activeFolder, minRating, sortDesc]);
   const onGridScroll = () => {
     if (scrollRaf.current) return;
     scrollRaf.current = true;
@@ -739,6 +759,22 @@ export default function App() {
         )}
         <div className="spacer" />
         {busyExport && <div className="topbar-progress">{busyExport}</div>}
+        {!busyExport && appUpdate && (
+          appUpdate.state === "downloading" ? (
+            <div className="upd-pill">
+              <span>Updating v{appUpdate.version}… {appUpdate.pct || 0}%</span>
+              <span className="dl-bar"><i style={{ width: `${Math.max(4, appUpdate.pct || 0)}%` }} /></span>
+            </div>
+          ) : appUpdate.state === "ready" ? (
+            <button className="upd-pill ready" onClick={() => window.meridian.installUpdate()}>
+              Restart to update v{appUpdate.version}
+            </button>
+          ) : (
+            <button className="upd-pill" onClick={() => window.meridian.downloadUpdate()}>
+              Update v{appUpdate.version} ↓
+            </button>
+          )
+        )}
         {photos.length > 0 && (
           <>
             <Tip text={sortDesc ? "Sort: Newest first" : "Sort: Oldest first"}>
@@ -957,7 +993,7 @@ export default function App() {
           key={editingPhoto.id}
           photo={editingPhoto}
           siblings={editorSiblings}
-          suppressKeys={!!exportItems}
+          suppressKeys={!!exportItems || !!pendingModelDl}
           busyExport={busyExport}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -980,6 +1016,14 @@ export default function App() {
           onAiMode={chooseAiMode}
           copiedAdjust={copiedAdjust}
           onCopyAdjust={copyAdjust}
+        />
+      )}
+
+      {pendingModelDl && (
+        <ModelDownloadDialog
+          modelKey={pendingModelDl}
+          onConfirm={startModelDownload}
+          onCancel={() => setPendingModelDl(null)}
         />
       )}
 

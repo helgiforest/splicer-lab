@@ -1311,7 +1311,12 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
       <div className="ai-foot">You can change this anytime in the Remove toolbar.</div>
     </div>
   );
-  const fillPill = fillsBusy > 0 && <div className="fill-pill glass"><i className="spin" />Filling…</div>;
+  const fillPill = fillsBusy > 0 && stamp.some((s) => s.mode === "remove") && (
+    <div className="fill-pill glass">
+      <i className="spin" />
+      Filling…
+    </div>
+  );
 
   /* ---- tool rail (left of the canvas) ----
      Same entry points as before: a tool starts only from view mode (what
@@ -1448,19 +1453,22 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
               <span className="ai-lab">
                 <span className="ai-name">{SPARKLE}AI fill</span>
                 <span className="ai-sub">
-                  {lamaDl ? `LaMa ${lamaDl.pct}%`
+                  {lamaDl ? `${lamaDl.name} ${lamaDl.pct}%`
                     : aiMode === "max" ? (aiInfo?.lamaReady ? "LaMa" : "MI-GAN")
                     : aiMode === "fast" ? "MI-GAN" : "plain fill"}
                 </span>
               </span>
               <div className="hud-seg">
-                {AI_MODES.map((m) => (
-                  <Tip key={m.key} text={m.key === "max" && aiInfo && !aiInfo.lamaReady ? `${m.tip} · downloads ${lamaMB} MB once` : m.tip}>
-                    <button aria-pressed={(aiMode || "off") === m.key} onClick={() => onAiMode(m.key)}>
-                      {m.label}{m.key === "max" && aiInfo && !aiInfo.lamaReady && !lamaDl && " ↓"}
-                    </button>
-                  </Tip>
-                ))}
+                {AI_MODES.map((m) => {
+                  const needsDl = m.key === "max" && aiInfo && !aiInfo.lamaReady;
+                  return (
+                    <Tip key={m.key} text={needsDl ? `${m.tip} · click to review & download` : m.tip}>
+                      <button aria-pressed={(aiMode || "off") === m.key} onClick={() => onAiMode(m.key)}>
+                        {m.label}{needsDl && !lamaDl && " ↓"}
+                      </button>
+                    </Tip>
+                  );
+                })}
               </div>
             </div>
           </>
@@ -1591,6 +1599,12 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         </div>
         <div className="spacer" />
         {busyExport && <div className="topbar-progress">{busyExport}</div>}
+        {!busyExport && lamaDl && (
+          <div className="topbar-progress dl-pill">
+            <span>Downloading {lamaDl.name}… {lamaDl.pct}%</span>
+            <span className="dl-bar"><i style={{ width: `${Math.max(4, lamaDl.pct)}%` }} /></span>
+          </div>
+        )}
         {(!isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0) && (
           <Tip text="Hold to compare with the original (\)">
             <button

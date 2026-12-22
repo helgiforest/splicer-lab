@@ -95,8 +95,9 @@ const LAMA_DILATE = 6; // mask growth, in 512-grid cells
 let lamaP = null;
 function lamaSession() {
   if (!lamaP) {
+    loadOrt();
     const threads = Math.max(1, Math.min(MAX_THREADS, (os.cpus() || []).length || 1));
-    // Initialize runtime via MI-GAN first when on WASM (thread count is process-wide there)
+    // Initialize runtime via MI-GAN first only when on WASM (thread count is process-wide there)
     lamaP = (isNativeOrt ? Promise.resolve() : session()).then(() =>
       createSessionFor(lamaPath(), threads).catch(() => createSessionFor(lamaPath(), 1))
     );
@@ -210,8 +211,7 @@ async function lamaRunSquare(rgb, hole, w, h) {
 
 /* rgb: Uint8Array w·h·3 interleaved; hole: Uint8Array w·h (1 = fill);
    engine: "migan" (default, fast) or "lama" (large holes).
-   Returns Uint8Array w·h·3 interleaved. Calls are serialized (one
-   inference at a time — the WASM backend is single-instance anyway). */
+   Returns Uint8Array w·h·3 interleaved. Calls are serialized. */
 let queue = Promise.resolve();
 export function neuralInpaint(rgb, hole, w, h, engine = "migan") {
   const job = queue.then(async () => {

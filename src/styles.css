@@ -1066,6 +1066,47 @@ button.hud-chip:hover { background: var(--glass-hover); }
 .ex-btn-primary:active:not(:disabled) { transform: translateY(.5px); }
 .ex-btn-primary:disabled { opacity: .5; cursor: default; }
 
+/* model download consent dialog + topbar progress bar */
+.mdl-dialog { width: 410px; }
+.mdl-ico {
+  width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: rgba(243,195,79,.13); border: 1px solid rgba(243,195,79,.32);
+  color: var(--accent-text);
+}
+.mdl-desc { font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.mdl-row {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 8px 11px;
+}
+.mdl-row + .mdl-row { border-top: 1px solid var(--stroke-soft); }
+.mdl-k { font-size: 10.5px; font-weight: 600; color: var(--faint); }
+.mdl-v { font-size: 12px; color: var(--text); line-height: 1.4; word-break: break-word; }
+.mdl-priv { color: var(--muted); }
+.mdl-note { font-size: 11px; color: var(--faint); }
+.dl-pill { display: inline-flex; align-items: center; gap: 9px; }
+.dl-bar {
+  width: 74px; height: 4px; border-radius: 99px; overflow: hidden;
+  background: rgba(255,255,255,.12); display: inline-block; flex-shrink: 0;
+}
+.dl-bar i {
+  display: block; height: 100%; border-radius: 99px;
+  background: var(--accent); transition: width .2s ease;
+}
+.upd-pill {
+  height: 26px; padding: 0 10px; border-radius: 999px;
+  border: 1px solid rgba(243,195,79,.36);
+  background: rgba(243,195,79,.1); color: var(--accent-text);
+  font-size: 11.5px; font-weight: 550; font-variant-numeric: tabular-nums;
+  display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
+  transition: background .14s, border-color .14s;
+}
+button.upd-pill:hover { background: rgba(243,195,79,.18); border-color: rgba(243,195,79,.56); }
+.upd-pill.ready {
+  background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600;
+}
+.upd-pill.ready:hover { filter: brightness(1.06); }
+
 .toast {
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
   background: var(--glass);

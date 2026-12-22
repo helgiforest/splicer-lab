@@ -171,7 +171,7 @@ import { removeFill, hashRegion, neuralState, neuralVersion, FILL_LOOK } from ".
 
 const clamp255 = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
 const REMOVE_EDGE_IN = 0.15;      // Remove's automatic edge may fade up to this × radius inside the painted outline
-const STROKE_LOOK = "v3";         // bump when a stroke's output changes for the same input (keys the stroke cache)
+const STROKE_LOOK = "v4";         // bump when a stroke's output changes for the same input (keys the stroke cache)
 const DEFAULT_FEATHER = 0.3;      // default feather zone width, as a fraction of radius (Photoshop's brush "hardness", inverted)
 const DEFAULT_OPACITY = 1;        // default strength — 1 = fully replace, less = blend with the original (Photoshop's Opacity/Flow)
 const HEAL_RING_FRAC = 0.15;      // heal: boundary ring width, as a fraction of radius...
@@ -455,9 +455,17 @@ function healSource(best, snap, rx0, ry0, rw, rh, width, outer, ringR) {
     get(key) {
       const x = key % width, y = (key - x) / width;
       const g = ((y - gy0) * gw + (x - gx0)) * 3;
+      // Decompose sqrt-domain delta into Luminance + damped Chroma so Heal
+      // matches lighting seamlessly without washing vibrant grass/foliage out
+      // into bright yellow-tan when source & destination brightness differ.
+      const dr = d[g], dg = d[g + 1], db = d[g + 2];
+      const rawL = 0.299 * dr + 0.587 * dg + 0.114 * db;
+      const dL = Math.max(-0.16, Math.min(0.16, rawL));
+      const cClamp = (v) => Math.max(-0.07, Math.min(0.07, v * 0.55));
+      const adj = [dL + cClamp(dr - rawL), dL + cClamp(dg - rawL), dL + cClamp(db - rawL)];
       const out = [0, 0, 0];
       for (let c = 0; c < 3; c++) {
-        const v = Math.min(1, Math.max(0, sv[g + c] + d[g + c]));
+        const v = Math.min(1, Math.max(0, sv[g + c] + adj[c]));
         // rounded: a Node Buffer (bakeRaw) truncates float writes
         out[c] = Math.round(v * v * 255);
       }
@@ -727,7 +735,7 @@ const HEAL_SRC_DIST_MULTS = [1.15, 1.5, 2, 2.7, 3.6, 5, 7]; // × the footprint'
                                                        // candidates are rejected by the overlap check anyway
 const HEAL_SRC_BAND = 0.6;                             // context band width, × radius
 const HEAL_SRC_SAMPLES = 360;
-const HEAL_SRC_PATCH_W = 0.25;                          // target sample count per region (subsampled on a grid)
+const HEAL_SRC_PATCH_W = 0.50;                          // prefer source matching destination brightness & hue
 
 /* Least-squares plane v ≈ a + b·x + c·y through the samples; returns the
    residuals (falls back to "minus the mean" if the fit is degenerate). */

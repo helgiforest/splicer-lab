@@ -36,6 +36,15 @@ contextBridge.exposeInMainWorld("meridian", {
     ipcRenderer.on("export-progress", handler);
     return () => ipcRenderer.removeListener("export-progress", handler);
   },
+  // Free OTA auto-updates via GitHub Releases
+  checkForUpdates: () => ipcRenderer.invoke("check-for-updates"),
+  downloadUpdate: () => ipcRenderer.invoke("download-update"),
+  installUpdate: () => ipcRenderer.invoke("install-update"),
+  onUpdateStatus: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on("update-status", handler);
+    return () => ipcRenderer.removeListener("update-status", handler);
+  },
   // resolves the absolute path of a dropped File object
   getPathForFile: (file) => webUtils.getPathForFile(file),
   // rescan every watched folder (after the library has loaded)

@@ -530,8 +530,8 @@ fillRedraws.add(finishOrphans);
 /* AI for Remove: opt-in modes (main.cjs's "AI for Remove" section) */
 const AI_MODES = [
   { key: "off", label: "Off", tip: "No AI — content-aware fill only" },
-  { key: "fast", label: "Fast", tip: "MI-GAN — quick neural fill, included" },
-  { key: "max", label: "Max", tip: "LaMa for big objects — best structure, slower" },
+  { key: "fast", label: "Fast", tip: "MI-GAN + full-res texture synthesis — fast & sharp, included" },
+  { key: "max", label: "Max", tip: "LaMa + full-res texture synthesis — best structure for big objects" },
 ];
 
 const GLImage = memo(function GLImage({ className, style, src, draggable, adjust, stamp, redeye, texRegion, origDiag, showClipping = false, vigCrop = null }) {

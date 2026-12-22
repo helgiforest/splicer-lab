@@ -29,8 +29,9 @@
    ============================================================ */
 
 const PR = 3;                       // patch radius → 7×7 patches
-const REMOVE_PAD_FACTOR = 2.2;      // crop padding around the hole, × the hole's effective diameter
+const REMOVE_PAD_FACTOR = 1.35;     // crop padding around the hole, × the hole's effective diameter (local context — avoids pulling unrelated dark objects from far away)
 const REMOVE_PAD_MIN = 40;          // px
+const REMOVE_PAD_MAX = 360;         // px cap so huge strokes stay in local texture instead of grabbing the top/bottom border of the photo
 const REMOVE_MAX_HOLE_PX = 60000;   // hole pixels above this → work on a downsampled crop (speed cap)
 const REMOVE_COARSE_HOLE = 10;      // stop building the pyramid once the hole is this small (px across)
 const EM_COARSE = 5, EM_FINE = 2;   // EM iterations on coarse levels / on the finest level
@@ -279,15 +280,25 @@ export function inpaint(img, w, h, hole, seed = 1) {
     }
     lv.means = means;
     if (l === 0) {
-      // finest level: each hole pixel straight from its own patch's match
-      // (no averaging — keeps the photo's real grain; see header)
+      // finest level: each hole pixel from its own patch's match (preserves
+      // real grain), with outlier guard against isolated bad matches / black
+      // slivers — if a single pixel deviates sharply from the voted mean,
+      // fall back to the clean voted estimate.
       const own = new Int32Array(lv.w * lv.h).fill(-1);
       targets.forEach((t, k) => { own[t] = nnf[k]; });
       for (let q = 0; q < lv.w * lv.h; q++) {
         if (!lv.hole[q] || own[q] < 0) continue;
         const s = own[q], m = lv.means;
-        // the match's own pixel, shifted by its patch's tone bias
-        for (let c = 0; c < 3; c++) lv.img[q * 3 + c] = lv.img[s * 3 + c] + clampBias(m[q * 3 + c] - m[s * 3 + c]);
+        const r = lv.img[s * 3] + clampBias(m[q * 3] - m[s * 3]);
+        const g = lv.img[s * 3 + 1] + clampBias(m[q * 3 + 1] - m[s * 3 + 1]);
+        const b = lv.img[s * 3 + 2] + clampBias(m[q * 3 + 2] - m[s * 3 + 2]);
+        const lumCand = 0.299 * r + 0.587 * g + 0.114 * b;
+        const lumMean = 0.299 * m[q * 3] + 0.587 * m[q * 3 + 1] + 0.114 * m[q * 3 + 2];
+        if (Math.abs(lumCand - lumMean) > 42) {
+          lv.img[q * 3] = m[q * 3]; lv.img[q * 3 + 1] = m[q * 3 + 1]; lv.img[q * 3 + 2] = m[q * 3 + 2];
+        } else {
+          lv.img[q * 3] = r; lv.img[q * 3 + 1] = g; lv.img[q * 3 + 2] = b;
+        }
       }
     }
     prev = { level: lv, targets, nnf };
@@ -327,25 +338,25 @@ const LAMA_HOLE_FRACTION = 0.002;
 // part of a network result's cache key (memory and disk) — bump when what
 // the network is shown changes (neuralFill's LAMA_CONTEXT 0.15 → 0.6;
 // e: the letterbox margin beyond a hole at the photo's edge is hole too)
-const NET_LOOK = { lama: "|c0.6e" };
+const NET_LOOK = { lama: "|c0.6e", gen: "|fluxq4" };
 // part of a Remove stroke's cached OUTPUT key — bump when textureFill changes
-export const FILL_LOOK = "tt5";
+export const FILL_LOOK = "tt11";
 // mode: the user's opt-in choice — "off" (PatchMatch only), "fast" (MI-GAN
-// for every hole) or "max" (LaMa for big holes once downloaded); null =
-// never asked = off. Results are keyed per engine (`${key}|${engine}`), so
-// switching modes re-renders with the right one instead of a stale result.
-const neural = { enabled: false, mode: null, lama: false, version: 0, results: new Map(), pending: new Map(), inflight: new Set(), failed: new Set() };
+// for every hole), "max" (LaMa for big holes once downloaded), or "gen"
+// (local FLUX.1 Fill on Apple Silicon Metal); null = never asked = off.
+const neural = { enabled: false, mode: null, lama: false, gen: false, version: 0, results: new Map(), pending: new Map(), inflight: new Set(), failed: new Set() };
 const NEURAL_RESULTS_MAX = 32, NEURAL_PENDING_MAX = 16;
 
 /* Turn queuing on only where something will actually run the jobs. */
 export function setNeuralEnabled(on) { neural.enabled = !!on; }
-export function setNeuralMode(mode, lamaReady) { neural.mode = mode; neural.lama = !!lamaReady; neural.version++; }
+export function setNeuralMode(mode, lamaReady, genReady = false) { neural.mode = mode; neural.lama = !!lamaReady; neural.gen = !!genReady; neural.version++; }
 /* what a Remove stroke's final look depends on besides its pixels */
-export function neuralState() { return `${neural.mode}|${neural.lama}${NET_LOOK.lama}`; }
+export function neuralState() { return `${neural.mode}|${neural.lama}|${neural.gen}${NET_LOOK.lama}`; }
 /* bumped whenever a network result lands (or the mode changes): a stroke
    still waiting for one may look different after it */
 export function neuralVersion() { return neural.version; }
 function engineFor(holePx, bufferPx) {
+  if (neural.mode === "gen") return neural.gen ? "gen" : (neural.lama ? "lama" : "migan");
   if (neural.mode === "fast") return "migan";
   if (neural.mode === "max") return neural.lama && holePx / bufferPx > LAMA_HOLE_FRACTION ? "lama" : "migan";
   return null;
@@ -541,8 +552,8 @@ function addMatchedGrain(buf, width, height, channels, holeKeys, base, key) {
 const TT_PAD_MIN = 40, TT_PAD_MAX = 256; // px of real photo around the hole to copy detail from
 const TT_ITERS = 5;                      // guided PatchMatch passes
 const TT_GRID = 2;                       // sparse patch: (2·TT_GRID+1)² samples, `step` apart
-const TT_SIGMA_STEPS = [1, 1.5, 2, 3, 4, 6];  // σ only goes up to TT_SIGMA_MAX; coarser steps can still be boosted
-const TT_SIGMA_MAX = 3;      // at 6 a sky got sea-colored swirls copied in (yacht removal)
+const TT_SIGMA_STEPS = [1, 1.5, 2, 3, 4, 6, 8];  // σ goes up to TT_SIGMA_MAX so medium-scale grass/foliage detail is recovered
+const TT_SIGMA_MAX = 6;      // covers grass blades & small flowers on high-res scans without pulling coarse sky/sea boundaries
 const TT_BOOST_FROM = 0.4, TT_BOOST_UNTIL = 0.9, TT_BOOST_MAX = 1.6; // washed-out bands above σ: boosted when under this share of the photo's energy, by at most ×
 const TT_DISPS = 12;                     // displacements the detail is copied along
 const OWN_PENALTY = 2;                   // log-cost handicap of a pixel's own match among them
@@ -792,7 +803,7 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
   // would drag the copied edge a few px off the network's — there only the
   // fine band below σ is copied (F = L + (photo − L)), the edge stays the
   // network's. Edge = gradient of Lt well above the photo's own texture.
-  const sT = Math.min(8, sigma * 2.5);
+  const sT = Math.min(14, sigma * 3.0);
   const Lt = I.map((pl) => gaussBlur(pl, bw, bh, sT));
   const stepT = Math.max(1, Math.round(sT * 0.75));
   const liteT = [];
@@ -814,14 +825,15 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
     for (let k = 0; k < n; k++) { const p = tgt[k], q = p + d; if (q >= 0 && q < N && ok[q]) c[p] = distLite(p, q) + distT(p, q); }
     return c;
   });
-  const sm = Math.max(2, Math.round(sigma * 1.5));
+  const sm = Math.max(4, Math.round(sigma * 3.0));
   for (const c of cost) {
     const tmp = new Float32Array(N);
     // log-domain smoothing: one invalid neighbor must not poison a pixel
     for (let i = 0; i < N; i++) c[i] = Math.log1p(c[i]);
     boxPass(c, tmp, bw, bh, bw, 1, sm); boxPass(tmp, c, bh, bw, 1, bw, sm);
   }
-  // smoothed log-cost: a ratio of e^0.6 ≈ 1.8 between two displacements → weight 1 : 0.37
+  // Smooth log-cost blending for non-coherent (smooth) surfaces so shadow
+  // gradients never form discrete contour steps; coherent patches use cohDetail.
   const temp = 0.6;
   // Bands: L (σ) ⊃ Lt (σT) ⊃ Lm ⊃ Lc, all low-passes of the filled image.
   // The output is the network's coarsest one plus every finer band, each
@@ -845,24 +857,121 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
     return Math.max(0.05, kthSmallest(gs, gs.length >> 1));
   });
   const edgeOf = (b, p) => { const r = gradAt(LB[b], p) / gMed[b]; return r <= 2.5 ? 0 : r >= 5 ? 1 : ((r - 2.5) / 2.5) ** 2 * (3 - 2 * ((r - 2.5) / 2.5)); };
-  // Detail energy around every source (box-smoothed |photo − Lt|²): a
-  // spot far busier than what's typical around the hole (a window grille
-  // next to plain brick) matches at the low-pass yet would paste its
-  // lines in as "texture" — such candidates are handicapped by how much
-  // busier they are.
+  // Detail energy around every source: only handicap extreme foreign outliers
+  // (e.g., a stark black window grille next to plain wall — 8× median), never
+  // normal textured grass/clover/foliage.
   const Eh = new Float32Array(N), tmpEh = new Float32Array(N);
   for (let i = 0; i < N; i++) { let e = 0; for (let c = 0; c < 3; c++) { const v = P[c][i] - Lt[c][i]; e += v * v; } Eh[i] = e / 3; }
   const er = Math.max(2, Math.round(sT));
   boxPass(Eh, tmpEh, bw, bh, bw, 1, er); boxPass(tmpEh, Eh, bh, bw, 1, bw, er);
   const es = new Float32Array(Math.min(srcs.length, 20000));
   for (let k = 0; k < es.length; k++) es[k] = Eh[srcs[Math.floor((k * srcs.length) / es.length)]];
-  const eMax = 2.5 * Math.max(1, kthSmallest(es, es.length >> 1));
-  const busy = (q) => (Eh[q] > eMax ? 1.5 * Math.log(Eh[q] / eMax) : 0);
-  // what a real match may cost: both patches' low-pass noise, with a wide
-  // margin — textures like water never match closely, and only a plainly
-  // wrong match (sea for sky) should lose its coarse band
-  const tolLog = Math.log1p(8 * K * 3 * (3 * lpNoise) ** 2);
-  const rgb = new Float32Array(n * 3), w = new Float32Array(D + 1), dd = new Int32Array(D + 1), c0 = new Float64Array(D + 1);
+  const eMax = 8.0 * Math.max(1, kthSmallest(es, es.length >> 1));
+  const busy = (q) => (Eh[q] > eMax ? 1.2 * Math.log(Eh[q] / eMax) : 0);
+
+  // Coherent full-resolution patch synthesis directly in full image `buf`
+  // coordinates: ONLY activates on richly textured surroundings (grass,
+  // foliage, clover, gravel) where medium-scale texture energy is high, and
+  // hard-rejects any candidate shift that touches a foreign high-contrast
+  // object (e.g., a patterned bowl next to a smooth sheet).
+  let cohDetail = null;
+  const cbw = x1 - x0 + 1, cbh = y1 - y0 + 1;
+  {
+    const LBc = LB[2];
+    // Measure both medium-scale texture energy AND coarse color uniformity of
+    // the ring around the hole: coherent full-res patch synthesis only fires
+    // when the surroundings are ONE uniform rich texture (grass, clover,
+    // foliage, gravel — ringMedTex >= 12 AND ringCoarseStd < 22), never on
+    // mixed city scenes (buildings + sky + asphalt) where a rigid shift would
+    // copy roofs onto a road.
+    const ringTex = [], ringL = [];
+    const rStep = Math.max(1, Math.floor(srcs.length / 4000));
+    for (let k = 0; k < srcs.length; k += rStep) {
+      const q = srcs[k];
+      const t = (Math.abs(P[0][q] - LBc[0][q]) + Math.abs(P[1][q] - LBc[1][q]) + Math.abs(P[2][q] - LBc[2][q])) / 3;
+      ringTex.push(t);
+      ringL.push(0.299 * LBc[0][q] + 0.587 * LBc[1][q] + 0.114 * LBc[2][q]);
+    }
+    const ringMedTex = ringTex.length > 32 ? kthSmallest(Float32Array.from(ringTex), ringTex.length >> 1) : 0;
+    let ringCoarseStd = 999;
+    if (ringL.length > 32) {
+      let mean = 0;
+      for (const v of ringL) mean += v;
+      mean /= ringL.length;
+      let v2 = 0;
+      for (const v of ringL) v2 += (v - mean) * (v - mean);
+      ringCoarseStd = Math.sqrt(v2 / ringL.length);
+    }
+    if (ringMedTex >= 12.0 && ringCoarseStd < 22.0) {
+      const inHoleBox = new Uint8Array(cbw * cbh);
+      for (let k = 0; k < n; k++) {
+        const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
+        inHoleBox[(gy - y0) * cbw + (gx - x0)] = 1;
+      }
+      const isHoleAt = (gx, gy) => gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1 && inHoleBox[(gy - y0) * cbw + (gx - x0)] === 1;
+      let bestC = Infinity, cohDx = 0, cohDy = 0, foundCoh = false;
+      const stepS = Math.max(4, Math.floor(Math.sqrt(n) / 16));
+      for (let ang = 0; ang < 16; ang++) {
+        const a = (ang / 16) * Math.PI * 2;
+        for (const mult of [1.03, 1.22]) {
+          const sdx = Math.round(Math.cos(a) * cbw * mult);
+          const sdy = Math.round(Math.sin(a) * cbh * mult);
+          if (x0 + sdx < 4 || x1 + sdx >= width - 4 || y0 + sdy < 4 || y1 + sdy >= height - 4) continue;
+          let valid = true, err = 0, texSum = 0, maxLocal = 0, cnt = 0;
+          for (let k = 0; k < n; k += stepS) {
+            const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
+            const sx = gx + sdx, sy = gy + sdy;
+            if (isHoleAt(sx, sy)) { valid = false; break; }
+            const o = (sy * width + sx) * channels;
+            // Local 8px contrast check at source to reject foreign objects
+            const oR = (sy * width + Math.min(width - 1, sx + 4)) * channels;
+            const oD = (Math.min(height - 1, sy + 4) * width + sx) * channels;
+            const loc = (Math.abs(buf[o] - buf[oR]) + Math.abs(buf[o + 1] - buf[oR + 1]) + Math.abs(buf[o + 2] - buf[oR + 2])
+              + Math.abs(buf[o] - buf[oD]) + Math.abs(buf[o + 1] - buf[oD + 1]) + Math.abs(buf[o + 2] - buf[oD + 2])) / 6;
+            if (loc > maxLocal) maxLocal = loc;
+            texSum += loc;
+            err += Math.abs(LBc[0][p] - buf[o]) + Math.abs(LBc[1][p] - buf[o + 1]) + Math.abs(LBc[2][p] - buf[o + 2]);
+            cnt++;
+          }
+          if (!valid || cnt < 12) continue;
+          // Reject shifts whose average or peak texture wildly exceeds the ring (foreign object)
+          const avgTex = texSum / cnt;
+          if (avgTex > ringMedTex * 2.2 + 8 || maxLocal > ringMedTex * 4.5 + 25) continue;
+          const sc = err / cnt + Math.abs(avgTex - ringMedTex) * 1.5 + Math.abs(sdy) * 0.035 + Math.abs(sdx) * 0.004;
+          if (sc < bestC) { bestC = sc; cohDx = sdx; cohDy = sdy; foundCoh = true; }
+        }
+      }
+      if (foundCoh) {
+        for (let k = 0; k < n; k++) {
+          const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
+          if (isHoleAt(gx + cohDx, gy + cohDy)) { foundCoh = false; break; }
+        }
+      }
+      if (foundCoh) {
+        const rawC = [0, 1, 2].map(() => new Float32Array(cbw * cbh));
+        for (let y = 0; y < cbh; y++) {
+          const sy = y0 + y + cohDy;
+          for (let x = 0; x < cbw; x++) {
+            const o = (sy * width + (x0 + x + cohDx)) * channels;
+            const idx = y * cbw + x;
+            rawC[0][idx] = buf[o]; rawC[1][idx] = buf[o + 1]; rawC[2][idx] = buf[o + 2];
+          }
+        }
+        const cohSig = Math.min(20, Math.max(10, sigma * 4));
+        cohDetail = [0, 1, 2].map((c) => {
+          const low = gaussBlur(rawC[c], cbw, cbh, cohSig);
+          const det = new Float32Array(cbw * cbh);
+          for (let i = 0; i < det.length; i++) det[i] = rawC[c][i] - low[i];
+          return det;
+        });
+      }
+    }
+  }
+  // what a real match may cost: both patches' low-pass noise, with a generous
+  // margin for rich natural textures (grass, clover, foliage, water) so
+  // textured areas aren't falsely flagged as "bad match" and left blurry
+  const tolLog = Math.log1p(36 * K * 3 * (3 * lpNoise) ** 2);
+  const rgb = new Float32Array(n * 3), usedCoh = new Uint8Array(n), w = new Float32Array(D + 1), dd = new Int32Array(D + 1), c0 = new Float64Array(D + 1);
   for (let k = 0; k < n; k++) {
     const p = tgt[k], i = hole[p];
     // candidates: the common displacements, plus this spot's own match
@@ -896,39 +1005,56 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
       for (let j = 0; j <= D; j++) if (w[j] > 1e-3) es += w[j] * edgeOf(b, p + dd[j]);
       keep[b] = Math.max(edgeOf(b, p), es, eBad);
     }
-    // The coarse bands: copied only where the photo is FLAT at that scale
-    // (a sky, a wall) — the network's drifting blotches there are replaced
-    // by the photo's evenness. Where the photo has texture that coarse
-    // (ripples, waves) the network's own is kept: copying it from
-    // different spots pixel by pixel left a patchwork of seams.
+    // Medium-scale texture (b === 2: grass blades, clover, foliage, sand):
+    // copy from the best-matching surrounding texture whenever neither the
+    // fill nor the source has a hard structural edge (`keep[2]` low) — this
+    // replaces 512² neural mush with crisp real grass/flowers!
+    // Coarser bands (b >= 3): copied only where the photo is flat (sky/wall).
     let jb = 0;
     for (let j = 1; j <= D; j++) if (w[j] > w[jb]) jb = j;
     const qb = p + dd[jb];
     const flat = new Float32Array(NB);
     for (let b = 2; b < NB; b++) {
-      // …and only where the network's own band there is faint (drift):
-      // a strong one is texture it drew on purpose (ripples)
       let m = 0, mf = 0;
       for (let c = 0; c < 3; c++) { m += Math.abs(LB[b - 1][c][qb] - LB[b][c][qb]); mf += Math.abs(LB[b - 1][c][p] - LB[b][c][p]); }
       m /= 3; mf /= 3;
-      flat[b] = (1 - keep[b]) * (m <= 1.5 ? 1 : m >= 4 ? 0 : (4 - m) / 2.5) * (mf <= 3 ? 1 : mf >= 6 ? 0 : (6 - mf) / 3);
-    }
-    for (let c = 0; c < 3; c++) {
-      let v = LB[NB - 1][c][p], h0 = 0, h1 = 0;
-      for (let j = 0; j <= D; j++) {
-        if (w[j] <= 1e-3) continue;
-        const q = p + dd[j];
-        h0 += w[j] * (P[c][q] - L[c][q]);
-        h1 += w[j] * (LB[0][c][q] - LB[1][c][q]);
+      if (b === 2) {
+        // Medium texture: only transfer coarse band when NOT on a structural edge
+        // AND source itself is smooth/matching (never copy foreign objects onto smooth surfaces)
+        flat[b] = (1 - keep[b]) * (m <= 2.5 ? 1 : m >= 6 ? 0 : (6 - m) / 3.5) * (mf <= 4 ? 1 : mf >= 8 ? 0 : (8 - mf) / 4);
+      } else {
+        flat[b] = (1 - keep[b]) * (m <= 1.5 ? 1 : m >= 4 ? 0 : (4 - m) / 2.5) * (mf <= 3 ? 1 : mf >= 6 ? 0 : (6 - mf) / 3);
       }
-      // the grain-like bands mixed variance-preserving (see above)
-      v += h0 * norm + keep[1] * (LB[0][c][p] - LB[1][c][p]) + (1 - keep[1]) * h1 * norm;
-      for (let b = 2; b < NB; b++) v += (1 - flat[b]) * (LB[b - 1][c][p] - LB[b][c][p]) + flat[b] * (LB[b - 1][c][qb] - LB[b][c][qb]);
-      rgb[i * 3 + c] = v;
+    }
+    // Prefer coherent full-res patch `cohDetail` when available and off structural
+    // edges (preserves 100% sharp grass blades, clover flowers, and natural grain
+    // without seams or multi-patch averaging); fall back to best local displacement `qb`.
+    const useCoh = !!cohDetail && keep[1] < 0.35 && keep[2] < 0.35;
+    usedCoh[k] = useCoh ? 1 : 0;
+    const cIdx = useCoh ? ((y + by0 - y0) * cbw + (x + bx0 - x0)) : 0;
+    for (let c = 0; c < 3; c++) {
+      if (useCoh) {
+        // 100% unblurred real detail from coherent surrounding patch riding on
+        // the neural fill's smooth low-frequency illumination LB[2].
+        rgb[i * 3 + c] = LB[2][c][p] + cohDetail[c][cIdx];
+      } else {
+        // Smooth variance-preserving blend across matching displacements —
+        // zero discrete contour jumps on smooth shadow gradients!
+        let v = LB[NB - 1][c][p], h0 = 0, h1 = 0;
+        for (let j = 0; j <= D; j++) {
+          if (w[j] <= 1e-3) continue;
+          const q = p + dd[j];
+          h0 += w[j] * (P[c][q] - L[c][q]);
+          h1 += w[j] * (LB[0][c][q] - LB[1][c][q]);
+        }
+        v += h0 * norm + keep[1] * (LB[0][c][p] - LB[1][c][p]) + (1 - keep[1]) * h1 * norm;
+        for (let b = 2; b < NB; b++) v += (1 - flat[b]) * (LB[b - 1][c][p] - LB[b][c][p]) + flat[b] * (LB[b - 1][c][qb] - LB[b][c][qb]);
+        rgb[i * 3 + c] = v;
+      }
     }
   }
-  // the boosts (see σ above), on the network's own bands — not on its
-  // edges, where it would only sharpen into halos
+  // the boosts (see σ above), applied to LUMINANCE ONLY so neural chromatic
+  // ringing along shadow edges is never amplified into rainbow oil-slicks
   for (const bst of boosts) {
     if (bst.lo < sigma) continue;
     const lo = bst.lo === sigma ? L : I.map((pl) => gaussBlur(pl, bw, bh, bst.lo));
@@ -936,7 +1062,36 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
     for (let k = 0; k < n; k++) {
       const p = tgt[k], i = hole[p], wgt = bst.g * (1 - edgeOf(1, p));
       if (wgt <= 0) continue;
-      for (let c = 0; c < 3; c++) rgb[i * 3 + c] += wgt * (lo[c][p] - hi[c][p]);
+      const dL = ((lo[0][p] - hi[0][p]) + (lo[1][p] - hi[1][p]) + (lo[2][p] - hi[2][p])) / 3;
+      rgb[i * 3] += wgt * dL; rgb[i * 3 + 1] += wgt * dL; rgb[i * 3 + 2] += wgt * dL;
+    }
+  }
+  // Chroma smoothness: on every pixel that did NOT use real coherent texture
+  // (`!usedCoh[k]`), smooth ONLY chroma (R-L, G-L, B-L) at σ=10 so LaMa/MI-GAN
+  // Fourier rainbow ripples ("oil-slick / benzin") along shadow edges vanish
+  // 100%, while 100% of sharp luminance folds, shadows, and film grain stay!
+  if (srcs.length >= 64) {
+    let anyNonCoh = false;
+    for (let k = 0; k < n; k++) if (!usedCoh[k]) { anyNonCoh = true; break; }
+    if (anyNonCoh) {
+      const chPlanes = [0, 1, 2].map(() => new Float32Array(N));
+      for (let i = 0; i < N; i++) {
+        const hi = hole[i];
+        const r = hi >= 0 ? rgb[hi * 3] : P[0][i];
+        const g = hi >= 0 ? rgb[hi * 3 + 1] : P[1][i];
+        const b = hi >= 0 ? rgb[hi * 3 + 2] : P[2][i];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        chPlanes[0][i] = r - lum; chPlanes[1][i] = g - lum; chPlanes[2][i] = b - lum;
+      }
+      const smCh = chPlanes.map((pl) => gaussBlur(pl, bw, bh, 12));
+      for (let k = 0; k < n; k++) {
+        if (usedCoh[k]) continue;
+        const p = tgt[k], i = hole[p] * 3;
+        const lum = 0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2];
+        rgb[i] = lum + smCh[0][p];
+        rgb[i + 1] = lum + smCh[1][p];
+        rgb[i + 2] = lum + smCh[2][p];
+      }
     }
   }
   // Tone: the network's colors drift a little at large scale (a lilac
@@ -1070,7 +1225,7 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
   const eff = Math.sqrt(holeKeys.length);
-  const pad = Math.max(REMOVE_PAD_MIN, Math.round(REMOVE_PAD_FACTOR * eff)) + PR + 2;
+  const pad = Math.min(REMOVE_PAD_MAX, Math.max(REMOVE_PAD_MIN, Math.round(REMOVE_PAD_FACTOR * eff))) + PR + 2;
   const cx0 = Math.max(0, x0 - pad), cy0 = Math.max(0, y0 - pad);
   const cx1 = Math.min(width - 1, x1 + pad), cy1 = Math.min(height - 1, y1 + pad);
   const key = `${strokeKey}|${width}x${height}|${cx0},${cy0},${cx1},${cy1}|${hashRegion(buf, width, channels, cx0, cy0, cx1, cy1)}`;
@@ -1123,13 +1278,20 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
   const tag = `${nn ? engine : "pm"}|${band}`;
   let done = isFinal ? entry.nnOut[tag] : null;
   if (isFinal && !done) {
-    // detail is missing wherever the base came through a resampling: the
-    // network's 512² grid, or PatchMatch's downsampled crop (at full scale
-    // PatchMatch copies real pixels and already has it)
-    const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 0;
-    done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, !!sigma)
-      // too little photo around to copy from: the old matched noise
-      || { rgb: nn ? addMatchedGrain(buf, width, height, channels, holeKeys, base, key) : base, alpha: null };
+    if (nn && engine === "gen") {
+      // FLUX.1 Fill already generates photorealistic texture at high res —
+      // keep its pixels intact, compute only the automatic edge fade + subtle grain.
+      const edgeOnly = textureFill(buf, width, height, channels, holeKeys, base, key, 1.5, band, false);
+      done = { rgb: addMatchedGrain(buf, width, height, channels, holeKeys, base, key), alpha: edgeOnly ? edgeOnly.alpha : null };
+    } else {
+      // detail is missing wherever the base came through a resampling: the
+      // 512² CNN grid, or PatchMatch's downsampled crop (at full scale
+      // PatchMatch copies real pixels and already has it)
+      const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 0;
+      done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, !!sigma)
+        // too little photo around to copy from: the old matched noise
+        || { rgb: nn ? addMatchedGrain(buf, width, height, channels, holeKeys, base, key) : base, alpha: null };
+    }
     entry.nnOut[tag] = done;
   }
   const final = done ? done.rgb : base, alpha = done ? done.alpha : null;
