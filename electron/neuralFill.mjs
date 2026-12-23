@@ -53,17 +53,33 @@ function loadOrt() {
   return ort;
 }
 
+function resolveUnpackedPath(p) {
+  if (!p) return p;
+  if (p.includes("app.asar") && !p.includes("app.asar.unpacked")) {
+    const unpacked = p.replace("app.asar", "app.asar.unpacked");
+    if (fs.existsSync(unpacked)) return unpacked;
+  }
+  return p;
+}
+
 async function createSessionFor(modelPath, threads) {
   loadOrt();
+  const resolved = resolveUnpackedPath(modelPath);
   if (isNativeOrt) {
-    return ort.InferenceSession.create(modelPath, {
+    // Native onnxruntime-node uses OS open() which cannot read inside Electron's
+    // virtual app.asar archive (errno 20 ENOTDIR). Prefer the unpacked file path
+    // (zero-copy), falling back to an in-memory Buffer if still inside app.asar.
+    const input = resolved.includes("app.asar") && !resolved.includes("app.asar.unpacked")
+      ? fs.readFileSync(resolved)
+      : resolved;
+    return ort.InferenceSession.create(input, {
       executionProviders: ["cpu"],
       intraOpNumThreads: threads,
       graphOptimizationLevel: "all",
     });
   }
   ort.env.wasm.numThreads = threads;
-  return ort.InferenceSession.create(fs.readFileSync(modelPath));
+  return ort.InferenceSession.create(fs.readFileSync(resolved));
 }
 
 function session() {

@@ -1342,8 +1342,8 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     base[idx * 3] = px[0]; base[idx * 3 + 1] = px[1]; base[idx * 3 + 2] = px[2];
   });
   // final = nothing better is coming for this exact input (no network
-  // result still to land) — only then may the caller cache what it drew
-  const isFinal = !engine || !!nn;
+  // result still to land — including when the network failed and fell back)
+  const isFinal = !engine || !!nn || (!!nkey && neural.failed.has(nkey));
   const tag = `${nn ? engine : "pm"}|${band}`;
   let done = isFinal ? entry.nnOut[tag] : null;
   if (isFinal && !done) {
