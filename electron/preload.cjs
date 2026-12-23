@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 contextBridge.exposeInMainWorld("meridian", {
+  platform: process.platform,
   pickFilesOrFolder: () => ipcRenderer.invoke("pick-files-or-folder"),
   importPaths: (paths) => ipcRenderer.invoke("import-paths", paths),
   watchRoots: (roots) => ipcRenderer.invoke("watch-roots", roots),
@@ -8,10 +9,10 @@ contextBridge.exposeInMainWorld("meridian", {
   loadLibrary: () => ipcRenderer.invoke("load-library"),
   saveLibrary: (items, settings) => ipcRenderer.invoke("save-library", items, settings),
   cacheEditPreview: (filePath, dataUrl) => ipcRenderer.invoke("cache-edit-preview", filePath, dataUrl),
-  exportFiles: (files) => ipcRenderer.invoke("export-files", files),
   estimatePhoto: (item, opts) => ipcRenderer.invoke("estimate-photo", item, opts),
   exportPhotos: (items, opts) => ipcRenderer.invoke("export-photos", items, opts),
   pickDir: () => ipcRenderer.invoke("pick-dir"),
+  showInFolder: (p) => ipcRenderer.invoke("show-in-folder", p),
   renderTile: (p, t) => ipcRenderer.invoke("render-tile", p, t),
   readExif: (p) => ipcRenderer.invoke("read-exif", p),
   logError: (message) => ipcRenderer.invoke("log-error", message),
@@ -22,6 +23,9 @@ contextBridge.exposeInMainWorld("meridian", {
   // disk cache for Remove fills (main.cjs) — key: string, bytes: Uint8Array
   fillCacheGet: (key, len) => ipcRenderer.invoke("fill-cache-get", key, len),
   fillCachePut: (key, bytes) => ipcRenderer.invoke("fill-cache-put", key, bytes),
+  // permanent non-evicted store for user-approved finished strokes
+  strokePatchGet: (key) => ipcRenderer.invoke("stroke-patch-get", key),
+  strokePatchPut: (key, bytes) => ipcRenderer.invoke("stroke-patch-put", key, bytes),
   // AI for Remove: opt-in mode, hardware hints, LaMa's one-time download
   aiInfo: () => ipcRenderer.invoke("ai-info"),
   aiSetMode: (mode) => ipcRenderer.invoke("ai-set-mode", mode),

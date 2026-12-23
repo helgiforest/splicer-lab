@@ -1,30 +1,42 @@
 import { memo, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import "./styles.css";
 import { isDefaultAdjust } from "../electron/colorAdjust.mjs";
-import { setNeuralEnabled, setNeuralMode } from "../electron/removeTool.mjs";
+import { setNeuralMode } from "../electron/removeTool.mjs";
 import {
   NATIVE, photoURL, thumbURL, editSrcURL,
-  uid, clamp, fmtSize, baseName, isUnder, isImageFile, deriveRoot, imgCache, loadImage,
+  uid, clamp, fmtSize, fmtPresetSub, baseName, isUnder, isImageFile, deriveRoot, imgCache, getCachedImage, loadImage,
   bakePreview, cachePreviewToDisk, filesFromDataTransfer,
-  FILMSTRIP_MIN_H, FILMSTRIP_MAX_H, SIDEBAR_MIN_W, SIDEBAR_MAX_W,
+  FILMSTRIP_MIN_H, FILMSTRIP_MAX_H, SIDEBAR_MIN_W, SIDEBAR_MAX_W, META_MIN_W, META_MAX_W,
 } from "./utils/photoUtils.js";
-import { I, Tip, Stars, RangeTrack, CtxMenu, Thumb } from "./components/ui.jsx";
-import { AI_MODES, redrawFills, drainFillJobs, drainNeuralJobs, adoptOrphan, finishOrphans } from "./editor/GLImage.jsx";
+import { I, Tip, CtxMenu, Thumb } from "./components/ui.jsx";
+import { AI_MODES, redrawFills } from "./editor/GLImage.jsx";
 import Editor from "./editor/Editor.jsx";
 import ExportDialog from "./components/ExportDialog.jsx";
 import ModelDownloadDialog from "./components/ModelDownloadDialog.jsx";
 
+const IS_MAC = NATIVE && window.meridian.platform === "darwin";
+
 /* ============================================================
    VIRTUALIZED GRID CELL (memoized for smooth 120Hz scrolling)
    ============================================================ */
+let gridHoverTimer = 0;
 const GridCell = memo(function GridCell({
   photo, idx, left, top, size, isSel, selectActive, onClick, onContext, onToggle,
 }) {
+  const warmFull = (immediate) => {
+    if (selectActive) return;
+    const url = editSrcURL(photo);
+    if (getCachedImage(url)) return;
+    clearTimeout(gridHoverTimer);
+    if (immediate) loadImage(url).catch(() => {});
+    else gridHoverTimer = setTimeout(() => { loadImage(url).catch(() => {}); }, 80);
+  };
   return (
     <div
       style={{ position: "absolute", left, top, width: size, height: size }}
       className={`cell ${isSel ? "selected" : ""} ${selectActive ? "selectmode" : ""}`}
-      title={photo.name}
+      onMouseEnter={() => warmFull(false)}
+      onPointerDown={() => warmFull(true)}
       onClick={(e) => onClick(photo, idx, e)}
       onContextMenu={(e) => onContext(photo.id, e)}
       onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
@@ -36,11 +48,31 @@ const GridCell = memo(function GridCell({
       >
         {isSel && I.check}
       </div>
-      {photo.edits && <div className="badge">Edited</div>}
+      {photo.edits && <span className="cell-edited" aria-label="Edited" />}
       {photo.rating > 0 && <div className="rbadge">{"★".repeat(photo.rating)}</div>}
     </div>
   );
 });
+
+/* Fanned mini-print cover stack for sidebar folders (Option 3) */
+function FolderStack({ previews }) {
+  if (!previews || !previews.length) return I.folder;
+  const front = previews[0].previewUrl || thumbURL(previews[0]);
+  const back = previews.length >= 2 ? (previews[1].previewUrl || thumbURL(previews[1])) : null;
+  if (!back) {
+    return (
+      <span className="side-thumb">
+        <img src={front} alt="" loading="lazy" decoding="async" />
+      </span>
+    );
+  }
+  return (
+    <span className="side-stack" aria-hidden="true">
+      <img className="st-back" src={back} alt="" loading="lazy" decoding="async" />
+      <img className="st-front" src={front} alt="" loading="lazy" decoding="async" />
+    </span>
+  );
+}
 
 /* ============================================================
    APP
@@ -49,10 +81,13 @@ export default function App() {
   const [photos, setPhotos] = useState([]);
   const [libLoaded, setLibLoaded] = useState(!NATIVE);
   const [selected, setSelected] = useState(new Set());
-  const [selectMode, setSelectMode] = useState(false);
   const [activeFolder, setActiveFolder] = useState("__all__");
-  const [thumb, setThumb] = useState(164);
-  const [sortDesc, setSortDesc] = useState(false);
+  const [thumb, setThumb] = useState(() => {
+    try {
+      const v = parseInt(localStorage.getItem("splicer.grid.thumb"), 10);
+      return Number.isFinite(v) ? clamp(v, 88, 340) : 164;
+    } catch { return 164; }
+  });
   const [editingId, setEditingId] = useState(null);
   const [exportItems, setExportItems] = useState(null);
   const [dragOver, setDragOver] = useState(false);
@@ -64,12 +99,13 @@ export default function App() {
   // LaMa downloads
   const [aiMode, setAiMode] = useState(null);
   const [aiInfo, setAiInfo] = useState(null);
-  const [lamaDl, setLamaDl] = useState(null); // { model: "max"|"gen", name: string, pct: number }
-  const [pendingModelDl, setPendingModelDl] = useState(null); // "max" | "gen" | null
+  const [lamaDl, setLamaDl] = useState(null); // { model: "max", name: string, pct: number }
+  const [pendingModelDl, setPendingModelDl] = useState(null); // "max" | null
   const [appUpdate, setAppUpdate] = useState(null); // { state: "available"|"downloading"|"ready", version, pct }
   const [presets, setPresets] = useState([]);      // export presets {id,name,format,targetMB,scale,dir}
-  const [filmstripHeight, setFilmstripHeight] = useState(FILMSTRIP_MIN_H); // persisted like theme — see the settings load/save effects below
+  const [filmstripHeight, setFilmstripHeight] = useState(78); // persisted like theme — see the settings load/save effects below
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_MIN_W);         // persisted the same way — see the settings load/save effects below
+  const [metaWidth, setMetaWidth] = useState(268);
   const [ctxMenu, setCtxMenu] = useState(null);    // {x, y, ids}
   const [folderHover, setFolderHover] = useState(null);
   const [collapsedFolders, setCollapsedFolders] = useState(() => {
@@ -92,7 +128,7 @@ export default function App() {
       const r = el.getBoundingClientRect();
       const top = clamp(r.top - 12, 52, window.innerHeight - 190);
       setFolderHover({ node, left: r.right + 10, top });
-    }, 260);
+    }, 320);
   }, []);
   const hideFolderHover = useCallback(() => {
     clearTimeout(folderHoverTimer.current);
@@ -106,7 +142,11 @@ export default function App() {
   const busyExportTimer = useRef(null);
   const loadedOnce = useRef(false);
   const photosRef = useRef([]);
+  const saveMetaRef = useRef({ presets: [], filmstripHeight: FILMSTRIP_MIN_H, sidebarWidth: SIDEBAR_MIN_W, metaWidth: 268, aiMode: null });
   useEffect(() => { photosRef.current = photos; }, [photos]);
+  useEffect(() => {
+    saveMetaRef.current = { exportPresets: presets, filmstripHeight, sidebarWidth, metaWidth, aiMode };
+  }, [presets, filmstripHeight, sidebarWidth, metaWidth, aiMode]);
 
   /* A <button> clicked with a mouse otherwise keeps DOM focus afterward —
      visually a distracting ring around whatever was last clicked (Reset,
@@ -168,9 +208,12 @@ export default function App() {
         rating: rec.rating ?? 0,
         url: photoURL(rec.path),
       })));
-      if (Array.isArray(settings?.exportPresets)) setPresets(settings.exportPresets);
+      if (Array.isArray(settings?.exportPresets)) {
+        setPresets(settings.exportPresets.filter((pr) => !(pr?.name === "Max Quality" && pr?.targetMB === 0.05)));
+      }
       if (typeof settings?.filmstripHeight === "number") setFilmstripHeight(clamp(settings.filmstripHeight, FILMSTRIP_MIN_H, FILMSTRIP_MAX_H));
       if (typeof settings?.sidebarWidth === "number") setSidebarWidth(clamp(settings.sidebarWidth, SIDEBAR_MIN_W, SIDEBAR_MAX_W));
+      if (typeof settings?.metaWidth === "number") setMetaWidth(clamp(settings.metaWidth, META_MIN_W, META_MAX_W));
       if (AI_MODES.some((m) => m.key === settings?.aiMode)) setAiMode(settings.aiMode);
       setWatchedRoots(roots || []);
       setLibLoaded(true);
@@ -184,7 +227,7 @@ export default function App() {
         (async () => {
           for (const it of needPv) {
             try {
-              const url = await bakePreview(`photo://${encodeURIComponent(it.path)}?proxy`, it.w, it.h, it.edits, 560);
+              const url = await bakePreview(editSrcURL(it), it.w, it.h, it.edits, 560, {});
               if (url) {
                 cachePreviewToDisk(it.path, url);
                 setPhotos((prev) => prev.map((x) => (x.id === it.id && !x.previewUrl ? { ...x, previewUrl: url } : x)));
@@ -196,13 +239,22 @@ export default function App() {
     })();
   }, [toast]);
 
-  /* ---- helper: records [{path,name,folder}] -> photo objects with dims ---- */
+  /* ---- helper: records [{path,name,folder,w?,h?}] -> photo objects with dims ---- */
   const loadRecords = useCallback(async (records) => {
     const base = Date.now();
     const loaded = [];
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
       const url = photoURL(r.path);
+      if (r.w > 0 && r.h > 0) {
+        loaded.push({
+          id: uid(), path: r.path, name: r.name, folder: r.folder || "",
+          url, w: r.w, h: r.h,
+          sizeBytes: r.size || 0, mtime: r.mtime || 0, rating: 0,
+          addedAt: base + i, edits: null, previewUrl: null,
+        });
+        continue;
+      }
       try {
         const img = await loadImage(url);
         loaded.push({
@@ -223,11 +275,17 @@ export default function App() {
     if (!NATIVE) return;
     const off = window.meridian.onFolderScan(async ({ root, records }) => {
       const present = new Set(records.map((r) => r.path));
-      const currentPaths = new Set(photosRef.current.map((p) => p.path));
+      const current = photosRef.current;
+      const currentPaths = new Set(current.map((p) => p.path));
       const fresh = records.filter((r) => !currentPaths.has(r.path));
       const loaded = await loadRecords(fresh);
 
-      let removed = 0;
+      const removedIds = new Set(
+        current
+          .filter((p) => p.path && isUnder(p.path, root) && !present.has(p.path))
+          .map((p) => p.id)
+      );
+      const removed = removedIds.size;
       const recByPath = new Map(records.map((r) => [r.path, r]));
       setPhotos((prev) => {
         const kept = prev
@@ -239,11 +297,18 @@ export default function App() {
             }
             return p;
           });
-        removed = prev.length - kept.length;
         const keptPaths = new Set(kept.map((p) => p.path));
         const add = loaded.filter((p) => !keptPaths.has(p.path));
         return add.length ? [...kept, ...add] : kept;
       });
+      if (removed > 0) {
+        setSelected((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const id of removedIds) if (next.delete(id)) changed = true;
+          return changed ? next : prev;
+        });
+      }
 
       if (loaded.length || removed) {
         const parts = [];
@@ -255,15 +320,28 @@ export default function App() {
     return off;
   }, [loadRecords, toast]);
 
+  const saveTimerRef = useRef(null);
   useEffect(() => {
     if (!NATIVE || !libLoaded) return;
-    const t = setTimeout(() => {
-      // previewUrl is a blob: URL scoped to this session — dead on restart
+    clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
       const serializable = photos.map(({ url, previewUrl, ...rest }) => rest);
-      window.meridian.saveLibrary(serializable, { exportPresets: presets, filmstripHeight, sidebarWidth, aiMode });
+      window.meridian.saveLibrary(serializable, { exportPresets: presets, filmstripHeight, sidebarWidth, metaWidth, aiMode });
     }, 400);
-    return () => clearTimeout(t);
-  }, [photos, libLoaded, presets, filmstripHeight, sidebarWidth, aiMode]);
+    return () => clearTimeout(saveTimerRef.current);
+  }, [photos, libLoaded, presets, filmstripHeight, sidebarWidth, metaWidth, aiMode]);
+
+  useEffect(() => {
+    if (!NATIVE) return;
+    const flush = () => {
+      if (!loadedOnce.current) return;
+      clearTimeout(saveTimerRef.current);
+      const serializable = photosRef.current.map(({ url, previewUrl, ...rest }) => rest);
+      window.meridian.saveLibrary(serializable, saveMetaRef.current);
+    };
+    window.addEventListener("beforeunload", flush);
+    return () => window.removeEventListener("beforeunload", flush);
+  }, []);
 
   /* ---- AI for Remove: mode → the fill code here and in main (export),
      then re-render the fills with the new engine ---- */
@@ -278,10 +356,8 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (!NATIVE) return;
-    const safeMode = aiMode === "gen" ? "fast" : aiMode;
-    if (aiMode === "gen") setAiMode("fast");
-    setNeuralMode(safeMode, !!aiInfo?.lamaReady, false);
-    window.meridian.aiSetMode(safeMode);
+    setNeuralMode(aiMode, !!aiInfo?.lamaReady);
+    window.meridian.aiSetMode(aiMode);
     redrawFills();
   }, [aiMode, aiInfo?.lamaReady]);
   const startModelDownload = useCallback(async (m) => {
@@ -470,8 +546,8 @@ export default function App() {
       );
     }
     if (minRating > 0) list = list.filter((p) => (p.rating || 0) >= minRating);
-    return [...list].sort((a, b) => (sortDesc ? b.addedAt - a.addedAt : a.addedAt - b.addedAt));
-  }, [photos, activeFolder, sortDesc, minRating]);
+    return [...list].sort((a, b) => a.addedAt - b.addedAt);
+  }, [photos, activeFolder, minRating]);
 
   useEffect(() => {
     if (activeFolder !== "__all__" && activeFolder !== "__edited__" &&
@@ -489,7 +565,7 @@ export default function App() {
       return n;
     });
   };
-  const clearSelection = () => { setSelected(new Set()); setSelectMode(false); };
+  const clearSelection = () => { setSelected(new Set()); };
 
   const copyAdjust = useCallback((adj) => {
     if (!adj || isDefaultAdjust(adj)) { toast("No develop edits to copy"); return; }
@@ -514,7 +590,7 @@ export default function App() {
         const baseEdits = p.edits || { theta: 0, qcx: 0, qcy: 0, cw: p.w, ch: p.h };
         const nextEdits = { ...baseEdits, adjust: cloned };
         try {
-          const url = await bakePreview(editSrcURL(p), p.w, p.h, nextEdits);
+          const url = await bakePreview(editSrcURL(p), p.w, p.h, nextEdits, 560, {});
           if (url) {
             if (p.path) cachePreviewToDisk(p.path, url);
             setPhotos((prev) => prev.map((x) => (x.id === p.id ? { ...x, previewUrl: url } : x)));
@@ -524,8 +600,8 @@ export default function App() {
     })();
   }, [copiedAdjust, toast]);
 
-  /* Library keyboard shortcuts: Esc clears selection; Cmd+Shift+C / Cmd+Shift+V
-     copy and batch-paste Develop settings across selected photos (Lightroom Grid). */
+  /* Library keyboard shortcuts: Esc clears selection;
+     Cmd+Shift+C / Cmd+Shift+V copy and batch-paste Develop settings across selected photos. */
   useEffect(() => {
     if (editingId || ctxMenu || exportItems) return;
     const onKey = (e) => {
@@ -615,8 +691,9 @@ export default function App() {
       p.folder === folderLabel || (p.folder && p.folder.startsWith(folderLabel + "/"));
     const targets = photosRef.current.filter(inFolder);
     if (!targets.length) return;
+    const isRoot = !folderLabel.includes("/");
     const unwatched = [];
-    if (NATIVE) {
+    if (NATIVE && isRoot) {
       const watched = rootForGroup(group);
       if (watched) {
         await window.meridian.unwatchRoot(watched);
@@ -666,6 +743,36 @@ export default function App() {
       .map((p) => ({ path: p.path, name: p.name, edits: p.edits })),
   []);
 
+  const removePhotosByIds = useCallback((ids) => {
+    const idSet = new Set(ids);
+    const targets = photosRef.current.filter((p) => idSet.has(p.id));
+    if (!targets.length) return;
+    setPhotos((prev) => prev.filter((p) => !idSet.has(p.id)));
+    setSelected((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of idSet) if (next.delete(id)) changed = true;
+      return changed ? next : prev;
+    });
+    toast(
+      `Removed ${targets.length} photo${targets.length > 1 ? "s" : ""}${NATIVE ? " — files stay on disk" : ""}`,
+      { label: "Undo", fn: () => undoRemoval(targets, []) }
+    );
+  }, [toast, undoRemoval]);
+
+  const resetPhotosByIds = useCallback((ids) => {
+    const idSet = new Set(ids);
+    const targets = photosRef.current.filter((p) => idSet.has(p.id) && p.edits);
+    if (!targets.length) return;
+    const prevState = targets.map((p) => ({ id: p.id, path: p.path, edits: p.edits, previewUrl: p.previewUrl }));
+    setPhotos((prev) => prev.map((p) => (idSet.has(p.id) ? { ...p, edits: null, previewUrl: null } : p)));
+    for (const p of targets) cachePreviewToDisk(p.path, null);
+    toast(
+      `Reset ${targets.length} photo${targets.length === 1 ? "" : "s"}`,
+      { label: "Undo", fn: () => undoResetSelected(prevState) }
+    );
+  }, [toast]);
+
   const runPreset = useCallback(async (preset, ids) => {
     setCtxMenu(null);
     const items = serializeItems(ids);
@@ -673,18 +780,24 @@ export default function App() {
     setBusyExport(`Exporting ${items.length}…`);
     try {
       const res = await window.meridian.exportPhotos(items, {
-        format: preset.format, targetMB: preset.targetMB, scale: preset.scale, dir: preset.dir,
-        template: preset.template || "{name}", keepExif: !!preset.keepExif,
+        format: preset.format, targetMB: preset.targetMB, scale: preset.scale,
+        longEdge: preset.longEdge || 0, quality: preset.quality || 0, suffix: preset.suffix || "",
+        dir: preset.dir, template: preset.template || "{name}", keepExif: !!preset.keepExif,
       });
       if (res.ok) {
-        flashBusy(`"${preset.name}": exported ${res.exported}${res.failed ? `, ${res.failed} failed` : ""} → ${baseName(res.dir)}`);
+        const msg = `"${preset.name}": exported ${res.exported}${res.failed ? `, ${res.failed} failed` : ""} → ${baseName(res.dir)}`;
+        flashBusy(msg);
+        const revealPath = res.filePath || res.dir;
+        if (revealPath && window.meridian.showInFolder) {
+          toast(msg, { label: "Show in Finder", fn: () => window.meridian.showInFolder(revealPath) });
+        }
       } else {
         setBusyExport(null);
       }
     } catch {
       setBusyExport(null);
     }
-  }, [serializeItems, flashBusy]);
+  }, [serializeItems, flashBusy, toast]);
 
   /* fires from ExportDialog's Export button, which closes itself immediately
      — this runs the actual native export in the background, independent of
@@ -694,17 +807,23 @@ export default function App() {
     setBusyExport(serial.length > 1 ? `Exporting ${serial.length}…` : "Exporting…");
     try {
       const res = await window.meridian.exportPhotos(serial, {
-        format: opts.format, targetMB: opts.targetMB, scale: opts.scale, dir: opts.dir || null,
-        template: opts.template, keepExif: opts.keepExif,
+        format: opts.format, targetMB: opts.targetMB, scale: opts.scale,
+        longEdge: opts.longEdge || 0, quality: opts.quality || 0, suffix: opts.suffix || "",
+        dir: opts.dir || null, template: opts.template, keepExif: opts.keepExif,
       });
       if (res.canceled) { setBusyExport(null); return; }
-      flashBusy(serial.length > 1
+      const msg = serial.length > 1
         ? `Exported ${res.exported}${res.failed ? `, ${res.failed} failed` : ""}`
-        : "Photo exported");
+        : "Photo exported";
+      flashBusy(msg);
+      const revealPath = res.filePath || res.dir;
+      if (revealPath && window.meridian.showInFolder) {
+        toast(msg, { label: "Show in Finder", fn: () => window.meridian.showInFolder(revealPath) });
+      }
     } catch {
       setBusyExport(null);
     }
-  }, [flashBusy]);
+  }, [flashBusy, toast]);
 
   const savePreset = useCallback(async (draft) => {
     const dir = draft.dir || await window.meridian.pickDir();
@@ -723,19 +842,29 @@ export default function App() {
 
   const editorSiblings = useMemo(() => {
     if (!editingPhoto) return [];
+    if (visible.some((p) => p.id === editingPhoto.id)) return visible;
     return photos
       .filter((p) => p.folder === editingPhoto.folder)
-      .sort((a, b) => (sortDesc ? b.addedAt - a.addedAt : a.addedAt - b.addedAt));
-  }, [photos, editingPhoto, sortDesc]);
+      .sort((a, b) => a.addedAt - b.addedAt);
+  }, [photos, visible, editingPhoto]);
 
-  const applyEdits = (edits, previewUrl) => {
-    setPhotos((prev) => prev.map((p) => (p.id === editingId ? { ...p, edits, previewUrl } : p)));
+  const applyEdits = (edits, previewUrl, targetId = editingId) => {
+    setPhotos((prev) => prev.map((p) => (p.id === targetId ? { ...p, edits, previewUrl } : p)));
   };
 
-  const switchEditing = (edits, previewUrl, nextId) => {
-    setPhotos((prev) => prev.map((p) => (p.id === editingId ? { ...p, edits, previewUrl } : p)));
+  /* previewUrl === undefined: the Editor is baking the new preview in the
+     background (see setPhotoPreview) — keep the old one meanwhile so the
+     switch itself never waits on a bake. */
+  const switchEditing = (prevId, edits, previewUrl, nextId) => {
+    setPhotos((prev) => prev.map((p) => (p.id === prevId
+      ? { ...p, edits, previewUrl: previewUrl === undefined ? (edits ? p.previewUrl : null) : previewUrl }
+      : p)));
     setEditingId(nextId);
   };
+
+  const setPhotoPreview = useCallback((id, previewUrl) => {
+    setPhotos((prev) => prev.map((p) => (p.id === id ? { ...p, previewUrl: p.edits ? previewUrl : null } : p)));
+  }, []);
 
   const openExportFromEditor = (liveEdits) => {
     if (!editingPhoto) return;
@@ -759,27 +888,120 @@ export default function App() {
 
   /* ---- virtualized grid: only visible cells are rendered ---- */
   const gridRef = useRef(null);
+  const galHeadRef = useRef(null);
+  const headHRef = useRef(0);
   const [scrollRow, setScrollRow] = useState(0);
   const [gridSize, setGridSize] = useState({ w: 0, h: 0 });
   const scrollRaf = useRef(false);
   const rowHRef = useRef(170);
+  const thumbFloatRef = useRef(thumb);
+  const thumbRafRef = useRef(0);
+  const zoomAnchorRef = useRef(null);
+  const colsRef = useRef(1);
+  const visibleLenRef = useRef(0);
+  const editingIdRef = useRef(null);
+  editingIdRef.current = editingId;
+  visibleLenRef.current = visible.length;
+  const gridMounted = photos.length > 0 && visible.length > 0;
+  const galTitle = activeFolder === "__all__"
+    ? "All Photos"
+    : activeFolder === "__edited__"
+      ? "Edited"
+      : activeFolder === "__imported__"
+        ? "Imported"
+        : activeFolder.split("/").pop();
+  const galEditedCount = activeFolder === "__edited__" ? 0 : visible.filter((p) => p.edits).length;
+  const galSub = [
+    `${visible.length} ${visible.length === 1 ? "photo" : "photos"}`,
+    galEditedCount > 0 ? `${galEditedCount} edited` : null,
+    minRating > 0 ? `★${minRating}+` : null,
+  ].filter(Boolean).join(" · ");
+  useLayoutEffect(() => {
+    headHRef.current = galHeadRef.current?.offsetHeight || 0;
+  }, [gridMounted, galTitle, galSub]);
   useEffect(() => {
     const el = gridRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setGridSize({ w: el.clientWidth, h: el.clientHeight }));
+    const measure = () => {
+      headHRef.current = galHeadRef.current?.offsetHeight || 0;
+      setGridSize({ w: el.clientWidth, h: el.clientHeight });
+    };
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    setGridSize({ w: el.clientWidth, h: el.clientHeight });
+    measure();
     return () => ro.disconnect();
-  }, [photos.length > 0]);
+  }, [gridMounted]);
   useEffect(() => {
     if (gridRef.current) gridRef.current.scrollTop = 0;
     setScrollRow(0);
-  }, [activeFolder, minRating, sortDesc]);
-  const GAP = 6, PADG = 18;
+  }, [activeFolder, minRating]);
+  const GAP = 16, PADG = 20;
   const cols = Math.max(1, Math.floor((gridSize.w - PADG * 2 + GAP) / (thumb + GAP)));
   const cellW = cols > 0 ? (gridSize.w - PADG * 2 - GAP * (cols - 1)) / cols : thumb;
   const rowH = cellW + GAP;
   rowHRef.current = rowH;
+  colsRef.current = cols;
+  /* Trackpad pinch (ctrlKey) and Ctrl/Cmd + mouse wheel zoom the library grid */
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el) return;
+    const onWheel = (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      if (editingIdRef.current) return;
+      const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+      if (!dy) return;
+      const isPinch = e.ctrlKey && !e.metaKey && Math.abs(dy) < 25;
+      const factor = isPinch
+        ? Math.exp(-dy * 0.012)
+        : Math.exp(-clamp(dy, -120, 120) * 0.0022);
+      const nextFloat = clamp(thumbFloatRef.current * factor, 88, 340);
+      thumbFloatRef.current = nextFloat;
+      if (el.scrollTop > 2 && !zoomAnchorRef.current) {
+        const relY = clamp(e.clientY - el.getBoundingClientRect().top, 0, el.clientHeight);
+        const docY = el.scrollTop + relY - headHRef.current;
+        const oldRowH = Math.max(1, rowHRef.current);
+        const oldCols = Math.max(1, colsRef.current);
+        const anchorRow = Math.max(0, Math.floor(docY / oldRowH));
+        const anchorIdx = Math.min(Math.max(0, visibleLenRef.current - 1), anchorRow * oldCols);
+        const fracY = clamp((docY - anchorRow * oldRowH) / oldRowH, 0, 1);
+        zoomAnchorRef.current = { idx: anchorIdx, fracY, viewY: relY };
+      }
+      if (!thumbRafRef.current) {
+        thumbRafRef.current = requestAnimationFrame(() => {
+          thumbRafRef.current = 0;
+          const rounded = Math.round(thumbFloatRef.current);
+          setThumb((prev) => {
+            if (prev === rounded) {
+              zoomAnchorRef.current = null;
+              return prev;
+            }
+            return rounded;
+          });
+          try { localStorage.setItem("splicer.grid.thumb", String(rounded)); } catch {}
+        });
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      if (thumbRafRef.current) {
+        cancelAnimationFrame(thumbRafRef.current);
+        thumbRafRef.current = 0;
+      }
+    };
+  }, [gridMounted]);
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current;
+    const el = gridRef.current;
+    if (!anchor || !el) return;
+    const newRow = Math.floor(anchor.idx / cols);
+    const targetTop = Math.max(0, headHRef.current + (newRow + anchor.fracY) * rowH - anchor.viewY);
+    el.scrollTop = targetTop;
+    const nextScrollRow = Math.max(0, Math.floor((targetTop - headHRef.current) / Math.max(1, rowH)));
+    setScrollRow((prev) => (prev === nextScrollRow ? prev : nextScrollRow));
+    zoomAnchorRef.current = null;
+  }, [thumb, cols, rowH]);
   const onGridScroll = useCallback(() => {
     if (scrollRaf.current) return;
     scrollRaf.current = true;
@@ -787,12 +1009,12 @@ export default function App() {
       scrollRaf.current = false;
       const el = gridRef.current;
       if (!el) return;
-      const next = Math.max(0, Math.floor((el.scrollTop - PADG) / Math.max(1, rowHRef.current)));
+      const next = Math.max(0, Math.floor((el.scrollTop - headHRef.current) / Math.max(1, rowHRef.current)));
       setScrollRow((prev) => (prev === next ? prev : next));
     });
   }, []);
   const totalRows = Math.ceil(visible.length / cols);
-  const totalH = Math.max(0, totalRows * rowH - GAP) + PADG * 2;
+  const totalH = Math.max(0, totalRows * rowH - GAP) + PADG;
   const visRows = Math.ceil(gridSize.h / Math.max(1, rowH));
   const startRow = Math.max(0, scrollRow - 3);
   const endRow = Math.min(totalRows, scrollRow + visRows + 4);
@@ -805,8 +1027,6 @@ export default function App() {
 
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  const selectModeRef = useRef(selectMode);
-  selectModeRef.current = selectMode;
   const selectedSizeRef = useRef(selected.size);
   selectedSizeRef.current = selected.size;
 
@@ -821,7 +1041,7 @@ export default function App() {
       anchorIdx.current = idx;
       return;
     }
-    if (selectModeRef.current || selectedSizeRef.current > 0) {
+    if (selectedSizeRef.current > 0) {
       toggleSelect(p.id);
       anchorIdx.current = idx;
     } else {
@@ -842,25 +1062,19 @@ export default function App() {
 
   return (
     <div
-      className="app"
+      className={`app ${IS_MAC ? "mac" : ""}`}
       onDragEnter={(e) => { e.preventDefault(); dragCount.current++; setDragOver(true); }}
       onDragLeave={() => { dragCount.current--; if (dragCount.current <= 0) { dragCount.current = 0; setDragOver(false); } }}
       onDragOver={(e) => e.preventDefault()}
       onDrop={onDrop}
     >
+      {IS_MAC && <div className="mac-titlebar" aria-hidden="true" />}
 
-      <div className="topbar">
-        <div className="brand"><span className="dot" /><span className="name">SPLICER LAB</span></div>
-        <Tip text="Import photos or a folder">
-          <button className="btn ghost icon" onClick={importPhotosOrFolder} aria-label="Import photos or a folder">{I.upload}</button>
-        </Tip>
-        {!NATIVE && (
-          <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPickFiles} />
-        )}
-        <div className="spacer" />
-        {busyExport && <div className="topbar-progress">{busyExport}</div>}
-        {!busyExport && appUpdate && (
-          appUpdate.state === "downloading" ? (
+      {!editingPhoto && (busyExport || appUpdate) && (
+        <div className="lib-status-float">
+          {busyExport ? (
+            <div className="topbar-progress">{busyExport}</div>
+          ) : appUpdate.state === "downloading" ? (
             <div className="upd-pill">
               <span>Updating v{appUpdate.version}… {appUpdate.pct || 0}%</span>
               <span className="dl-bar"><i style={{ width: `${Math.max(4, appUpdate.pct || 0)}%` }} /></span>
@@ -873,59 +1087,18 @@ export default function App() {
             <button className="upd-pill" onClick={() => window.meridian.downloadUpdate()}>
               Update v{appUpdate.version} ↓
             </button>
-          )
-        )}
-        {photos.length > 0 && (
-          <>
-            <Tip text={sortDesc ? "Sort: Newest first" : "Sort: Oldest first"}>
-              <button className="btn ghost icon" onClick={() => setSortDesc((s) => !s)} aria-label="Toggle sort order">
-                {I.sort}
-              </button>
-            </Tip>
-            <div className="thumbslider">
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-              <div className="thumbslider-track">
-                <RangeTrack
-                  min={96} max={280} step={1} value={thumb}
-                  onChange={(e) => setThumb(+e.target.value)}
-                  aria-label="Thumbnail size"
-                />
-              </div>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2.5"/></svg>
-            </div>
-            {selected.size > 0 ? (
-              <div className="sel-pill">
-                <span className="sel-count">{selected.size} selected</span>
-                <Tip text="Reset all edits on the selected photos">
-                  <button className="sel-ib" onClick={resetSelected} aria-label="Reset selected">{I.reset}</button>
-                </Tip>
-                <Tip text={`Export ${selected.size} selected photos`}>
-                  <button className="sel-export" onClick={() => exportSelected()} aria-label="Export selected">
-                    {I.export}Export
-                  </button>
-                </Tip>
-                <Tip text="Cancel selection">
-                  <button className="sel-ib" onClick={clearSelection} aria-label="Cancel selection">{I.close}</button>
-                </Tip>
-              </div>
-            ) : (
-              <Tip text="Select photos">
-                <button className={`btn ghost icon ${selectMode ? "active" : ""}`} onClick={() => setSelectMode((s) => !s)} aria-label="Select photos">
-                  {I.select}
-                </button>
-              </Tip>
-            )}
-          </>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <div className="body">
         <div className="sidebar" style={{ width: sidebarWidth }}>
+          <div className="sidebar-scroll">
           <button className={`side-item ${activeFolder === "__all__" ? "active" : ""}`} onClick={() => setActiveFolder("__all__")}>
             {I.photos} All Photos <span className="count">{photos.length}</span>
           </button>
           <button className={`side-item ${activeFolder === "__edited__" ? "active" : ""}`} onClick={() => setActiveFolder("__edited__")}>
-            {I.level} Edited <span className="count">{photos.filter((p) => p.edits).length}</span>
+            {I.edited} Edited <span className="count">{photos.filter((p) => p.edits).length}</span>
           </button>
           <div className="side-label">Rating</div>
           <div className="side-rating">
@@ -948,33 +1121,26 @@ export default function App() {
             )}
           </div>
           {(looseNode || folderTree.length > 0) && <div className="side-label">Folders</div>}
-          {looseNode && (() => {
-            const coverSrc = looseNode.cover ? (looseNode.cover.previewUrl || thumbURL(looseNode.cover)) : null;
-            return (
-              <button
-                key="__imported__"
-                className={`side-item side-folder ${activeFolder === "__imported__" ? "active" : ""}`}
-                style={{ paddingLeft: 4 }}
-                onClick={() => { hideFolderHover(); setActiveFolder("__imported__"); }}
-                onMouseEnter={(e) => showFolderHover(looseNode, e.currentTarget)}
-                onMouseLeave={hideFolderHover}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  hideFolderHover();
-                  setCtxMenu({ x: e.clientX, y: e.clientY, type: "folder", label: "__imported__", name: "Imported" });
-                }}
-              >
-                <span className="side-chev-spacer" aria-hidden="true" />
-                {coverSrc ? (
-                  <span className="side-thumb">
-                    <img src={coverSrc} alt="" loading="lazy" decoding="async" />
-                  </span>
-                ) : I.folder}
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Imported</span>
-                <span className="count">{looseNode.count}</span>
-              </button>
-            );
-          })()}
+          {looseNode && (
+            <button
+              key="__imported__"
+              className={`side-item side-folder ${activeFolder === "__imported__" ? "active" : ""}`}
+              style={{ paddingLeft: 6 }}
+              onClick={() => { hideFolderHover(); setActiveFolder("__imported__"); }}
+              onMouseEnter={(e) => showFolderHover(looseNode, e.currentTarget)}
+              onMouseLeave={hideFolderHover}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                hideFolderHover();
+                setCtxMenu({ x: e.clientX, y: e.clientY, type: "folder", label: "__imported__", name: "Imported" });
+              }}
+            >
+              <span className="side-chev-spacer" aria-hidden="true" />
+              <FolderStack previews={looseNode.previews} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Imported</span>
+              <span className="count">{looseNode.count}</span>
+            </button>
+          )}
           {folderTree.filter((node) => {
             if (!collapsedFolders.size) return true;
             const parts = node.label.split("/");
@@ -985,14 +1151,13 @@ export default function App() {
             }
             return true;
           }).map((node) => {
-            const { label: f, depth, name, count, cover, hasChildren } = node;
-            const coverSrc = cover ? (cover.previewUrl || thumbURL(cover)) : null;
+            const { label: f, depth, name, count, previews, hasChildren } = node;
             const isCollapsed = collapsedFolders.has(f);
             return (
               <button
                 key={f}
                 className={`side-item side-folder ${activeFolder === f ? "active" : ""}`}
-                style={{ paddingLeft: 4 + depth * 14 }}
+                style={{ paddingLeft: 6 + depth * 12 }}
                 onClick={() => { hideFolderHover(); setActiveFolder(f); }}
                 onMouseEnter={(e) => showFolderHover(node, e.currentTarget)}
                 onMouseLeave={hideFolderHover}
@@ -1014,16 +1179,29 @@ export default function App() {
                 ) : (
                   <span className="side-chev-spacer" aria-hidden="true" />
                 )}
-                {coverSrc ? (
-                  <span className="side-thumb">
-                    <img src={coverSrc} alt="" loading="lazy" decoding="async" />
-                  </span>
-                ) : I.folder}
+                <FolderStack previews={previews} />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name}</span>
                 <span className="count">{count}</span>
               </button>
             );
           })}
+          </div>
+          <div className="sidebar-foot">
+            {!NATIVE && (
+              <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPickFiles} />
+            )}
+            <button
+              type="button"
+              className={`import-drop ${dragOver ? "drag" : ""}`}
+              onClick={importPhotosOrFolder}
+            >
+              <span className="import-drop-ico">{I.import}</span>
+              <span className="import-drop-txt">
+                <strong>Import</strong>
+                <span>Drop photos or folders</span>
+              </span>
+            </button>
+          </div>
         </div>
 
         <div
@@ -1054,13 +1232,35 @@ export default function App() {
                 <>
                   <p>Drop photos or folders anywhere in this window, or use the import button. Originals on disk are never modified — every edit can be reverted.</p>
                   <div className="row">
-                    <button className="btn primary" onClick={importPhotosOrFolder}>{I.upload} Import photos or a folder</button>
+                    <button className="btn primary" onClick={importPhotosOrFolder}>{I.import} Import photos or a folder</button>
                   </div>
                 </>
               )}
             </div>
+          ) : visible.length === 0 ? (
+            <div className="empty-filter">
+              <p>No photos match the current filter.</p>
+              <div className="ef-tags">
+                {activeFolder !== "__all__" && (
+                  <span className="ef-tag">
+                    {activeFolder === "__edited__" ? "Edited" : activeFolder === "__imported__" ? "Imported" : activeFolder.split("/").pop()}
+                  </span>
+                )}
+                {minRating > 0 && <span className="ef-tag">★{minRating}+</span>}
+              </div>
+              <button
+                className="btn ghost"
+                onClick={() => { setActiveFolder("__all__"); setMinRating(0); }}
+              >
+                Reset filters
+              </button>
+            </div>
           ) : (
             <div className="gridwrap" ref={gridRef} onScroll={onGridScroll} style={{ padding: 0 }}>
+              <div className="gal-head" ref={galHeadRef}>
+                <h1 className="gal-title">{galTitle}</h1>
+                <div className="gal-sub">{galSub}</div>
+              </div>
               <div style={{ position: "relative", height: totalH }}>
                 {visible.slice(winStart, winEnd).map((p, i) => {
                   const idx = winStart + i;
@@ -1071,10 +1271,10 @@ export default function App() {
                       photo={p}
                       idx={idx}
                       left={PADG + col * (cellW + GAP)}
-                      top={PADG + row * rowH}
+                      top={row * rowH}
                       size={cellW}
                       isSel={selected.has(p.id)}
-                      selectActive={selectMode || selected.size > 0}
+                      selectActive={selected.size > 0}
                       onClick={cellClick}
                       onContext={cellContext}
                       onToggle={cellToggle}
@@ -1084,13 +1284,50 @@ export default function App() {
               </div>
             </div>
           )}
+          {selected.size > 0 && !editingPhoto && (
+            <div className="sel-dock glass" role="toolbar" aria-label="Selection actions">
+              <span className="sel-dock-count"><strong>{selected.size}</strong> selected</span>
+              <span className="sel-dock-sep" aria-hidden="true" />
+              {copiedAdjust && (
+                <button
+                  type="button"
+                  className="sel-dock-btn"
+                  onClick={() => pasteAdjustToIds([...selected])}
+                >
+                  Paste
+                </button>
+              )}
+              <button
+                type="button"
+                className="sel-dock-btn"
+                onClick={resetSelected}
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                className="sel-dock-export"
+                onClick={() => exportSelected()}
+              >
+                {I.export}
+                <span>Export</span>
+              </button>
+              <button
+                type="button"
+                className="sel-dock-x"
+                aria-label="Cancel selection"
+                onClick={clearSelection}
+              >
+                {I.close}
+              </button>
+            </div>
+          )}
           {dragOver && <div className="dropveil">Drop photos or folders to import</div>}
         </div>
       </div>
 
       {editingPhoto && (
         <Editor
-          key={editingPhoto.id}
           photo={editingPhoto}
           siblings={editorSiblings}
           suppressKeys={!!exportItems || !!pendingModelDl}
@@ -1098,16 +1335,20 @@ export default function App() {
           onClose={() => setEditingId(null)}
           onApply={applyEdits}
           onSwitch={switchEditing}
+          onPreviewReady={setPhotoPreview}
           onExport={openExportFromEditor}
           onExportSelected={exportSelected}
           selected={selected}
           onToggleSel={toggleSelect}
           onRangeSel={rangeSelect}
+          onClearSel={clearSelection}
           onContextExport={NATIVE ? openContextMenu : null}
           onRate={setRating}
           toast={toast}
           filmstripHeight={filmstripHeight}
           onFilmstripResize={setFilmstripHeight}
+          metaWidth={metaWidth}
+          onMetaResize={setMetaWidth}
           aiMode={aiMode}
           aiInfo={aiInfo}
           lamaDl={lamaDl}
@@ -1160,6 +1401,27 @@ export default function App() {
       {ctxMenu && ctxMenu.type === "export" && (
         <CtxMenu x={ctxMenu.x} y={ctxMenu.y}>
           <div className="cm-title">{ctxMenu.ids.length > 1 ? `${ctxMenu.ids.length} photos` : "Photo"}</div>
+          <div className="cm-stars">
+            {[1, 2, 3, 4, 5].map((n) => {
+              const first = photosRef.current.find((x) => x.id === ctxMenu.ids[0]);
+              const lit = first && (first.rating || 0) >= n;
+              return (
+                <button
+                  key={n}
+                  className={lit ? "lit" : ""}
+                  onClick={() => {
+                    const ids = ctxMenu.ids;
+                    const nextVal = first && first.rating === n ? 0 : n;
+                    setCtxMenu(null);
+                    setPhotos((prev) => prev.map((x) => (ids.includes(x.id) ? { ...x, rating: nextVal } : x)));
+                  }}
+                >
+                  ★
+                </button>
+              );
+            })}
+          </div>
+          <div className="cm-sep" />
           {ctxMenu.ids.length === 1 && (() => {
             const p = photosRef.current.find((x) => x.id === ctxMenu.ids[0]);
             return p?.edits?.adjust && !isDefaultAdjust(p.edits.adjust) ? (
@@ -1175,6 +1437,19 @@ export default function App() {
               </div>
             </div>
           )}
+          {ctxMenu.ids.some((id) => photosRef.current.find((x) => x.id === id)?.edits) && (
+            <div className="cm-item" onClick={() => { const ids = ctxMenu.ids; setCtxMenu(null); resetPhotosByIds(ids); }}>
+              <div className="cm-main"><span className="cm-name">Reset edits</span></div>
+            </div>
+          )}
+          {NATIVE && ctxMenu.ids.length === 1 && (() => {
+            const p = photosRef.current.find((x) => x.id === ctxMenu.ids[0]);
+            return p?.path ? (
+              <div className="cm-item" onClick={() => { setCtxMenu(null); window.meridian.showInFolder?.(p.path); }}>
+                <div className="cm-main"><span className="cm-name">Reveal in Finder</span></div>
+              </div>
+            ) : null;
+          })()}
           <div className="cm-sep" />
           <div className="cm-title">Export {ctxMenu.ids.length > 1 ? `${ctxMenu.ids.length} photos` : "photo"}</div>
           {presets.map((pr) => (
@@ -1182,7 +1457,7 @@ export default function App() {
               <div className="cm-item" onClick={() => runPreset(pr, ctxMenu.ids)}>
                 <div className="cm-main cm-inline">
                   <span className="cm-name">{pr.name}</span>
-                  <span className="cm-sub">≤{pr.targetMB} MB · {pr.format === "jpeg" ? "JPG" : "WebP"}</span>
+                  <span className="cm-sub">{fmtPresetSub(pr)}</span>
                 </div>
                 <Tip text="Delete preset">
                   <button
@@ -1212,6 +1487,16 @@ export default function App() {
           >
             <div className="cm-main"><span className="cm-name">Export with settings…</span></div>
           </div>
+          <div className="cm-sep" />
+          <div
+            className="cm-item"
+            onClick={() => { const ids = ctxMenu.ids; setCtxMenu(null); removePhotosByIds(ids); }}
+          >
+            <div className="cm-main">
+              <span className="cm-name" style={{ color: "var(--danger)" }}>Remove from library</span>
+              {NATIVE && <span className="cm-sub">files stay on disk</span>}
+            </div>
+          </div>
         </CtxMenu>
       )}
 
@@ -1231,7 +1516,6 @@ export default function App() {
               </div>
             ))}
           </div>
-          <div className="fp-foot">Right-click to remove folder</div>
         </div>
       )}
 

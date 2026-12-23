@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, protocol, net, utilityProcess } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, utilityProcess, shell } = require("electron");
 const os = require("os");
 const path = require("path");
 const fs = require("fs");
@@ -216,6 +216,40 @@ async function pruneFillCache() {
   }
 }
 
+/* Permanent non-evicted store for finished user strokes (`userData/stroke-patches`).
+   Unlike `fill-cache` (an LRU scratch cache for intermediate PatchMatch/ONNX crops),
+   finished strokes here are NEVER pruned by LRU and are keyed strictly by
+   `strokeCanonicalKey` (zero algorithm version tags), so already-edited photos
+   preserve their exact pixels forever across app restarts and future updates. */
+const zlib = require("zlib");
+const { promisify } = require("util");
+const deflateAsync = promisify(zlib.deflate);
+const inflateAsync = promisify(zlib.inflate);
+const strokePatchDir = () => path.join(app.getPath("userData"), "stroke-patches");
+const strokePatchFile = (key) => path.join(strokePatchDir(), crypto.createHash("sha1").update(String(key)).digest("hex") + ".gz");
+async function strokePatchGet(key) {
+  try {
+    const gz = await fsp.readFile(strokePatchFile(key));
+    const raw = await inflateAsync(gz);
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.length);
+  } catch {
+    return null;
+  }
+}
+async function strokePatchPut(key, bytes) {
+  try {
+    await fsp.mkdir(strokePatchDir(), { recursive: true });
+    const file = strokePatchFile(key);
+    const gz = await deflateAsync(Buffer.from(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength ?? bytes.length), { level: 3 });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fsp.writeFile(tmp, gz);
+    await fsp.rename(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /* One network fill (job: removeTool's neural job), through the disk cache. */
 async function neuralInpaintCached(job) {
   const engine = job.engine === "lama" && !lamaReady() ? "migan" : job.engine;
@@ -344,22 +378,60 @@ function setLastExportDir(dir) {
 }
 
 
+/* Cache pruning helper: keeps on-disk cache folders bounded by total bytes
+   using LRU (oldest mtime evicted first). */
+const THUMB_CACHE_MAX = 250 * 1024 * 1024;
+const PROXY_CACHE_MAX = 1500 * 1024 * 1024;
+const CONV_CACHE_MAX = 1500 * 1024 * 1024;
+const pruneInflight = new Set();
+async function pruneDirLRU(dir, maxBytes) {
+  if (pruneInflight.has(dir)) return;
+  pruneInflight.add(dir);
+  try {
+    const entries = await fsp.readdir(dir);
+    const files = [];
+    for (const name of entries) {
+      if (name.endsWith(".part") || name.endsWith(".tmp")) continue;
+      try {
+        const fp = path.join(dir, name);
+        const st = await fsp.stat(fp);
+        if (st.isFile()) files.push({ fp, size: st.size, mtime: st.mtimeMs });
+      } catch {}
+    }
+    let total = 0;
+    for (const f of files) total += f.size;
+    if (total <= maxBytes) return;
+    files.sort((a, b) => a.mtime - b.mtime);
+    for (const f of files) {
+      if (total <= maxBytes * 0.85) break;
+      await fsp.rm(f.fp, { force: true }).catch(() => {});
+      total -= f.size;
+    }
+  } catch {}
+  finally { pruneInflight.delete(dir); }
+}
+
 /* editor proxy: ~3200px working copy. The editor never touches the
    full-resolution original directly, so a 200-MP file pans and zooms
    exactly as fluidly as a 12-MP one; deep-zoom sharpness is restored
    by on-demand tiles (see render-tile). */
 const proxyInflight = new Map();
 const PROXY_LONG = 3200;
+let proxyWrites = 0;
 async function proxyFor(p) {
   const st = await fsp.stat(p);
   const key = crypto.createHash("md5").update(`px|${p}|${st.size}|${st.mtimeMs}`).digest("hex");
   await fsp.mkdir(proxyCacheDir(), { recursive: true });
   const out = path.join(proxyCacheDir(), key + ".jpg");
-  if (fs.existsSync(out)) return out;
+  if (fs.existsSync(out)) {
+    const now = new Date();
+    fsp.utimes(out, now, now).catch(() => {});
+    return out;
+  }
   if (proxyInflight.has(out)) return proxyInflight.get(out);
   const job = (async () => {
     const src = needsConvert(p) ? await convertOnce(p) : p;
-    await acquireSlot();
+    await hiPool.acquire();
     try {
       const sharp = require("sharp");
       await sharp(src, { limitInputPixels: false })
@@ -368,9 +440,10 @@ async function proxyFor(p) {
         .jpeg({ quality: 90, chromaSubsampling: "4:4:4" })
         .withMetadata()
         .toFile(out);
+      if (++proxyWrites % 25 === 0) pruneDirLRU(proxyCacheDir(), PROXY_CACHE_MAX);
       return out;
     } finally {
-      releaseSlot();
+      hiPool.release();
     }
   })().finally(() => proxyInflight.delete(out));
   proxyInflight.set(out, job);
@@ -379,18 +452,47 @@ async function proxyFor(p) {
 
 /* small on-disk thumbnails so the library grid never loads 45-MP originals */
 const thumbInflight = new Map();
+let thumbWrites = 0;
 async function thumbFor(p) {
   const st = await fsp.stat(p);
   const key = crypto.createHash("md5").update(`t|${p}|${st.size}|${st.mtimeMs}`).digest("hex");
   await fsp.mkdir(thumbCacheDir(), { recursive: true });
   const out = path.join(thumbCacheDir(), key + ".jpg");
-  if (fs.existsSync(out)) return out;
+  if (fs.existsSync(out)) {
+    const now = new Date();
+    fsp.utimes(out, now, now).catch(() => {});
+    return out;
+  }
   if (thumbInflight.has(out)) return thumbInflight.get(out);
   const job = (async () => {
+    // Fast path: try embedded EXIF thumbnail for large JPEGs/RAWs if large enough
+    // and unrotated (IFD1 thumbnails omit parent Orientation tags).
+    if (st.size > 2 * 1024 * 1024 && (NATIVE_RE.test(p) || RAW_RE.test(p))) {
+      try {
+        const exifr = require("exifr");
+        const orient = await exifr.orientation(p).catch(() => 1);
+        if (!orient || orient === 1) {
+          const eb = await exifr.thumbnail(p);
+          if (eb && eb.length > 8192) {
+            const sharp = require("sharp");
+            const meta = await sharp(eb).metadata();
+            if (meta.width >= 320 || meta.height >= 320) {
+              await sharp(eb)
+                .rotate()
+                .resize(512, 512, { fit: "inside", withoutEnlargement: true })
+                .jpeg({ quality: 80, mozjpeg: true })
+                .toFile(out);
+              if (++thumbWrites % 80 === 0) pruneDirLRU(thumbCacheDir(), THUMB_CACHE_MAX);
+              return out;
+            }
+          }
+        }
+      } catch {}
+    }
     // convertOnce has its own queue slot — resolve it first to avoid
-    // two thumb jobs holding both slots while waiting for conversion
+    // thumb jobs holding slots while waiting for conversion
     const src = needsConvert(p) ? await convertOnce(p) : p;
-    await acquireSlot();
+    await thumbPool.acquire();
     try {
       const sharp = require("sharp");
       await sharp(src, { limitInputPixels: false })
@@ -398,9 +500,10 @@ async function thumbFor(p) {
         .resize(512, 512, { fit: "inside", withoutEnlargement: true })
         .jpeg({ quality: 80, mozjpeg: true })
         .toFile(out);
+      if (++thumbWrites % 80 === 0) pruneDirLRU(thumbCacheDir(), THUMB_CACHE_MAX);
       return out;
     } finally {
-      releaseSlot();
+      thumbPool.release();
     }
   })().finally(() => thumbInflight.delete(out));
   thumbInflight.set(out, job);
@@ -452,18 +555,25 @@ function dcrawInWorker(op, filePath) {
   });
 }
 const inflight = new Map(); // path -> Promise<convertedPath>
-let convActive = 0;
-const convWaiters = [];
-const acquireSlot = () =>
-  new Promise((res) => {
-    if (convActive < 2) { convActive++; res(); }
-    else convWaiters.push(res);
-  });
-const releaseSlot = () => {
-  convActive--;
-  const next = convWaiters.shift();
-  if (next) { convActive++; next(); }
-};
+function makePool(limit) {
+  let active = 0;
+  const waiters = [];
+  return {
+    acquire: () => new Promise((res) => {
+      if (active < limit) { active++; res(); }
+      else waiters.push(res);
+    }),
+    release: () => {
+      active--;
+      const next = waiters.shift();
+      if (next) { active++; next(); }
+    },
+  };
+}
+const hiPool = makePool(2);     // proxies + deep-zoom tiles
+const thumbPool = makePool(4);  // grid thumbnails
+const convPool = makePool(2);   // heavy RAW/TIFF/HEIC conversions
+let convWrites = 0;
 
 /* generic rescue: many RAWs (incl. CR3) carry a full-size JPEG preview;
    find the largest well-formed JPEG segment in the raw bytes */
@@ -491,7 +601,7 @@ async function convertToDisplayable(p) {
   if (fs.existsSync(jpgPath)) return jpgPath;
   if (fs.existsSync(pngPath)) return pngPath;
 
-  await acquireSlot();
+  await convPool.acquire();
   try {
     const buf = await fsp.readFile(p);
 
@@ -499,6 +609,7 @@ async function convertToDisplayable(p) {
       const heicConvert = require("heic-convert");
       const out = await heicConvert({ buffer: buf, format: "JPEG", quality: 0.92 });
       await fsp.writeFile(jpgPath, Buffer.from(out));
+      if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
       return jpgPath;
     }
 
@@ -507,9 +618,11 @@ async function convertToDisplayable(p) {
       const meta = await sharp(buf, { limitInputPixels: false }).metadata();
       if (meta.hasAlpha) {
         await sharp(buf, { limitInputPixels: false }).png().withMetadata().toFile(pngPath);
+        if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
         return pngPath;
       }
       await sharp(buf, { limitInputPixels: false }).jpeg({ quality: 97, chromaSubsampling: "4:4:4" }).withMetadata().toFile(jpgPath);
+      if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
       return jpgPath;
     }
 
@@ -519,6 +632,7 @@ async function convertToDisplayable(p) {
         const thumb = await dcrawInWorker("thumb", p);
         if (thumb && thumb.length > 20 * 1024 && thumb[0] === 0xff && thumb[1] === 0xd8) {
           await fsp.writeFile(jpgPath, thumb);
+          if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
           return jpgPath;
         }
       } catch {}
@@ -532,6 +646,7 @@ async function convertToDisplayable(p) {
             .jpeg({ quality: 97, chromaSubsampling: "4:4:4" })
             .withMetadata()
             .toFile(jpgPath);
+          if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
           return jpgPath;
         }
       } catch {}
@@ -540,6 +655,7 @@ async function convertToDisplayable(p) {
       const jpeg = largestEmbeddedJpeg(buf);
       if (jpeg) {
         await fsp.writeFile(jpgPath, jpeg);
+        if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
         return jpgPath;
       }
       throw new Error("raw decode failed");
@@ -547,7 +663,7 @@ async function convertToDisplayable(p) {
 
     throw new Error("unsupported format");
   } finally {
-    releaseSlot();
+    convPool.release();
   }
 }
 
@@ -573,17 +689,18 @@ async function convertRawForExport(p) {
       await fsp.mkdir(convCacheDir(), { recursive: true });
       const tifPath = path.join(convCacheDir(), key + ".tif");
       if (fs.existsSync(tifPath)) return tifPath;
-      await acquireSlot();
+      await convPool.acquire();
       try {
         if (fs.existsSync(tifPath)) return tifPath;
         const tiff = await dcrawInWorker("tiff", p);
         if (tiff && tiff.length > 1024) {
           await fsp.writeFile(tifPath + ".part", tiff);
           await fsp.rename(tifPath + ".part", tifPath);
+          if (++convWrites % 20 === 0) pruneDirLRU(convCacheDir(), CONV_CACHE_MAX);
           return tifPath;
         }
       } finally {
-        releaseSlot();
+        convPool.release();
       }
     } catch {}
     return convertOnce(p);
@@ -601,6 +718,28 @@ protocol.registerSchemesAsPrivileged([
     privileges: { secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
   },
 ]);
+
+async function readDimsBatch(records) {
+  let sharp = null;
+  try { sharp = require("sharp"); } catch { return records; }
+  const BATCH = 16;
+  for (let i = 0; i < records.length; i += BATCH) {
+    const slice = records.slice(i, i + BATCH);
+    await Promise.all(slice.map(async (r) => {
+      if (r.w > 0 && r.h > 0) return;
+      try {
+        const meta = await sharp(r.path, { limitInputPixels: false }).metadata();
+        if (meta && meta.width > 0 && meta.height > 0) {
+          const orient = meta.orientation || 1;
+          const swapped = orient >= 5 && orient <= 8;
+          r.w = swapped ? meta.height : meta.width;
+          r.h = swapped ? meta.width : meta.height;
+        }
+      } catch {}
+    }));
+  }
+  return records;
+}
 
 async function scanDir(dir, folderLabel, out) {
   let entries;
@@ -634,6 +773,7 @@ async function rescanAndNotify(root) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const records = [];
   await scanDir(root, path.basename(root), records);
+  await readDimsBatch(records);
   mainWindow.webContents.send("folder-scan", { root, records });
 }
 
@@ -695,10 +835,14 @@ function createWindow() {
     height: 840,
     minWidth: 940,
     minHeight: 620,
-    backgroundColor: "#0B0C0F",
+    backgroundColor: "#0C0C0C",
     title: "Splicer Lab",
     icon: path.join(__dirname, "..", "build", "icon.png"),
     autoHideMenuBar: true,
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hiddenInset",
+      trafficLightPosition: { x: 16, y: 15 },
+    } : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -839,6 +983,7 @@ ipcMain.handle("import-paths", async (_e, paths) => {
       /* skip unreadable */
     }
   }
+  await readDimsBatch(records);
   return { records, roots };
 });
 
@@ -858,33 +1003,34 @@ ipcMain.handle("load-library", async () => {
     const savedRoots = Array.isArray(parsed) ? [] : parsed.watchedRoots || [];
     const alive = [];
     let missing = 0;
-    for (const it of items) {
-      if (!it || !it.path) { missing++; continue; }
-      try {
-        const st = fs.statSync(it.path);
-        it.sizeBytes = st.size;      // always refresh: the file may have
-        it.size = st.size;           // been replaced on disk since import
-        it.mtime = st.mtimeMs;
-        delete it.previewUrl;        // blob/data: URL from a past session — dead on arrival
-        if (it.edits) {
-          // if a previous session cached this photo's baked preview to disk
-          // (cache-edit-preview below), serve it immediately instead of
-          // leaving previewUrl unset — otherwise every edited photo the
-          // user hasn't reopened yet in THIS session shows its plain
-          // unedited thumbnail until they do. `v=` busts the renderer's own
-          // image cache if the cached file is later overwritten with a
-          // newer edit while pointing at this same key.
-          try {
-            const key = previewCacheKey(it.path, st);
-            const cached = path.join(previewCacheDir(), key + ".jpg");
-            const cst = fs.statSync(cached);
-            it.previewUrl = `photo://${encodeURIComponent(it.path)}?preview&k=${key}&v=${cst.mtimeMs}`;
-          } catch {}
+    const BATCH = 64;
+    for (let i = 0; i < items.length; i += BATCH) {
+      const slice = items.slice(i, i + BATCH);
+      const checked = await Promise.all(slice.map(async (it) => {
+        if (!it || !it.path) return null;
+        try {
+          const st = await fsp.stat(it.path);
+          it.sizeBytes = st.size;      // always refresh: the file may have
+          it.size = st.size;           // been replaced on disk since import
+          it.mtime = st.mtimeMs;
+          delete it.previewUrl;        // blob/data: URL from a past session — dead on arrival
+          if (it.edits) {
+            try {
+              const key = previewCacheKey(it.path, st);
+              const cached = path.join(previewCacheDir(), key + ".jpg");
+              const cst = await fsp.stat(cached);
+              it.previewUrl = `photo://${encodeURIComponent(it.path)}?preview&k=${key}&v=${cst.mtimeMs}`;
+            } catch {}
+          }
+          allowedFiles.add(it.path);
+          return it;
+        } catch {
+          return null;
         }
-        allowedFiles.add(it.path);
-        alive.push(it);
-      } catch {
-        missing++;
+      }));
+      for (const it of checked) {
+        if (it) alive.push(it);
+        else missing++;
       }
     }
     for (const root of savedRoots) watchRoot(root);
@@ -895,14 +1041,23 @@ ipcMain.handle("load-library", async () => {
   }
 });
 
-ipcMain.handle("save-library", async (_e, items, settings) => {
-  try {
-    const payload = { items, watchedRoots: [...watchers.keys()], settings: settings || {} };
-    await fsp.writeFile(libFile(), JSON.stringify(payload), "utf8");
-    return true;
-  } catch {
-    return false;
-  }
+let saveQueue = Promise.resolve(true);
+ipcMain.handle("save-library", (_e, items, settings) => {
+  const payload = JSON.stringify({ items, watchedRoots: [...watchers.keys()], settings: settings || {} });
+  const target = libFile();
+  const tmp = target + ".tmp";
+  saveQueue = saveQueue.then(async () => {
+    try {
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+      await fsp.writeFile(tmp, payload, "utf8");
+      await fsp.rename(tmp, target);
+      return true;
+    } catch {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      return false;
+    }
+  });
+  return saveQueue;
 });
 
 /* persist App.jsx's bakePreview() output (a data:image/jpeg;base64,... URL)
@@ -944,8 +1099,8 @@ const clampN = (v, a, b) => Math.min(b, Math.max(a, v));
 const needsConvert = (p) => TIFF_RE.test(p) || HEIC_RE.test(p) || RAW_RE.test(p);
 
 /* bake one photo (with its non-destructive edits) to raw RGB at the
-   requested output scale; returns { data, info } */
-async function bakeRaw(item, scalePct) {
+   requested output scale or longEdge; returns { data, info } */
+async function bakeRaw(item, scalePct, longEdge = 0) {
   const sharp = require("sharp");
   const src = RAW_RE.test(item.path)
     ? await convertRawForExport(item.path)
@@ -953,33 +1108,21 @@ async function bakeRaw(item, scalePct) {
       ? await convertOnce(item.path)
       : item.path;
   // stage 1: decode + EXIF auto-orient
-  const oriented = await sharp(src, { limitInputPixels: false })
+  let oriented = await sharp(src, { limitInputPixels: false })
     .rotate()
     .raw()
     .toBuffer({ resolveWithObject: true });
+  const origDiag = Math.hypot(oriented.info.width, oriented.info.height);
   const e = item.edits;
-  // Clone stamp, then color adjust — same full-res, EXIF-oriented,
-  // pre-rotate/crop buffer, the one frame stable regardless of whatever
-  // crop/rotate/scale choices follow, exactly mirroring how qcx/qcy/cw/ch
-  // are themselves defined relative to this same pre-rotate frame. `e.heal`
-  // is read as a fallback for photos saved before the heal->clone-stamp
-  // rename (old data under the old field name, not the removed automatic
-  // Heal tool's own `e.fill`, which is simply never read anymore — any
-  // leftover `edits.fill` on an old photo is inert dead data now).
   const stampData = e && (e.stamp || e.heal);
   if (stampData && stampData.length) {
-    // in the AI utility process (neuralWorker.cjs's bakeStamp): PatchMatch,
-    // the networks and heal at full resolution take seconds, which here
-    // would freeze every other request until the export finished
     const { data, info } = oriented;
     const out = await callNeural({
       op: "bakeStamp", data, width: info.width, height: info.height, channels: info.channels,
-      stamp: stampData, mode: aiMode, lamaReady: lamaReady(),
+      stamp: stampData, mode: aiMode, lamaReady: lamaReady(), patchDir: strokePatchDir(),
     });
     data.set(out);
   }
-  // red eye: same frame as the stamp (original-image px, EXIF-oriented,
-  // pre-rotate/crop), so stored entries apply as-is — no mapping needed
   if (e && e.redeye && e.redeye.length) {
     const { applyRedEyeToRGBBuffer } = await getRedEyeTool();
     applyRedEyeToRGBBuffer(oriented.data, oriented.info.width, oriented.info.height, oriented.info.channels, e.redeye);
@@ -995,6 +1138,7 @@ async function bakeRaw(item, scalePct) {
         .rotate(e.theta, { background: { r: 0, g: 0, b: 0 } })
         .raw()
         .toBuffer({ resolveWithObject: true });
+      oriented = null; // free unrotated buffer before cropping/resizing
     }
     const t = (e.theta * Math.PI) / 180;
     cx = base.info.width / 2 + (e.qcx * Math.cos(t) - e.qcy * Math.sin(t));
@@ -1011,16 +1155,24 @@ async function bakeRaw(item, scalePct) {
     raw: { width: base.info.width, height: base.info.height, channels: base.info.channels },
     limitInputPixels: false,
   }).extract({ left, top, width: cw, height: ch });
-  const outW = Math.max(1, Math.round(cw * (scalePct / 100)));
-  if (outW !== cw) pipe = pipe.resize(outW);
+  if (longEdge > 0) {
+    const long = Math.max(cw, ch);
+    if (long > longEdge) {
+      const k = longEdge / long;
+      const outW = Math.max(1, Math.round(cw * k));
+      pipe = pipe.resize(outW);
+    }
+  } else {
+    const outW = Math.max(1, Math.round(cw * ((scalePct || 100) / 100)));
+    if (outW !== cw) pipe = pipe.resize(outW);
+  }
   const rawObj = await pipe.raw().toBuffer({ resolveWithObject: true });
+  base = null;
+  oriented = null;
   if (e && e.adjust) {
-    // scale/origDiag: local sliders (Texture/Clarity/Dehaze, pv-2
-    // Highlights/Shadows) size their filters off the ORIGINAL image, so the
-    // export filters the same physical area the proxy preview did
     await applyAdjustParallel(rawObj.data, rawObj.info.width, rawObj.info.height, rawObj.info.channels, e.adjust, {
       scale: rawObj.info.width / cw,
-      origDiag: Math.hypot(oriented.info.width, oriented.info.height),
+      origDiag,
     });
   }
   return rawObj;
@@ -1076,7 +1228,7 @@ async function downscaleRaw(rawObj, maxPixels) {
    log-linear secant interpolation (with midpoint fallback) so typical
    exports finish in 4-5 encodes instead of 8-9 while landing on the exact
    highest quality <= targetBytes. */
-async function encodeToTarget(rawObj, format, targetBytes, meta, fast = false) {
+async function encodeToTarget(rawObj, format, targetBytes, meta, fast = false, fixedQuality = 0) {
   const enc = encoderFor(rawObj, format, meta, fast);
   const maxQ = format === "avif" ? 90 : 100;
   const cache = new Map();
@@ -1087,10 +1239,11 @@ async function encodeToTarget(rawObj, format, targetBytes, meta, fast = false) {
     return b;
   };
 
-  // No size limit specified → export at full quality
+  // No size limit specified → export at fixedQuality (or maxQ)
   if (!targetBytes || !Number.isFinite(targetBytes) || targetBytes <= 0) {
-    const top = await probe(maxQ);
-    return { buf: top, quality: maxQ, over: false, maxed: true };
+    const q = fixedQuality > 0 ? clampN(Math.round(fixedQuality), 1, maxQ) : maxQ;
+    const top = await probe(q);
+    return { buf: top, quality: q, over: false, maxed: q === maxQ };
   }
 
   let lo = 5, hi = maxQ;
@@ -1135,7 +1288,7 @@ async function encodeToTarget(rawObj, format, targetBytes, meta, fast = false) {
     const prevSpan = hi - lo;
     const b = await probe(mid);
     if (b.length <= targetBytes) {
-      best = { buf: b, quality: mid, over: false, maxed: mid === 100 };
+      best = { buf: b, quality: mid, over: false, maxed: mid === maxQ };
       lo = mid; sLo = b.length;
     } else {
       hi = mid; sHi = b.length;
@@ -1146,14 +1299,56 @@ async function encodeToTarget(rawObj, format, targetBytes, meta, fast = false) {
   return best;
 }
 
-/* small cache so the estimate dialog doesn't re-bake on every keystroke */
-const bakeCache = new Map(); // key -> Promise<rawObj>
-function bakeCached(item, scalePct) {
-  const key = `${item.path}|${JSON.stringify(item.edits)}|${scalePct}`;
-  if (bakeCache.has(key)) return bakeCache.get(key);
-  const job = bakeRaw(item, scalePct);
-  bakeCache.set(key, job);
-  if (bakeCache.size > 4) bakeCache.delete(bakeCache.keys().next().value);
+/* small byte-capped cache so the estimate dialog doesn't re-bake on every keystroke */
+const BAKE_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+const bakeCache = new Map(); // key -> { promise, bytes }
+let bakeCacheBytes = 0;
+let bakeIdleTimer = null;
+function scheduleBakeCacheClear() {
+  clearTimeout(bakeIdleTimer);
+  bakeIdleTimer = setTimeout(() => {
+    bakeCache.clear();
+    bakeCacheBytes = 0;
+  }, 60000);
+}
+function bakeCached(item, scalePct, longEdge = 0) {
+  scheduleBakeCacheClear();
+  const key = `${item.path}|${item.mtime || 0}|${JSON.stringify(item.edits)}|${scalePct || 100}|${longEdge || 0}`;
+  if (bakeCache.has(key)) {
+    const entry = bakeCache.get(key);
+    bakeCache.delete(key);
+    bakeCache.set(key, entry);
+    return entry.promise;
+  }
+  const entry = { promise: null, bytes: 0 };
+  const job = bakeRaw(item, scalePct, longEdge).then((rawObj) => {
+    const sz = rawObj?.data?.byteLength || 0;
+    if (bakeCache.get(key) === entry) {
+      entry.bytes = sz;
+      bakeCacheBytes += sz;
+      while (bakeCacheBytes > BAKE_CACHE_MAX_BYTES && bakeCache.size > 1) {
+        const oldestKey = bakeCache.keys().next().value;
+        const oldest = bakeCache.get(oldestKey);
+        bakeCache.delete(oldestKey);
+        bakeCacheBytes -= oldest?.bytes || 0;
+      }
+    }
+    return rawObj;
+  }).catch((err) => {
+    if (bakeCache.get(key) === entry) {
+      bakeCache.delete(key);
+      bakeCacheBytes -= entry.bytes;
+    }
+    throw err;
+  });
+  entry.promise = job;
+  bakeCache.set(key, entry);
+  while (bakeCache.size > 4) {
+    const oldestKey = bakeCache.keys().next().value;
+    const oldest = bakeCache.get(oldestKey);
+    bakeCache.delete(oldestKey);
+    bakeCacheBytes -= oldest?.bytes || 0;
+  }
   return job;
 }
 
@@ -1183,6 +1378,8 @@ ipcMain.handle("neural-warm", async (_e, engine) => {
 });
 ipcMain.handle("fill-cache-get", (_e, key, len) => fillCacheGet(String(key), len));
 ipcMain.handle("fill-cache-put", (_e, key, bytes) => fillCachePut(String(key), bytes));
+ipcMain.handle("stroke-patch-get", (_e, key) => strokePatchGet(String(key)));
+ipcMain.handle("stroke-patch-put", (_e, key, bytes) => strokePatchPut(String(key), bytes));
 ipcMain.handle("ai-info", () => ({
   cpus: (os.cpus() || []).length,
   memGB: os.totalmem() / 2 ** 30,
@@ -1325,8 +1522,23 @@ ipcMain.handle("install-update", async () => {
       const curApp = path.resolve(process.execPath, "..", "..", "..");
       if (!curApp.endsWith(".app")) throw new Error("Not running from an .app bundle");
       const pid = process.pid;
-      const script = `while kill -0 ${pid} 2>/dev/null; do sleep 0.2; done; rm -rf "${curApp}" && mv "${newApp}" "${curApp}" && rm -rf "${stageDir}" && open "${curApp}"`;
-      const child = spawn("/bin/sh", ["-c", script], { detached: true, stdio: "ignore" });
+      const bakApp = `${curApp}.bak`;
+      const script = [
+        'pid="$1"; cur="$2"; next="$3"; bak="$4"; stage="$5"',
+        'while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done',
+        'rm -rf "$bak"',
+        'if [ -d "$cur" ]; then mv "$cur" "$bak" || exit 1; fi',
+        'if mv "$next" "$cur"; then',
+        '  rm -rf "$bak" "$stage"',
+        '  open "$cur"',
+        'else',
+        '  if [ -d "$bak" ]; then mv "$bak" "$cur"; fi',
+        '  rm -rf "$stage"',
+        '  open "$cur"',
+        '  exit 1',
+        'fi',
+      ].join("; ");
+      const child = spawn("/bin/sh", ["-c", script, "sh", String(pid), curApp, newApp, bakApp, stageDir], { detached: true, stdio: "ignore" });
       child.unref();
       app.quit();
       return { ok: true };
@@ -1344,11 +1556,13 @@ ipcMain.handle("render-tile", async (_e, p, t) => {
   if (!isAllowedPath(p)) return null;
   const myGen = ++tileGen;
   try {
-    await acquireSlot();
+    // Resolve conversion BEFORE acquiring hiPool slot so RAW/TIFF/HEIC never self-deadlock
+    const src = needsConvert(p) ? await convertOnce(p) : p;
+    if (myGen !== tileGen) return null;
+    await hiPool.acquire();
     try {
       if (myGen !== tileGen) return null; // a newer tile request superseded this one while queued
       const sharp = require("sharp");
-      const src = needsConvert(p) ? await convertOnce(p) : p;
       const sx = Math.max(0, Math.round(t.sx));
       const sy = Math.max(0, Math.round(t.sy));
       const sw = Math.max(4, Math.round(t.sw));
@@ -1363,10 +1577,20 @@ ipcMain.handle("render-tile", async (_e, p, t) => {
         .toBuffer();
       return myGen === tileGen ? buf : null;
     } finally {
-      releaseSlot();
+      hiPool.release();
     }
   } catch {
     return null;
+  }
+});
+
+ipcMain.handle("show-in-folder", (_e, p) => {
+  if (!p) return false;
+  try {
+    shell.showItemInFolder(String(p));
+    return true;
+  } catch {
+    return false;
   }
 });
 
@@ -1426,8 +1650,8 @@ async function exifMetaFor(p) {
   }
 }
 
-/* file name from template: {name}, {date} (file date, YYYY-MM-DD) */
-function buildExportName(item, template, ext) {
+/* file name from template: {name}, {date} (file date, YYYY-MM-DD), optional suffix */
+function buildExportName(item, template, ext, suffix = "") {
   const base = item.name.replace(/\.[^.]+$/, "");
   let date = "";
   try {
@@ -1435,7 +1659,9 @@ function buildExportName(item, template, ext) {
   } catch {}
   const tpl = (template || "{name}").trim() || "{name}";
   let name = tpl.split("{name}").join(base).split("{date}").join(date);
-  if (tpl === "{name}" && item.edits) name += "-edited";
+  const cleanSuffix = String(suffix || "").replace(/[\\/:*?"<>|]/g, "-");
+  if (cleanSuffix) name += cleanSuffix;
+  else if (tpl === "{name}" && item.edits) name += "-edited";
   name = name.replace(/[\\/:*?"<>|]/g, "-");
   return `${name}.${ext}`;
 }
@@ -1456,15 +1682,16 @@ ipcMain.handle("estimate-photo", async (_e, item, opts) => {
   if (!isAllowedPath(item.path)) return { error: "not found" };
   try {
     const targetBytes = opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null;
-    const fullRaw = await bakeCached(item, opts.scale);
+    const longEdge = opts.longEdge > 0 ? Math.round(opts.longEdge) : 0;
+    const fixedQuality = opts.quality > 0 ? Math.round(opts.quality) : 0;
+    const fullRaw = await bakeCached(item, opts.scale, longEdge);
     const meta = opts.keepExif ? await exifMetaFor(item.path) : null;
-    const fullPixels = fullRaw.info.width * fullRaw.info.height;
 
     // For large images, search quality on a much smaller preview (long edge
     // capped ~1400px) downscaled in memory from fullRaw — avoids re-decoding
     // and re-baking the photo from disk a second time.
     const { raw, ratio: sizeRatio } = await downscaleRaw(fullRaw, 1400 * 1400);
-    const res = await encodeToTarget(raw, opts.format, targetBytes ? targetBytes / sizeRatio : null, meta, true);
+    const res = await encodeToTarget(raw, opts.format, targetBytes ? targetBytes / sizeRatio : null, meta, true, fixedQuality);
     const scaledSize = Math.round(res.buf.length * sizeRatio);
     return {
       size: sizeRatio > 1 ? Math.min(scaledSize, res.over ? scaledSize : Math.max(scaledSize, 1)) : res.buf.length,
@@ -1489,18 +1716,21 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
   if (!items.length) return { canceled: true };
   let dir = opts.dir || null;
   const ext = opts.format === "avif" ? "avif" : opts.format === "webp" ? "webp" : "jpg";
+  const longEdge = opts.longEdge > 0 ? Math.round(opts.longEdge) : 0;
+  const fixedQuality = opts.quality > 0 ? Math.round(opts.quality) : 0;
+  const targetBytes = opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null;
   if (!dir) {
     if (items.length === 1) {
-      const name = buildExportName(items[0], opts.template, ext);
+      const name = buildExportName(items[0], opts.template, ext, opts.suffix);
       const defaultPath = lastExportDir ? uniquePath(lastExportDir, name) : name;
       const res = await dialog.showSaveDialog({ title: "Export photo", defaultPath });
       if (res.canceled || !res.filePath) return { canceled: true };
-      const raw = await bakeCached(items[0], opts.scale);
+      const raw = await bakeCached(items[0], opts.scale, longEdge);
       const meta = opts.keepExif ? await exifMetaFor(items[0].path) : null;
-      const enc = await encodeToTarget(raw, opts.format, opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null, meta);
+      const enc = await encodeToTarget(raw, opts.format, targetBytes, meta, false, fixedQuality);
       await fsp.writeFile(res.filePath, enc.buf);
       setLastExportDir(path.dirname(res.filePath));
-      return { ok: true, dir: lastExportDir, exported: 1 };
+      return { ok: true, dir: lastExportDir, filePath: res.filePath, exported: 1 };
     }
     const res = await dialog.showOpenDialog({
       title: "Choose export folder",
@@ -1510,47 +1740,22 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
     dir = res.filePaths[0];
   }
   await fsp.mkdir(dir, { recursive: true });
-  let exported = 0, failed = 0;
+  let exported = 0, failed = 0, lastFilePath = null;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     event.sender.send("export-progress", { done: i, total: items.length, name: it.name });
     try {
-      const raw = await bakeCached(it, opts.scale);
+      const raw = await bakeCached(it, opts.scale, longEdge);
       const meta = opts.keepExif ? await exifMetaFor(it.path) : null;
-      const enc = await encodeToTarget(raw, opts.format, opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null, meta);
-      await fsp.writeFile(uniquePath(dir, buildExportName(it, opts.template, ext)), enc.buf);
+      const enc = await encodeToTarget(raw, opts.format, targetBytes, meta, false, fixedQuality);
+      const outPath = uniquePath(dir, buildExportName(it, opts.template, ext, opts.suffix));
+      await fsp.writeFile(outPath, enc.buf);
+      lastFilePath = outPath;
       exported++;
     } catch {
       failed++;
     }
   }
   event.sender.send("export-progress", { done: items.length, total: items.length });
-  return { ok: true, dir, exported, failed };
-});
-
-/* legacy path used by the browser-fallback renderer */
-
-ipcMain.handle("export-files", async (_e, files) => {
-  if (!files || !files.length) return { canceled: true };
-
-  if (files.length === 1) {
-    const res = await dialog.showSaveDialog({
-      title: "Export photo",
-      defaultPath: files[0].name,
-    });
-    if (res.canceled || !res.filePath) return { canceled: true };
-    await fsp.writeFile(res.filePath, Buffer.from(files[0].data));
-    return { ok: true, dir: path.dirname(res.filePath) };
-  }
-
-  const res = await dialog.showOpenDialog({
-    title: "Choose export folder",
-    properties: ["openDirectory", "createDirectory"],
-  });
-  if (res.canceled || !res.filePaths.length) return { canceled: true };
-  const dir = res.filePaths[0];
-  for (const f of files) {
-    await fsp.writeFile(path.join(dir, f.name), Buffer.from(f.data));
-  }
-  return { ok: true, dir };
+  return { ok: true, dir, filePath: exported === 1 ? lastFilePath : null, exported, failed };
 });

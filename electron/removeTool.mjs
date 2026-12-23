@@ -338,29 +338,27 @@ const LAMA_HOLE_FRACTION = 0.002;
 // part of a network result's cache key (memory and disk) — bump when what
 // the network is shown changes (neuralFill's LAMA_CONTEXT 0.15 → 0.6;
 // e: the letterbox margin beyond a hole at the photo's edge is hole too)
-const NET_LOOK = { lama: "|c0.6e", gen: "|fluxq4" };
+const NET_LOOK = { lama: "|c0.6e" };
 // part of a Remove stroke's cached OUTPUT key — bump when textureFill changes
 export const FILL_LOOK = "tt15";
 // mode: the user's opt-in choice — "off" (PatchMatch only), "fast" (MI-GAN
-// for every hole), "max" (LaMa for big holes once downloaded), or "gen"
-// (local FLUX.1 Fill on Apple Silicon Metal); null = never asked = off.
-const neural = { enabled: false, mode: null, lama: false, gen: false, version: 0, results: new Map(), pending: new Map(), inflight: new Set(), failed: new Set() };
+// for every hole), or "max" (LaMa for big holes once downloaded); null = off.
+const neural = { enabled: false, mode: null, lama: false, version: 0, results: new Map(), pending: new Map(), inflight: new Set(), failed: new Set() };
 const NEURAL_RESULTS_MAX = 32, NEURAL_PENDING_MAX = 16;
 
 /* Turn queuing on only where something will actually run the jobs. */
 export function setNeuralEnabled(on) { neural.enabled = !!on; }
-export function setNeuralMode(mode, lamaReady, genReady = false) { neural.mode = mode; neural.lama = !!lamaReady; neural.gen = !!genReady; neural.version++; }
+export function setNeuralMode(mode, lamaReady) { neural.mode = mode; neural.lama = !!lamaReady; neural.version++; }
 /* what a Remove stroke's final look depends on besides its pixels */
 export function neuralState(modeOverride = null) {
   const m = modeOverride ?? neural.mode;
-  return `${m}|${neural.lama}|${neural.gen}${NET_LOOK.lama}`;
+  return `${m}|${neural.lama}|${NET_LOOK.lama}`;
 }
 /* bumped whenever a network result lands (or the mode changes): a stroke
    still waiting for one may look different after it */
 export function neuralVersion() { return neural.version; }
 function engineFor(holePx, bufferPx, modeOverride = null) {
   const m = modeOverride ?? neural.mode;
-  if (m === "gen") return neural.gen ? "gen" : (neural.lama ? "lama" : "migan");
   if (m === "fast") return "migan";
   if (m === "max") return neural.lama && holePx / bufferPx > LAMA_HOLE_FRACTION ? "lama" : "migan";
   return null;
@@ -1312,6 +1310,76 @@ function makeEntry(key, w, h, pm, hole) {
   return entry;
 }
 
+/* Reject or clamp out-of-distribution GAN hallucinations (e.g. MI-GAN inventing
+   bright blue/red street figures inside a large shadow mask on neutral grey
+   asphalt). Compares the network's hole pixels against the real surrounding
+   non-hole context in opponent-chroma (R-G, B-(R+G)/2) and luminance. If a
+   meaningful cluster of the hole (>1.2% and >=24 px) has alien colors absent
+   from the surrounding photo, discard the hallucinated network output and fall
+   back to PatchMatch (`pm`), which strictly samples real photo pixels. */
+function sanitizeNeuralFill(nn, pm, hole, w, h) {
+  if (!nn || !pm) return nn;
+  const total = w * h;
+  const ctxY = [], ctxRG = [], ctxBY = [];
+  const step = Math.max(1, Math.floor(total / 16000));
+  for (let q = 0; q < total; q += step) {
+    if (hole[q]) continue;
+    const r = pm[q * 3], g = pm[q * 3 + 1], b = pm[q * 3 + 2];
+    ctxY.push(0.299 * r + 0.587 * g + 0.114 * b);
+    ctxRG.push(r - g);
+    ctxBY.push(b - 0.5 * (r + g));
+  }
+  if (ctxY.length < 40) return nn;
+  const pctRange = (arr, loP, hiP) => {
+    const a = Float32Array.from(arr).sort();
+    const n = a.length;
+    return [a[Math.min(n - 1, Math.max(0, Math.floor(n * loP)))], a[Math.min(n - 1, Math.max(0, Math.floor(n * hiP)))]];
+  };
+  const [yLo, yHi] = pctRange(ctxY, 0.01, 0.99);
+  const [rgLo, rgHi] = pctRange(ctxRG, 0.01, 0.99);
+  const [byLo, byHi] = pctRange(ctxBY, 0.01, 0.99);
+  const rgTol = Math.max(9, (rgHi - rgLo) * 0.25);
+  const byTol = Math.max(9, (byHi - byLo) * 0.25);
+  const yTol = Math.max(16, (yHi - yLo) * 0.24);
+
+  let holeCount = 0, alienChromaCount = 0;
+  for (let q = 0; q < total; q++) {
+    if (!hole[q]) continue;
+    holeCount++;
+    const r = nn[q * 3], g = nn[q * 3 + 1], b = nn[q * 3 + 2];
+    const rg = r - g, by = b - 0.5 * (r + g);
+    const exRG = Math.max(0, rgLo - rgTol - rg, rg - (rgHi + rgTol));
+    const exBY = Math.max(0, byLo - byTol - by, by - (byHi + byTol));
+    if (exRG + exBY > 7) alienChromaCount++;
+  }
+  if (!holeCount) return nn;
+  // GAN mode-collapse / semantic object hallucination: reject neural fill for PatchMatch
+  if (alienChromaCount >= 24 && alienChromaCount / holeCount > 0.012) {
+    return null;
+  }
+  if (alienChromaCount === 0) return nn;
+  // Minor isolated fringe pixels: gently pull out-of-envelope pixels back to pm
+  const clean = Uint8Array.from(nn);
+  for (let q = 0; q < total; q++) {
+    if (!hole[q]) continue;
+    const o = q * 3;
+    const r = clean[o], g = clean[o + 1], b = clean[o + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const rg = r - g, by = b - 0.5 * (r + g);
+    const exRG = Math.max(0, rgLo - rgTol - rg, rg - (rgHi + rgTol));
+    const exBY = Math.max(0, byLo - byTol - by, by - (byHi + byTol));
+    const exY = Math.max(0, yLo - yTol - y, y - (yHi + yTol));
+    const ex = exRG + exBY + exY * 0.4;
+    if (ex > 0) {
+      const t = Math.min(1, ex / 14);
+      clean[o] = Math.round(r * (1 - t) + pm[o] * t);
+      clean[o + 1] = Math.round(g * (1 - t) + pm[o + 1] * t);
+      clean[o + 2] = Math.round(b * (1 - t) + pm[o + 2] * t);
+    }
+  }
+  return clean;
+}
+
 export function removeFill(buf, width, height, channels, holeKeys, strokeKey, band = 0, modeOverride = null) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const key of holeKeys) {
@@ -1320,7 +1388,8 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
   const eff = Math.sqrt(holeKeys.length);
-  const pad = Math.min(REMOVE_PAD_MAX, Math.max(REMOVE_PAD_MIN, Math.round(REMOVE_PAD_FACTOR * eff))) + PR + 2;
+  const padCap = Math.max(REMOVE_PAD_MAX, Math.round(Math.min(width, height) * 0.35));
+  const pad = Math.min(padCap, Math.max(REMOVE_PAD_MIN, Math.round(REMOVE_PAD_FACTOR * eff))) + PR + 2;
   const cx0 = Math.max(0, x0 - pad), cy0 = Math.max(0, y0 - pad);
   const cx1 = Math.min(width - 1, x1 + pad), cy1 = Math.min(height - 1, y1 + pad);
   const key = `${strokeKey}|${width}x${height}|${cx0},${cy0},${cx1},${cy1}|${hashRegion(buf, width, channels, cx0, cy0, cx1, cy1)}`;
@@ -1352,8 +1421,8 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
 
   const engine = engineFor(holeKeys.length, width * height, modeOverride);
   const nkey = engine && `${key}|${engine}${NET_LOOK[engine] || ""}`;
-  const nn = engine ? neural.results.get(nkey) : null;
-  if (engine && !nn && neural.enabled && !neural.failed.has(nkey)) {
+  const rawNn = engine ? neural.results.get(nkey) : null;
+  if (engine && !rawNn && neural.enabled && !neural.failed.has(nkey)) {
     if (!neural.inflight.has(nkey) && !neural.pending.has(nkey)) {
       neural.pending.set(nkey, { key: nkey, w, h, rgb: entry.input, hole: entry.hole, engine });
       if (neural.pending.size > NEURAL_PENDING_MAX) neural.pending.delete(neural.pending.keys().next().value);
@@ -1366,8 +1435,9 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
       return null;
     }
   }
+  const nn = rawNn ? sanitizeNeuralFill(rawNn, entry.pm, entry.hole, w, h) : null;
 
-  // base: the network's fill if there is one, else PatchMatch's — sampled
+  // base: the sanitized network fill if valid, else PatchMatch's — sampled
   // bilinearly from the (possibly downsampled) work crop
   const src = nn || entry.pm;
   const base = new Float32Array(holeKeys.length * 3), px = new Float32Array(3);
@@ -1377,25 +1447,18 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     base[idx * 3] = px[0]; base[idx * 3 + 1] = px[1]; base[idx * 3 + 2] = px[2];
   });
   // final = nothing better is coming for this exact input (no network
-  // result still to land — including when the network failed and fell back)
-  const isFinal = !engine || !!nn || (!!nkey && neural.failed.has(nkey));
+  // result still to land — including when the network failed or was rejected)
+  const isFinal = !engine || !!rawNn || (!!nkey && neural.failed.has(nkey));
   const tag = `${nn ? engine : "pm"}|${band}`;
   let done = isFinal ? entry.nnOut[tag] : null;
   if (isFinal && !done) {
-    if (nn && engine === "gen") {
-      // FLUX.1 Fill already generates photorealistic texture at high res —
-      // keep its pixels intact, compute only the automatic edge fade + subtle grain.
-      const edgeOnly = textureFill(buf, width, height, channels, holeKeys, base, key, 1.5, band, false);
-      done = { rgb: addMatchedGrain(buf, width, height, channels, holeKeys, base, key), alpha: edgeOnly ? edgeOnly.alpha : null };
-    } else {
-      // detail is missing wherever the base came through resampling (512² CNN
-      // grid, downsampled PatchMatch) OR PatchMatch's 7×7 patch averaging on
-      // fine grain/asphalt — always run texture restoration at σ ≥ 1.5.
-      const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 1.5;
-      done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, true)
-        // too little photo around to copy from: the old matched noise
-        || { rgb: nn ? addMatchedGrain(buf, width, height, channels, holeKeys, base, key) : base, alpha: null };
-    }
+    // detail is missing wherever the base came through resampling (512² CNN
+    // grid, downsampled PatchMatch) OR PatchMatch's 7×7 patch averaging on
+    // fine grain/asphalt — always run texture restoration at σ ≥ 1.5.
+    const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 1.5;
+    done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, true)
+      // too little photo around to copy from: the old matched noise
+      || { rgb: nn ? addMatchedGrain(buf, width, height, channels, holeKeys, base, key) : base, alpha: null };
     entry.nnOut[tag] = done;
   }
   const final = done ? done.rgb : base, alpha = done ? done.alpha : null;

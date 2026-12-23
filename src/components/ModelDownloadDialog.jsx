@@ -10,14 +10,6 @@ const MODEL_META = {
     license: "Open-source · Apache-2.0 · SHA-256 verified",
     privacy: "Runs 100% locally on your computer. No internet connection is used after download — your photos never leave this device.",
   },
-  gen: {
-    title: "Download FLUX.1 Fill Model",
-    subtitle: "Local generative diffusion (Apple Silicon Metal) · ~9.5 GB",
-    purpose: "Generates photorealistic grass, foliage, textures, and complex backgrounds locally on your Mac GPU (MLX Metal) for tough object removals.",
-    source: "huggingface.co/mflux-community/flux-1-dev-fill-mflux-q4",
-    license: "Open weights · 4-bit MLX quantized",
-    privacy: "Runs 100% locally on Apple Silicon Metal. No cloud, no internet access after download — your photos never leave this Mac.",
-  },
 };
 
 function ModelDownloadDialog({ modelKey, onConfirm, onCancel }) {

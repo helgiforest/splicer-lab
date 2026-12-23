@@ -1,18 +1,18 @@
-import { memo, useRef, useEffect, useCallback, useSyncExternalStore } from "react";
+import { memo, useRef, useEffect, useLayoutEffect, useCallback, useSyncExternalStore } from "react";
 import {
   compileAdjust, needsGuides, computeGuides, DEHAZE_T_MIN, DEHAZE_OMEGA,
 } from "../../electron/colorAdjust.mjs";
 import { autoStraightenAngle } from "../../electron/autoStraighten.mjs";
 import {
   isEmptyStamp, applyStampToRGBBuffer, setStrokeCacheSink, packStrokeEntry,
-  restoreStrokeCache, stampPending,
+  areStrokesCached, restoreStrokeCache, stampPending,
 } from "../../electron/stampTool.mjs";
 import {
   setNeuralEnabled, takeNeuralJobs, putNeuralResult, setAsyncFill, takeFillJobs, putFillResult,
   fillsInProgress, inpaint,
 } from "../../electron/removeTool.mjs";
 import { isEmptyRedEye, applyRedEyeToRGBBuffer, mapRedEye } from "../../electron/redEyeTool.mjs";
-import { NATIVE, loadImage, setDrainFillJobs } from "../utils/photoUtils.js";
+import { NATIVE, getCachedImage, loadImage, setDrainFillJobs } from "../utils/photoUtils.js";
 
 /* ============================================================
    GLImage — WebGL-backed drop-in replacement for a plain <img>.
@@ -72,9 +72,10 @@ uniform float u_useHsl;
 uniform float u_hslH[8], u_hslS[8], u_hslL[8];
 uniform float u_sharpenAmt, u_sharpenMask;
 uniform float u_vigAmt, u_vigFeather;
-uniform vec4 u_vigBox;   // cx, cy, hx, hy in top-down 0..1 texture UV
+uniform vec4 u_vigBox;   // cx, cy, hx, hy in top-down 0..1 original-image UV
 uniform vec2 u_vigRot;   // cos(theta), sin(theta)
 uniform vec2 u_vigAspect; // iw/max, ih/max for isotropic rotation
+uniform vec4 u_texRect;  // sx/iw, sy/ih, sw/iw, sh/ih (full image = 0,0,1,1)
 uniform float u_showClip;
 varying vec2 v_uv;
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
@@ -198,7 +199,8 @@ vec4 finishEffects(vec3 c, vec4 gd, float lumIn, bool useGuide) {
     }
   }
   if (u_vigAmt != 0.0) {
-    vec2 p = vec2(v_uv.x, 1.0 - v_uv.y) - u_vigBox.xy;
+    vec2 imgUv = u_texRect.xy + vec2(v_uv.x, 1.0 - v_uv.y) * u_texRect.zw;
+    vec2 p = imgUv - u_vigBox.xy;
     vec2 ps = p * u_vigAspect;
     vec2 pr = vec2(u_vigRot.x * ps.x - u_vigRot.y * ps.y, u_vigRot.y * ps.x + u_vigRot.x * ps.y);
     vec2 n = pr / max(u_vigBox.zw, vec2(1e-4));
@@ -423,6 +425,10 @@ function getFillWorker() {
         if (data.straighten != null) { straightenCalls.get(data.straighten)?.(data.angle); straightenCalls.delete(data.straighten); return; }
         finishFill(data.key, data.pm, true);
       };
+      fillWorker.onerror = () => {
+        for (const resolve of straightenCalls.values()) resolve(null);
+        straightenCalls.clear();
+      };
     } catch {
       fillWorker = null; // no worker: same fill, on this thread
     }
@@ -493,13 +499,15 @@ async function autoStraightenPhoto(srcUrl, quarterTurns, focal35) {
   });
 }
 
-/* finished strokes of the on-screen composite go to the disk cache too
-   (stampTool's restoreStrokeCache brings them back on the next open) —
-   only while strokePersist is on: not for small bakes, not mid-drag */
+/* finished strokes of the on-screen composite go to the permanent stroke-patches
+   store on disk (never evicted by LRU; independent of algorithm updates) */
 let strokePersist = false;
 if (NATIVE) {
   setStrokeCacheSink((key, entry) => {
-    if (strokePersist) window.meridian.fillCachePut(`st|${key}`, packStrokeEntry(entry)).catch(() => {});
+    if (!strokePersist) return;
+    const packed = packStrokeEntry(entry);
+    if (window.meridian.strokePatchPut) window.meridian.strokePatchPut(key, packed).catch(() => {});
+    else window.meridian.fillCachePut(`st|${key}`, packed).catch(() => {});
   });
 }
 
@@ -549,11 +557,26 @@ const AI_MODES = [
   { key: "max", label: "Max", tip: "LaMa + full-res texture synthesis — best structure for big objects" },
 ];
 
-const GLImage = memo(function GLImage({ className, style, src, draggable, adjust, stamp, redeye, texRegion, origDiag, showClipping = false, vigCrop = null }) {
+function getPristineData(p) {
+  if (p.data) return p.data;
+  const c = document.createElement("canvas");
+  c.width = p.width;
+  c.height = p.height;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(p.img, 0, 0);
+  p.data = ctx.getImageData(0, 0, p.width, p.height).data;
+  return p.data;
+}
+
+const GLImage = memo(function GLImage({ className, style, src, draggable, adjust, stamp, redeye, texRegion, origDiag, showClipping = false, vigCrop = null, texRect = null, smoothLoad = false, captureRef = null }) {
+  const coldLoadStartRef = useRef(0);
+  const lastUploadRef = useRef(null);
   const canvasRef = useRef(null);
   const glRef = useRef(null);
   const texRef = useRef(null);
   const curveTexRef = useRef(null);
+  const lastCurveRef = useRef(null);
+  const compiledRef = useRef({ adjust: null, c: null });
   const rafRef = useRef(0);
   const adjustRef = useRef(adjust);
   adjustRef.current = adjust;
@@ -561,6 +584,8 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   showClipRef.current = showClipping;
   const vigCropRef = useRef(vigCrop);
   vigCropRef.current = vigCrop;
+  const texRectRef = useRef(texRect);
+  texRectRef.current = texRect;
   const stampRef = useRef(stamp);
   stampRef.current = stamp;
   const redeyeRef = useRef(redeye);
@@ -605,7 +630,8 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       if (!comp || !g) return;
       let guides = guidesCache.get(comp.guideKey);
       if (!guides) {
-        guides = computeGuides(comp.data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current });
+        const data = comp.getData();
+        guides = computeGuides(data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current, maxDim: 1024 });
         guidesCachePut(comp.guideKey, guides);
       }
       uploadGuideTexture(g, comp, guides);
@@ -619,12 +645,15 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   const draw = useCallback(() => {
     const g = glRef.current;
     const canvas = canvasRef.current;
-    if (!g || !texRef.current || !canvas) return;
+    const comp = compositeRef.current;
+    if (!g || !texRef.current || !canvas || !comp || comp.src !== srcRef.current) return;
     const { gl } = g;
-    const c = compileAdjust(adjustRef.current);
+    if (compiledRef.current.adjust !== adjustRef.current) {
+      compiledRef.current = { adjust: adjustRef.current, c: compileAdjust(adjustRef.current) };
+    }
+    const c = compiledRef.current.c;
     // guides: usable if they belong to this image (possibly one composite
     // behind — see GUIDE_RECOMPUTE_DELAY); (re)computed on demand
-    const comp = compositeRef.current;
     let gr = guideRef.current;
     const wantGuides = needsGuides(c);
     let useGuide = wantGuides && gr && comp && gr.src === comp.src;
@@ -634,7 +663,8 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       // cache (0 ms) or compute once synchronously before drawing the first frame.
       let guides = guidesCache.get(comp.guideKey);
       if (!guides) {
-        guides = computeGuides(comp.data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current });
+        const data = comp.getData();
+        guides = computeGuides(data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current, maxDim: 1024 });
         guidesCachePut(comp.guideKey, guides);
       }
       uploadGuideTexture(g, comp, guides);
@@ -681,10 +711,15 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     if (c.useCurve && c.curveLut && curveTexRef.current) {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, curveTexRef.current);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, c.curveLut);
+      const curCurve = adjustRef.current?.curve;
+      if (lastCurveRef.current !== curCurve) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, c.curveLut);
+        lastCurveRef.current = curCurve;
+      }
       gl.uniform1i(g.uCurve, 2);
       gl.activeTexture(gl.TEXTURE0);
     } else if (curveTexRef.current) {
+      lastCurveRef.current = null;
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, curveTexRef.current);
       gl.uniform1i(g.uCurve, 2);
@@ -711,9 +746,29 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       gl.uniform2f(g.uVigRot, 1, 0);
       gl.uniform2f(g.uVigAspect, 1, 1);
     }
+    const tr = texRectRef.current;
+    if (tr) gl.uniform4f(g.uTexRect, tr[0], tr[1], tr[2], tr[3]);
+    else gl.uniform4f(g.uTexRect, 0, 0, 1, 1);
     gl.uniform1f(g.uShowClip, showClipRef.current ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  }, [scheduleGuides]);
+    if (smoothLoad) {
+      if (coldLoadStartRef.current > 0) {
+        const elapsed = performance.now() - coldLoadStartRef.current;
+        coldLoadStartRef.current = 0;
+        if (elapsed >= 28) {
+          void canvas.offsetWidth;
+          canvas.style.transition = "opacity 170ms cubic-bezier(.22, 1, .36, 1)";
+          canvas.style.opacity = "1";
+        } else {
+          canvas.style.transition = "none";
+          canvas.style.opacity = "1";
+        }
+      } else if (canvas.style.opacity === "0") {
+        canvas.style.transition = "none";
+        canvas.style.opacity = "1";
+      }
+    }
+  }, [scheduleGuides, smoothLoad]);
 
   const scheduleDraw = useCallback(() => {
     if (rafRef.current) return;
@@ -724,8 +779,65 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   }, [draw]);
   redrawRef.current = scheduleDraw;
 
-  /* mount-once: WebGL context + program + fullscreen-quad + texture object */
-  useEffect(() => {
+  /* Fast ~2ms GPU thumbnail capture straight from the already-rendered WebGL
+     canvas — avoids running main-thread CPU PatchMatch/colorAdjust in bakePreview
+     when saving previews or switching photos in the filmstrip. */
+  const capturePreview = useCallback((targetSrc, origW, origH, edits, maxDim = 560) => {
+    const g = glRef.current;
+    const canvas = canvasRef.current;
+    const comp = compositeRef.current;
+    if (!g || !canvas || !comp || comp.src !== targetSrc || !canvas.width || !canvas.height) return null;
+    if (unfinishedRef.current && unfinishedRef.current.src === targetSrc) return null;
+    const prevAdj = adjustRef.current;
+    const prevClip = showClipRef.current;
+    const wantAdj = edits?.adjust || null;
+    const needTempDraw = prevClip || prevAdj !== wantAdj;
+    if (needTempDraw) {
+      adjustRef.current = wantAdj;
+      showClipRef.current = false;
+    }
+    draw();
+    let dataUrl = null;
+    try {
+      const s0 = canvas.width / origW;
+      const e = edits || { theta: 0, qcx: 0, qcy: 0, cw: origW, ch: origH };
+      let outW = e.cw * s0, outH = e.ch * s0;
+      const cap = maxDim / Math.max(outW, outH);
+      if (cap < 1) { outW *= cap; outH *= cap; }
+      outW = Math.max(1, Math.round(outW));
+      outH = Math.max(1, Math.round(outH));
+      const s = outW / e.cw;
+      const out = document.createElement("canvas");
+      out.width = outW; out.height = outH;
+      const ctx = out.getContext("2d");
+      ctx.imageSmoothingQuality = "high";
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.translate(outW / 2, outH / 2);
+      ctx.scale(s / s0, s / s0);
+      ctx.rotate(((e.theta || 0) * Math.PI) / 180);
+      ctx.translate(-(e.qcx || 0) * s0, -(e.qcy || 0) * s0);
+      ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+      dataUrl = out.toDataURL("image/jpeg", 0.82);
+    } catch {}
+    if (needTempDraw) {
+      adjustRef.current = prevAdj;
+      showClipRef.current = prevClip;
+      draw();
+    }
+    return dataUrl;
+  }, [draw]);
+
+  if (captureRef) {
+    captureRef.current = {
+      capturePreview,
+      isPending: (targetSrc) => !!(unfinishedRef.current && (!targetSrc || unfinishedRef.current.src === targetSrc)),
+    };
+  }
+
+  /* mount-once: WebGL context + program + fullscreen-quad + texture object
+     (useLayoutEffect so glRef is live before the synchronous src upload below) */
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     const gl = canvas.getContext("webgl", { premultipliedAlpha: false });
     if (!gl) return;
@@ -803,6 +915,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       uVigBox: gl.getUniformLocation(prog, "u_vigBox"),
       uVigRot: gl.getUniformLocation(prog, "u_vigRot"),
       uVigAspect: gl.getUniformLocation(prog, "u_vigAspect"),
+      uTexRect: gl.getUniformLocation(prog, "u_texRect"),
       uShowClip: gl.getUniformLocation(prog, "u_showClip"),
       uPv: gl.getUniformLocation(prog, "u_pv"),
       uVibrance: gl.getUniformLocation(prog, "u_vibrance"),
@@ -887,23 +1000,30 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     const texStamp = mapStampToTexSpace(stampRef.current, texRegionRef.current, p.width);
     const texRedEye = mapRedEyeToTexSpace(redeyeRef.current, texRegionRef.current, p.width);
     // same order as every bake path: stamp/heal → red eye → (color, in the shader)
-    // first composite of a newly decoded image: bring its finished strokes
-    // back from disk first (a few ms each), so opening an edited photo
-    // replays them instead of recomputing every one; the photo shows once
-    // that's done
-    if (texStamp.length && NATIVE && restoredRef.current?.src !== p.src) {
-      const r = restoredRef.current = { src: p.src, done: false };
-      restoreStrokeCache(new Uint8ClampedArray(p.data), p.width, p.height, 4, texStamp,
-        (key) => window.meridian.fillCacheGet(`st|${key}`, 0).catch(() => null))
-        .catch(() => {})
-        .then(() => { r.done = true; scheduleUpload(); });
-      return;
+    // first composite of a newly decoded image (or if evicted from RAM LRU):
+    // bring its finished strokes back from permanent disk storage first (~3 ms),
+    // so opening an already-edited photo NEVER recomputes its fills.
+    if (texStamp.length && NATIVE) {
+      const allWarm = areStrokesCached(p.width, p.height, texStamp);
+      const restoreSig = `${p.src}|${texStamp.length}`;
+      if (!allWarm && restoredRef.current?.sig !== restoreSig) {
+        const r = restoredRef.current = { sig: restoreSig, done: false };
+        restoreStrokeCache(p.width, p.height, texStamp, (key) => {
+          if (window.meridian.strokePatchGet) {
+            return window.meridian.strokePatchGet(key).catch(() => null);
+          }
+          return window.meridian.fillCacheGet(`st|${key}`, 0).catch(() => null);
+        })
+          .catch(() => {})
+          .then(() => { r.done = true; scheduleUpload(); });
+        return;
+      }
+      if (restoredRef.current?.sig === restoreSig && !restoredRef.current.done) return;
     }
-    // still restoring: a composite now would recompute what's being loaded
-    if (restoredRef.current?.src === p.src && !restoredRef.current.done) return;
-    let pixels = p.data;
+    let pixels = null;
     if (texStamp.length || texRedEye.length) {
-      pixels = new Uint8ClampedArray(p.data);
+      const pristine = getPristineData(p);
+      pixels = new Uint8ClampedArray(pristine);
       if (texStamp.length) {
         // background fills and neural jobs only for THIS on-screen composite
         // (not for the histogram's or thumbnails' own small bakes) — see
@@ -913,7 +1033,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
         strokePersist = true;
         applyStampToRGBBuffer(pixels, p.width, p.height, 4, texStamp);
         const pending = stampPending();
-        unfinishedRef.current = pending ? { src: p.src, data: p.data, width: p.width, height: p.height, stamp: texStamp } : null;
+        unfinishedRef.current = pending ? { src: p.src, data: pristine, width: p.width, height: p.height, stamp: texStamp } : null;
         if (pending) activePendingViews.add(viewTokenRef.current);
         else activePendingViews.delete(viewTokenRef.current);
         strokePersist = false;
@@ -938,17 +1058,26 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     // what the guide planes get computed from (see scheduleGuides); version
     // bumps on every upload so draw() knows the current guides are stale
     const tr = texRegionRef.current;
-    const stampSig = texStamp.length ? `${texStamp.length}:${texStamp.reduce((a, s) => a + s.points.length, 0)}:${unfinishedRef.current ? "p" : "d"}` : "0";
+    const stampSig = texStamp.length
+      ? `${texStamp.map((s) => `${s.mode || "c"}:${s.aiMode || ""}:${Math.round(s.radius)}:${Math.round(s.dx)},${Math.round(s.dy)}:${s.points.length}:${Math.round(s.points[0]?.x || 0)},${Math.round(s.points[0]?.y || 0)}`).join(";")}:${unfinishedRef.current ? "p" : "d"}`
+      : "0";
+    const eyeSig = texRedEye.length
+      ? texRedEye.map((e) => `${Math.round(e.x)},${Math.round(e.y)}:${Math.round((e.size || 1) * 100)}:${Math.round((e.darken || 0) * 100)}`).join(";")
+      : "0";
     compositeRef.current = {
       src: p.src,
       version: (compositeRef.current ? compositeRef.current.version : 0) + 1,
-      guideKey: `${p.src}|${p.width}x${p.height}|${stampSig}`,
-      data: pixels, width: p.width, height: p.height,
+      guideKey: `${p.src}|${p.width}x${p.height}|${stampSig}|${eyeSig}`,
+      data: pixels,
+      getData: () => pixels || getPristineData(p),
+      width: p.width, height: p.height,
       scale: tr && tr.sw ? p.width / tr.sw : 1,
     };
-    scheduleDraw();
+    lastUploadRef.current = { src: p.src, stamp: stampRef.current, redeye: redeyeRef.current, texRegion: texRegionRef.current };
+    if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0; }
+    draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scheduleDraw]);
+  }, [draw]);
 
   /* Coalesced via requestAnimationFrame, same idea as scheduleDraw — a fast
      drag can emit a new dab well under 16ms apart, and recompositing (a
@@ -973,20 +1102,56 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     return () => { fillRedraws.delete(scheduleUpload); };
   }, [scheduleUpload]);
 
-  /* Decode `src` into a pristine pixel buffer once per unique URL. */
-  useEffect(() => {
+  /* Swap `src` synchronously before paint when already decoded in imgReady
+     (0ms instant cut, zero black frame); when cold-loading from disk, hide
+     stale pixels immediately and fade the finished WebGL frame in smoothly. */
+  useLayoutEffect(() => {
     let alive = true;
     if (!src) return undefined;
     const token = ++uploadTokenRef.current;
-    loadImage(src).then((img) => {
-      if (!alive || token !== uploadTokenRef.current) return;
-      const c = document.createElement("canvas");
-      c.width = img.naturalWidth; c.height = img.naturalHeight;
-      const ctx = c.getContext("2d");
-      ctx.drawImage(img, 0, 0);
-      pristineRef.current = { src, width: c.width, height: c.height, data: ctx.getImageData(0, 0, c.width, c.height).data, img };
-      scheduleUpload();
-    }).catch(() => {});
+    if (uploadRafRef.current) {
+      cancelAnimationFrame(uploadRafRef.current);
+      uploadRafRef.current = 0;
+    }
+    const canvas = canvasRef.current;
+    const cached = getCachedImage(src);
+    let canSyncSwap = !!cached;
+    if (canSyncSwap && stampRef.current?.length && NATIVE) {
+      const texStamp = mapStampToTexSpace(stampRef.current, texRegionRef.current, cached.naturalWidth);
+      if (texStamp.length && !areStrokesCached(cached.naturalWidth, cached.naturalHeight, texStamp)) {
+        canSyncSwap = false;
+      }
+    }
+    if (canSyncSwap) {
+      coldLoadStartRef.current = 0;
+      if (smoothLoad && canvas) {
+        canvas.style.transition = "none";
+        canvas.style.opacity = "1";
+      }
+      if (pristineRef.current?.src !== src) {
+        pristineRef.current = { src, width: cached.naturalWidth, height: cached.naturalHeight, data: null, img: cached };
+      }
+      uploadTexture();
+    } else {
+      if (smoothLoad) {
+        coldLoadStartRef.current = performance.now();
+        if (canvas) {
+          canvas.style.transition = "none";
+          canvas.style.opacity = "0";
+        }
+      }
+      if (pristineRef.current?.src === src) {
+        uploadTexture();
+      } else {
+        loadImage(src).then((img) => {
+          if (!alive || token !== uploadTokenRef.current) return;
+          // Lazy 2D canvas readback: only materialize pixel bytes when stamps,
+          // red-eye, or guide-based sliders actually need CPU access.
+          pristineRef.current = { src, width: img.naturalWidth, height: img.naturalHeight, data: null, img };
+          uploadTexture();
+        }).catch(() => {});
+      }
+    }
     return () => {
       alive = false;
       // leaving this image (another photo, or the editor closing) with
@@ -995,14 +1160,18 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       unfinishedRef.current = null;
       if (o && o.src === src) adoptOrphan(o);
     };
-  }, [src, scheduleUpload]);
+  }, [src, smoothLoad, uploadTexture]);
 
   /* Recomposite + reupload whenever the committed stamp strokes, red eye
      or texRegion change (never per pointermove of a stroke being drawn) */
-  useEffect(() => { scheduleUpload(); }, [stamp, redeye, texRegion, scheduleUpload]);
+  useEffect(() => {
+    const lu = lastUploadRef.current;
+    if (lu && lu.src === srcRef.current && lu.stamp === stamp && lu.redeye === redeye && lu.texRegion === texRegion) return;
+    scheduleUpload();
+  }, [stamp, redeye, texRegion, scheduleUpload]);
 
   /* redraw (GPU-cheap: uniform update + one quad) on every adjust/clipping/crop change */
-  useEffect(() => { scheduleDraw(); }, [adjust, showClipping, vigCrop, scheduleDraw]);
+  useEffect(() => { scheduleDraw(); }, [adjust, showClipping, vigCrop, texRect, scheduleDraw]);
 
   useEffect(() => () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);

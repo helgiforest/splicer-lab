@@ -2,24 +2,40 @@ import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } fr
 import {
   defaultAdjust, normalizeAdjust, isDefaultAdjust, neutralizeWhiteBalance,
 } from "../../electron/colorAdjust.mjs";
-import { isEmptyStamp, normalizeStamp, findHealSource } from "../../electron/stampTool.mjs";
-import { isEmptyRedEye, normalizeRedEye, REDEYE_DEFAULT_SIZE, REDEYE_DEFAULT_DARKEN } from "../../electron/redEyeTool.mjs";
+import { normalizeStamp } from "../../electron/stampTool.mjs";
+import { normalizeRedEye, REDEYE_DEFAULT_SIZE, REDEYE_DEFAULT_DARKEN } from "../../electron/redEyeTool.mjs";
 import { fillsInProgress } from "../../electron/removeTool.mjs";
 import {
   NATIVE, PROXY_LONG, FLIP_MAX_JUMP, EMPTY_STAMP, isFullResEligible, editSrcURL, proxyURL,
   bakePreview, cachePreviewToDisk,
-  clamp, rad, rot, irot, loadImage, exifCache, ASPECTS, swapLabel, PAD, MIN_CROP,
-  FILMSTRIP_MIN_H, FILMSTRIP_MAX_H,
+  clamp, rad, rot, irot, imgCache, getCachedImage, loadImage, exifCache, ASPECTS, swapLabel, PAD, MIN_CROP, META_MIN_W, META_MAX_W,
 } from "../utils/photoUtils.js";
-import { I, Tip, Stars, RangeTrack, SPARKLE, TOOL_ICON } from "../components/ui.jsx";
+import { I, Tip, Stars, RangeTrack, TOOL_ICON } from "../components/ui.jsx";
 import { DevelopPanel, MetaPanel, Filmstrip } from "../components/EditorPanels.jsx";
 import { GLImage, fillRedraws, AI_MODES, useFillsBusy, autoStraightenPhoto } from "./GLImage.jsx";
 import {
   STAMP_MODES, STAMP_MODE_LABEL, StampOverlay, WBPickOverlay, RedEyeOverlay,
 } from "./RetouchOverlays.jsx";
 
-function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onContextExport, suppressKeys, toast, busyExport, filmstripHeight, onFilmstripResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
+function computeFitLayout(stageW, stageH, iw, ih, edits) {
+  const availW = stageW - 2 * PAD, availH = stageH - 2 * PAD;
+  if (availW <= 0 || availH <= 0 || !iw || !ih) return null;
+  const cw = edits ? edits.cw : iw, ch = edits ? edits.ch : ih, theta = edits ? edits.theta : 0;
+  const k = Math.min(availW / cw, availH / ch);
+  const rw = cw * k, rh = ch * k;
+  const r = { x: (stageW - rw) / 2, y: (stageH - rh) / 2, w: rw, h: rh };
+  const c = { x: r.x + rw / 2, y: r.y + rh / 2 };
+  let icx = c.x, icy = c.y;
+  if (edits) {
+    const [ox, oy] = rot(k * edits.qcx, k * edits.qcy, rad(theta));
+    icx = c.x - ox; icy = c.y - oy;
+  }
+  return { r, v: { icx, icy, k, theta }, k };
+}
+
+function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onClearSel, onContextExport, suppressKeys, toast, busyExport, filmstripHeight, onFilmstripResize, metaWidth, onMetaResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
   const stageRef = useRef(null);
+  const glCaptureRef = useRef(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
   const [rect, setRect] = useState(null);
   const [view, setView] = useState(null); // { icx, icy, k, theta }
@@ -86,6 +102,26 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
   const histScrolledOutRef = useRef(false);
   const floatHistTimerRef = useRef(null);
   const floatHistInitRef = useRef(true);
+  const metaResizeCleanupRef = useRef(null);
+  useEffect(() => () => { if (metaResizeCleanupRef.current) metaResizeCleanupRef.current(); }, []);
+  const startMetaResize = (e) => {
+    if (!onMetaResize) return;
+    e.preventDefault();
+    if (metaResizeCleanupRef.current) metaResizeCleanupRef.current();
+    const startX = e.clientX;
+    const startW = metaWidth || 268;
+    const move = (ev) => {
+      onMetaResize(clamp(startW + (startX - ev.clientX), META_MIN_W, META_MAX_W));
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", cleanup);
+      metaResizeCleanupRef.current = null;
+    };
+    metaResizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", cleanup, { once: true });
+  };
   const [floatHistShow, setFloatHistShow] = useState(false);
   const onMetaScroll = useCallback((e) => {
     const out = e.currentTarget.scrollTop > 88;
@@ -95,17 +131,20 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
       setFloatHistShow(false);
     }
   }, []);
+  const floatHistPhotoRef = useRef(photo.id);
   useEffect(() => {
-    if (floatHistInitRef.current) { floatHistInitRef.current = false; return; }
+    if (floatHistInitRef.current) { floatHistInitRef.current = false; floatHistPhotoRef.current = photo.id; return; }
+    if (floatHistPhotoRef.current !== photo.id) { floatHistPhotoRef.current = photo.id; return; }
     if (!histScrolledOutRef.current || sideTab !== "develop") return;
     setFloatHistShow(true);
     clearTimeout(floatHistTimerRef.current);
     floatHistTimerRef.current = setTimeout(() => setFloatHistShow(false), 1500);
-  }, [adjust, sideTab]);
+  }, [photo.id, adjust, sideTab]);
   useEffect(() => () => clearTimeout(floatHistTimerRef.current), []);
   const [gesturing, setGesturing] = useState(false); // GPU-compositing hint during zoom/pan
   const [tile, setTile] = useState(null);            // deep-zoom sharpness overlay
   const [exif, setExif] = useState(null);
+  const [straightening, setStraightening] = useState(false);
   const tileTimer = useRef(null);
   const tileUrl = useRef(null);
   const tileToken = useRef(0);
@@ -136,6 +175,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     if (url) {
       setTimeout(() => {
         setTile((cur) => (cur && cur.fading ? null : cur));
+        imgCache.delete(url);
         URL.revokeObjectURL(url);
       }, 180);
     }
@@ -222,11 +262,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
       if (ev.code !== "Space") return;
       spaceRef.current = false;
     };
+    const onBlur = () => { spaceRef.current = false; };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", onBlur);
     };
   }, [suppressKeys]);
 
@@ -270,6 +313,36 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
   const [brushRadius, setBrushRadius] = useState(() => Math.round(Math.min(iw, ih) * 0.03));
   const [feather, setFeather] = useState(0.3);
   const [stampOpacity, setStampOpacity] = useState(1);
+  const [autoFeatherOn, setAutoFeatherOn] = useState(true);
+  const [hideOverlays, setHideOverlays] = useState(false);
+
+  // Persistent Editor across photo switches: reset per-photo state synchronously
+  // during render so children (GLImage, DevelopPanel, Filmstrip) never unmount
+  // and never see a single frame of mismatched old-photo state on the new photo.
+  const [prevPhotoId, setPrevPhotoId] = useState(photo.id);
+  if (photo.id !== prevPhotoId) {
+    setPrevPhotoId(photo.id);
+    const fit = stage.w > 0 && stage.h > 0 ? computeFitLayout(stage.w, stage.h, photo.w, photo.h, photo.edits) : null;
+    setRect(fit ? fit.r : null);
+    setView(fit ? fit.v : null);
+    setAspect("free");
+    setFlipped(false);
+    setMode("view");
+    setAdjust(normalizeAdjust(photo.edits?.adjust));
+    setStamp(normalizeStamp(photo.edits?.stamp ?? photo.edits?.heal));
+    setSelectedStroke(null);
+    setRedEye(normalizeRedEye(photo.edits?.redeye));
+    setSelectedEye(null);
+    setWbPicking(false);
+    setDraft(null);
+    setCompareBefore(false);
+    setFloatHistShow(false);
+    setGesturing(false);
+    setTile(null);
+    setFlipReq(null);
+    setStraightening(false);
+    setBrushRadius(Math.round(Math.min(photo.w, photo.h) * 0.03));
+  }
 
   /* Read-only proxy-resolution pixel buffer for StampOverlay's own use —
      picking a source offset that avoids a stroke overlapping its own
@@ -315,6 +388,10 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     () => (tile ? { sx: tile.sx, sy: tile.sy, sw: tile.sw } : undefined),
     [tile],
   );
+  const tileTexRect = useMemo(
+    () => (tile ? [tile.sx / iw, tile.sy / ih, tile.sw / iw, tile.sh / ih] : null),
+    [tile, iw, ih],
+  );
 
   useLayoutEffect(() => {
     const el = stageRef.current;
@@ -329,23 +406,13 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!stage.w || !stage.h || rect) return;
-    const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
-    const e = photo.edits;
-    const cw = e ? e.cw : iw, ch = e ? e.ch : ih, theta = e ? e.theta : 0;
-    const k = Math.min(availW / cw, availH / ch);
-    const rw = cw * k, rh = ch * k;
-    const r = { x: (stage.w - rw) / 2, y: (stage.h - rh) / 2, w: rw, h: rh };
-    const c = { x: r.x + rw / 2, y: r.y + rh / 2 };
-    let icx = c.x, icy = c.y;
-    if (e) {
-      const [ox, oy] = rot(k * e.qcx, k * e.qcy, rad(theta));
-      icx = c.x - ox; icy = c.y - oy;
-    }
-    zoomBase.current = k;
-    setRect(r);
-    setView({ icx, icy, k, theta });
+    const fit = computeFitLayout(stage.w, stage.h, iw, ih, photo.edits);
+    if (!fit) return;
+    zoomBase.current = fit.k;
+    setRect(fit.r);
+    setView(fit.v);
   }, [stage, rect, photo, iw, ih]);
 
   // margin defaults to a small POSITIVE tolerance (checks pass a hair
@@ -543,6 +610,34 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     suppressRefitRef.current = mode !== "crop";
   }, [mode]);
 
+  const prevLayoutPhotoIdRef = useRef(photo.id);
+  useLayoutEffect(() => {
+    if (prevLayoutPhotoIdRef.current === photo.id) return;
+    prevLayoutPhotoIdRef.current = photo.id;
+    cancelFlip();
+    suppressRefitRef.current = false;
+    clearTimeout(autoCommitTimer.current);
+    clearTimeout(floatHistTimerRef.current);
+    clearTimeout(refitTimer.current);
+    clearTimeout(tileTimer.current);
+    tileToken.current++;
+    if (tileUrl.current) {
+      imgCache.delete(tileUrl.current);
+      URL.revokeObjectURL(tileUrl.current);
+      tileUrl.current = null;
+    }
+    if (panRafRef.current) { cancelAnimationFrame(panRafRef.current); panRafRef.current = 0; }
+    if (wheelRafRef.current) { cancelAnimationFrame(wheelRafRef.current); wheelRafRef.current = 0; }
+    drag.current = null;
+    rebakeArmed.current = false;
+    hist.current = { undo: [], redo: [] };
+    const st = stageRefSize.current;
+    if (st.w > 0 && st.h > 0) {
+      const fit = computeFitLayout(st.w, st.h, photo.w, photo.h, photo.edits);
+      if (fit) zoomBase.current = fit.k;
+    }
+  }, [photo.id, photo.w, photo.h, photo.edits, cancelFlip]);
+
   useEffect(() => {
     if (suppressRefitRef.current) {
       suppressRefitRef.current = false;
@@ -738,6 +833,15 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     }
   }, [onMove, refit]);
 
+  useEffect(() => () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    if (panRafRef.current) cancelAnimationFrame(panRafRef.current);
+    clearTimeout(refitTimer.current);
+    clearTimeout(gestTimer.current);
+    clearTimeout(tileTimer.current);
+  }, [onMove, onUp]);
+
   /* --- exact largest rect of a given aspect ratio `v = w/h` that fits
          strictly inside the rotated image, centered on the image itself --- */
   const maximizedRect = useCallback((v, vw) => {
@@ -914,8 +1018,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
       // zoom). loadImage() is cache-backed, so warming it here means
       // GLImage's own call resolves instantly once `tile` actually flips.
       await loadImage(url);
-      if (token !== tileToken.current) { URL.revokeObjectURL(url); return; }
-      if (tileUrl.current) URL.revokeObjectURL(tileUrl.current);
+      if (token !== tileToken.current) { imgCache.delete(url); URL.revokeObjectURL(url); return; }
+      if (tileUrl.current) { imgCache.delete(tileUrl.current); URL.revokeObjectURL(tileUrl.current); }
       tileUrl.current = url;
       setTile({ url, sx, sy, sw, sh });
     }, 160);
@@ -924,10 +1028,28 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
   }, [view, rect, gesturing, stage, iw, ih, photo.path]);
 
   useEffect(() => () => {
-    if (tileUrl.current) URL.revokeObjectURL(tileUrl.current);
+    if (tileUrl.current) { imgCache.delete(tileUrl.current); URL.revokeObjectURL(tileUrl.current); }
   }, []);
 
+  const hasEdits = useMemo(() => {
+    if (!rect || !view) return !!photo.edits;
+    const c = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
+    const [qx, qy] = irot(c.x - view.icx, c.y - view.icy, rad(view.theta));
+    const isFull =
+      Math.abs(view.theta) < 0.05 &&
+      Math.abs(qx / view.k) < 1 && Math.abs(qy / view.k) < 1 &&
+      Math.min(iw, rect.w / view.k) > iw - 2 && Math.min(ih, rect.h / view.k) > ih - 2;
+    return !isFull || !isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0;
+  }, [rect, view, iw, ih, adjust, stamp, redeye, photo.edits]);
+
   const reset = () => {
+    const prevRect = rect ? { ...rect } : null;
+    const prevView = view ? { ...view } : null;
+    const prevAspect = aspect;
+    const prevFlipped = flipped;
+    const prevAdjust = { ...adjust };
+    const prevStamp = [...stamp];
+    const prevRedEye = [...redeye];
     snapshot();
     cancelFlip();
     setAspect("free"); setFlipped(false);
@@ -944,9 +1066,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     zoomBase.current = k;
     setRect(r);
     setView({ icx: stage.w / 2, icy: stage.h / 2, k, theta: 0 });
-    onApply(null, null); // reverting is applied immediately
+    onApply(null, null, photo.id); // reverting is applied immediately
     cachePreviewToDisk(photo.path, null);
-    toast("Restored to original");
+    toast("Restored to original", {
+      label: "Undo",
+      fn: () => {
+        if (prevRect && prevView) restoreSnap({ rect: prevRect, view: prevView, aspect: prevAspect, flipped: prevFlipped, adjust: prevAdjust, stamp: prevStamp, redeye: prevRedEye });
+      },
+    });
   };
 
   const currentEdits = useCallback(() => {
@@ -976,26 +1103,33 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
   // histogram's crop-region decode below only re-triggers on an actual
   // crop/rotate/stamp change — not on every slider tick, which needs to
   // stay cheap and synchronous (see Histogram's own draw()).
-  const histCrop = useMemo(() => {
-    if (!rect || !view) return null;
+  // Rounded scalar keys stabilize histCrop/vigCrop during sub-pixel pans
+  const hcTheta = rect && view ? Math.round(view.theta * 100) / 100 : 0;
+  const hcQcx = rect && view ? (() => {
     const c = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
-    const [qx, qy] = irot(c.x - view.icx, c.y - view.icy, rad(view.theta));
-    return {
-      theta: view.theta,
-      qcx: qx / view.k,
-      qcy: qy / view.k,
-      cw: Math.min(iw, rect.w / view.k),
-      ch: Math.min(ih, rect.h / view.k),
-      stamp,
-      redeye,
-    };
-  }, [rect, view, iw, ih, stamp, redeye]);
+    return Math.round(irot(c.x - view.icx, c.y - view.icy, rad(view.theta))[0] / view.k * 2) / 2;
+  })() : 0;
+  const hcQcy = rect && view ? (() => {
+    const c = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
+    return Math.round(irot(c.x - view.icx, c.y - view.icy, rad(view.theta))[1] / view.k * 2) / 2;
+  })() : 0;
+  const hcCw = rect && view ? Math.round(Math.min(iw, rect.w / view.k) * 2) / 2 : 0;
+  const hcCh = rect && view ? Math.round(Math.min(ih, rect.h / view.k) * 2) / 2 : 0;
+  const hasCropReady = !!(rect && view);
+  const histCrop = useMemo(() => {
+    if (!hasCropReady) return null;
+    return { theta: hcTheta, qcx: hcQcx, qcy: hcQcy, cw: hcCw, ch: hcCh, stamp, redeye };
+  }, [hasCropReady, hcTheta, hcQcx, hcQcy, hcCw, hcCh, stamp, redeye]);
 
   const buildEdits = async (bg = null) => {
     const e = currentEdits();
     let preview = null;
     if (e) {
-      preview = await bakePreview(proxyURL(photo), iw, ih, e, 560, bg);
+      const srcUrl = editSrcURL(photo);
+      preview = glCaptureRef.current?.capturePreview(srcUrl, iw, ih, e, 560) || null;
+      if (!preview) {
+        preview = await bakePreview(srcUrl, iw, ih, e, 560, bg || {});
+      }
     }
     cachePreviewToDisk(photo.path, preview);
     return [e, preview];
@@ -1010,6 +1144,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
      mid-edit) reads the shared `photos` array directly and would see stale,
      pre-adjustment data. */
   const autoCommitMounted = useRef(false);
+  const autoCommitPhotoRef = useRef(photo.id);
   const autoCommitTimer = useRef(null);
   // the preview is baked with background fills (bakePreview's bg): if a
   // Remove stroke was left out, bake again once the fills land
@@ -1021,28 +1156,45 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     return () => { fillRedraws.delete(onFill); };
   }, []);
   useEffect(() => {
-    if (!autoCommitMounted.current) { autoCommitMounted.current = true; return undefined; }
+    if (!autoCommitMounted.current) { autoCommitMounted.current = true; autoCommitPhotoRef.current = photo.id; return undefined; }
+    if (autoCommitPhotoRef.current !== photo.id) { autoCommitPhotoRef.current = photo.id; return undefined; }
+    const targetPhoto = photo;
     clearTimeout(autoCommitTimer.current);
     autoCommitTimer.current = setTimeout(() => {
-      if (fillsInProgress() > 0) {
+      const targetSrc = editSrcURL(targetPhoto);
+      if (fillsInProgress() > 0 || glCaptureRef.current?.isPending(targetSrc)) {
         rebakeArmed.current = true;
         return;
       }
+      const e = currentEdits();
+      if (!e) {
+        cachePreviewToDisk(targetPhoto.path, null);
+        onApply(null, null, targetPhoto.id);
+        return;
+      }
+      const fastPv = glCaptureRef.current?.capturePreview(targetSrc, targetPhoto.w, targetPhoto.h, e, 560) || null;
+      if (fastPv) {
+        cachePreviewToDisk(targetPhoto.path, fastPv);
+        onApply(e, fastPv, targetPhoto.id);
+        return;
+      }
       const bg = {};
-      buildEdits(bg).then(([e, preview]) => {
-        onApply(e, preview);
+      bakePreview(targetSrc, targetPhoto.w, targetPhoto.h, e, 560, bg).then((preview) => {
+        cachePreviewToDisk(targetPhoto.path, preview);
+        onApply(e, preview, targetPhoto.id);
         if (bg.deferred) rebakeArmed.current = true;
       });
     }, 500);
     return () => clearTimeout(autoCommitTimer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adjust, stamp, redeye, rebakeTick]);
+  }, [photo.id, adjust, stamp, redeye, rebakeTick]);
 
   /* Done / Enter: apply the crop, hide the crop UI, show the clean result */
   const apply = async () => {
+    const targetId = photo.id;
     const bg = {};
     const [e, preview] = await buildEdits(bg);
-    onApply(e, preview);
+    onApply(e, preview, targetId);
     if (bg.deferred) rebakeArmed.current = true;
     // Only re-fit after committing a CROP: the frame itself just changed, so
     // normalizing the view to the new crop is expected. Applying from stamp
@@ -1065,17 +1217,67 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
 
   /* Back / Escape: apply and return to the library — nothing is lost */
   const exit = async () => {
-    const [e, preview] = await buildEdits();
-    onApply(e, preview);
+    clearTimeout(autoCommitTimer.current);
+    const e = currentEdits();
+    const unchanged = JSON.stringify(e) === JSON.stringify(photo.edits ?? null);
+    if (unchanged && (!e || photo.previewUrl)) {
+      onClose();
+      return;
+    }
+    const targetId = photo.id;
+    const [editsOut, preview] = await buildEdits();
+    onApply(editsOut, preview, targetId);
     onClose();
   };
 
-  /* filmstrip navigation: edits are applied automatically, Lightroom-style */
-  const switchTo = async (nextId) => {
+  /* filmstrip navigation: edits are applied automatically, Lightroom-style.
+     Switch IMMEDIATELY; if edits actually changed, bake the leaving photo's
+     small preview in the background so navigation never stalls. */
+  const switchTo = (nextId) => {
     if (nextId === photo.id) return;
-    const [e, preview] = await buildEdits();
-    onSwitch(e, preview, nextId);
+    clearTimeout(autoCommitTimer.current);
+    const e = currentEdits();
+    const leaving = photo;
+    const unchanged = JSON.stringify(e) === JSON.stringify(leaving.edits ?? null);
+    if (unchanged && (!e || leaving.previewUrl)) {
+      onSwitch(leaving.id, e, leaving.previewUrl, nextId);
+      return;
+    }
+    if (!e) {
+      onSwitch(leaving.id, null, null, nextId);
+      cachePreviewToDisk(leaving.path, null);
+      return;
+    }
+    const leavingSrc = editSrcURL(leaving);
+    const fastPv = glCaptureRef.current?.capturePreview(leavingSrc, leaving.w, leaving.h, e, 560) || null;
+    if (fastPv) {
+      onSwitch(leaving.id, e, fastPv, nextId);
+      cachePreviewToDisk(leaving.path, fastPv);
+      return;
+    }
+    onSwitch(leaving.id, e, undefined, nextId);
+    bakePreview(leavingSrc, leaving.w, leaving.h, e, 560, {}).then((preview) => {
+      cachePreviewToDisk(leaving.path, preview);
+      if (preview && onPreviewReady) onPreviewReady(leaving.id, preview);
+    }).catch(() => {});
   };
+
+  /* warm surrounding neighbors into decoded imgReady cache so filmstrip /
+     arrow-key switches swap synchronously on Frame 1 with zero load screen */
+  useEffect(() => {
+    if (!siblings || siblings.length < 2) return undefined;
+    const t = setTimeout(() => {
+      const idx = siblings.findIndex((s) => s.id === photo.id);
+      if (idx < 0) return;
+      for (const d of [1, -1, 2, -2, 3, -3]) {
+        const p = siblings[idx + d];
+        if (!p || p.id === photo.id) continue;
+        const url = editSrcURL(p);
+        if (!getCachedImage(url)) loadImage(url).catch(() => {});
+      }
+    }, 60);
+    return () => clearTimeout(t);
+  }, [photo.id, siblings]);
 
   /* EXIF for the metadata panel (cached per path) */
   useEffect(() => {
@@ -1093,6 +1295,30 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     }
     return () => { alive = false; };
   }, [photo.path]);
+
+  const toggleZoomFit = useCallback(() => {
+    if (!rect || !view || !stage.w || !stage.h) return;
+    if (modeRef.current === "crop") return;
+    const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+    const kFit = view.k * Math.min(availW / rect.w, availH / rect.h);
+    const isAtFit = Math.abs(view.k - kFit) < 0.02 * Math.max(0.01, kFit);
+    if (!isAtFit) {
+      refit(rect, view, true);
+      return;
+    }
+    const targetK = Math.max(kFit * 2, 1);
+    const f = targetK / view.k;
+    if (Math.abs(f - 1) < 0.02) return;
+    cancelFlip();
+    const cx = stage.w / 2, cy = stage.h / 2;
+    const nr = { x: cx + (rect.x - cx) * f, y: cy + (rect.y - cy) * f, w: rect.w * f, h: rect.h * f };
+    const nv = { icx: cx + (view.icx - cx) * f, icy: cy + (view.icy - cy) * f, k: targetK, theta: view.theta };
+    zoomBase.current = targetK;
+    rectRef.current = nr;
+    viewRef.current = nv;
+    setRect(nr);
+    setView(nv);
+  }, [rect, view, stage, refit, cancelFlip]);
 
   useEffect(() => {
     const onKey = (ev) => {
@@ -1155,10 +1381,19 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         ev.preventDefault();
         rotate90(ev.code === "BracketRight" ? 1 : -1);
       }
-      else if (ev.code === "KeyS" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        if (mode !== "view") return;
+      else if ((ev.code === "KeyC" || ev.code === "KeyR") && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
-        setMode("stamp");
+        if (mode === "crop") apply();
+        else { setDraft(null); setSelectedStroke(null); setSelectedEye(null); setMode("crop"); }
+      }
+      else if (ev.code === "KeyZ" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        toggleZoomFit();
+      }
+      else if (ev.code === "KeyS" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        if (mode === "stamp") apply();
+        else { setDraft(null); setSelectedEye(null); setMode("stamp"); }
       }
       else if (ev.code === "KeyW" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         // White Balance Selector — over the finished view, like Lightroom's
@@ -1183,9 +1418,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         toast("Develop settings pasted");
       }
       else if (ev.code === "KeyE" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        if (mode !== "view") return;
         ev.preventDefault();
-        setMode("redeye");
+        if (mode === "redeye") apply();
+        else { setDraft(null); setSelectedStroke(null); setMode("redeye"); }
       }
       else if (ev.code === "KeyH" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "stamp") {
         ev.preventDefault();
@@ -1213,7 +1448,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onRate, photo.id, suppressKeys, toast, rect, view, mode, siblings, undo, redo, selectedStroke, selectedEye, snapshot, stampMode, stamp, wbPicking, adjust, copiedAdjust, onCopyAdjust]);
+  }, [onRate, photo.id, suppressKeys, toast, rect, view, mode, siblings, undo, redo, selectedStroke, selectedEye, snapshot, stampMode, stamp, wbPicking, adjust, copiedAdjust, onCopyAdjust, toggleZoomFit]);
 
   useEffect(() => { if (mode !== "view") setWbPicking(false); }, [mode]);
 
@@ -1260,7 +1495,6 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
 
   /* ---- Auto Straighten (crop HUD's Auto): Lightroom's Upright roll,
      applied through the same applyRotation as the Straighten slider ---- */
-  const [straightening, setStraightening] = useState(false);
   const autoStraighten = async () => {
     if (straightening) return;
     setStraightening(true);
@@ -1330,19 +1564,21 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
      another mode are disabled until the current one is applied. */
   const toggleWB = () => { if (mode !== "view") setMode("view"); setWbPicking((p) => !p); };
   const railTool = (m, stampM) => {
-    if (mode === "view") {
-      if (stampM) setStampMode(stampM); // entering: just the brush mode for new strokes
-      setSelectedStroke(null);
-      setMode(m);
+    if (mode === m) {
+      if (stampM && stampM !== stampMode) pickStampMode(stampM);
+      else apply();
       return;
     }
-    if (mode !== m) return;
-    if (stampM && stampM !== stampMode) pickStampMode(stampM);
-    else apply();
+    if (mode === "crop" && rect && view) refit(rect, view, false);
+    setDraft(null);
+    setSelectedStroke(null);
+    setSelectedEye(null);
+    if (stampM) setStampMode(stampM);
+    setMode(m);
   };
-  const railBtn = (key, tip, pressed, onClick, disabled) => (
+  const railBtn = (key, tip, pressed, onClick) => (
     <Tip text={tip} side="right" key={key}>
-      <button className="tool" aria-pressed={pressed} aria-label={tip.split(" — ")[0]} onClick={onClick} disabled={disabled}>
+      <button className="tool" aria-pressed={pressed} aria-label={tip.split(" — ")[0]} onClick={onClick}>
         {TOOL_ICON[key]}
       </button>
     </Tip>
@@ -1350,14 +1586,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
   const railUI = (
     <div className="rail-dock">
       <div className="rail glass">
-        {railBtn("crop", mode === "crop" ? "Apply crop (Enter)" : "Crop & straighten", mode === "crop", () => railTool("crop"), mode !== "view" && mode !== "crop")}
+        {railBtn("crop", mode === "crop" ? "Apply crop (Enter)" : "Crop & straighten (C)", mode === "crop", () => railTool("crop"))}
         <div className="rail-sep" />
         <div className={`rail-group ${mode === "stamp" ? "engaged" : ""}`}>
-          {railBtn("clone", "Clone (S) — exact copy of a source you place · H switches mode", mode === "stamp" && stampMode === "clone", () => railTool("stamp", "clone"), mode !== "view" && mode !== "stamp")}
-          {railBtn("remove", "Remove — content-aware fill, rebuilds the area from around it · H switches mode", mode === "stamp" && stampMode === "remove", () => railTool("stamp", "remove"), mode !== "view" && mode !== "stamp")}
+          {railBtn("clone", "Clone (S) — exact copy of a source you place · H switches mode", mode === "stamp" && stampMode === "clone", () => railTool("stamp", "clone"))}
+          {railBtn("remove", "Remove — content-aware fill, rebuilds the area from around it · H switches mode", mode === "stamp" && stampMode === "remove", () => railTool("stamp", "remove"))}
         </div>
         <div className="rail-sep" />
-        {railBtn("redeye", "Red eye (E)", mode === "redeye", () => railTool("redeye"), mode !== "view" && mode !== "redeye")}
+        {railBtn("redeye", "Red eye (E)", mode === "redeye", () => railTool("redeye"))}
       </div>
     </div>
   );
@@ -1427,6 +1663,17 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
                 }
               }}
             />)}
+          {!selStroke && (
+            <Tip text="Auto-adjust feather from local texture">
+              <button
+                className={`hud-chip-mini ${autoFeatherOn ? "on" : ""}`}
+                onClick={() => setAutoFeatherOn((v) => !v)}
+                aria-pressed={autoFeatherOn}
+              >
+                Auto
+              </button>
+            </Tip>
+          )}
           {hudField("Opacity", Math.round(curOpacity * 100), "%", !!selStroke,
             <RangeTrack
               min={10} max={100} step={1} value={Math.round(curOpacity * 100)}
@@ -1475,6 +1722,37 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
             </>
           );
         })()}
+        {stamp.length > 0 && (
+          <Tip text={hideOverlays ? "Show stroke outlines" : "Hide stroke outlines"}>
+            <button
+              className={`ib ${hideOverlays ? "on" : ""}`}
+              onClick={() => setHideOverlays((h) => !h)}
+              aria-pressed={hideOverlays}
+              aria-label="Toggle stroke outlines"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/>
+                <circle cx="12" cy="12" r="2.8"/>
+                {hideOverlays && <path d="M4 4l16 16"/>}
+              </svg>
+            </button>
+          </Tip>
+        )}
+        {selStroke && (
+          <Tip text="Delete selected stroke (Delete)">
+            <button
+              className="ib"
+              onClick={() => {
+                snapshot();
+                setStamp((prev) => prev.filter((_, i) => i !== selectedStroke));
+                setSelectedStroke(null);
+              }}
+              aria-label="Delete selected stroke"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+            </button>
+          </Tip>
+        )}
         <div className="hsep" />
         {doneBtn}
       </div>
@@ -1569,6 +1847,21 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
           );
         })}
         <div className="hsep" />
+        {sel && (
+          <Tip text="Delete selected eye (Delete)">
+            <button
+              className="ib"
+              onClick={() => {
+                snapshot();
+                setRedEye((prev) => prev.filter((_, i) => i !== selectedEye));
+                setSelectedEye(null);
+              }}
+              aria-label="Delete selected eye"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+            </button>
+          </Tip>
+        )}
         {doneBtn}
       </div>
     );
@@ -1607,6 +1900,21 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
             <span className="dl-bar"><i style={{ width: `${Math.max(4, lamaDl.pct)}%` }} /></span>
           </div>
         )}
+        <div className="topbar-stars">
+          <Stars value={photo.rating || 0} onChange={(r) => onRate(photo.id, r)} />
+        </div>
+        {rect && view && stage.w > 0 && mode !== "crop" && (() => {
+          const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+          const kFit = view.k * Math.min(availW / rect.w, availH / rect.h);
+          const atFit = Math.abs(view.k - kFit) < 0.02 * Math.max(0.01, kFit);
+          return (
+            <Tip text={atFit ? "Zoom in (Z)" : "Fit to screen (Z)"}>
+              <button className="zoom-pill" onClick={toggleZoomFit}>
+                {atFit ? "FIT" : `${Math.round(view.k * 100)}%`}
+              </button>
+            </Tip>
+          );
+        })()}
         {(!isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0) && (
           <Tip text="Hold to compare with the original (\)">
             <button
@@ -1622,25 +1930,28 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
           </Tip>
         )}
         <Tip text="Reset all edits">
-          <button className="btn ghost icon" onClick={reset} aria-label="Reset all edits">{I.reset}</button>
+          <button className="btn ghost icon" onClick={reset} disabled={!hasEdits} aria-label="Reset all edits">{I.reset}</button>
         </Tip>
+        {selected && selected.size > 0 && onClearSel && (
+          <Tip text="Clear selection">
+            <button className="sel-clear-btn" onClick={onClearSel} aria-label="Clear selection">
+              {selected.size} ×
+            </button>
+          </Tip>
+        )}
         <Tip text={selected && selected.size > 0 ? `Export ${selected.size} selected photos` : "Export this photo"}>
           <button
             className="btn-export"
             onClick={async () => {
-              // commit live edits (crop + adjust + stamp) first — otherwise a
-              // tweak made without hitting Done/Enter first gets left behind.
-              // onApply() queues an async setPhotos that isn't flushed yet, so
-              // the batch-selection branch can't just re-read shared state for
-              // THIS photo — hand it the fresh edits directly instead.
+              const targetId = photo.id;
               const [e, preview] = await buildEdits();
-              onApply(e, preview);
-              if (selected && selected.size > 0) onExportSelected(photo.id, e);
+              onApply(e, preview, targetId);
+              if (selected && selected.size > 0) onExportSelected(targetId, e);
               else onExport(e);
             }}
             aria-label="Export"
           >
-            {I.export}Export
+            {I.export}{selected && selected.size > 0 ? `Export (${selected.size})` : "Export"}
           </button>
         </Tip>
       </div>
@@ -1687,6 +1998,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
               <GLImage
                 className="base"
                 src={editSrcURL(photo)}
+                smoothLoad
+                captureRef={glCaptureRef}
                 adjust={displayAdjust}
                 stamp={displayStamp}
                 redeye={displayRedEye}
@@ -1706,6 +2019,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
                   texRegion={tileTexRegion}
                   origDiag={origDiag}
                   showClipping={showClipping && !compareBefore}
+                  vigCrop={vigCrop}
+                  texRect={tileTexRect}
                   draggable={false}
                   style={{ left: tile.sx, top: tile.sy, width: tile.sw, height: tile.sh, opacity: tile.fading ? 0 : 1 }}
                 />
@@ -1729,6 +2044,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
                 brushRadius={brushRadius}
                 feather={feather}
                 opacity={stampOpacity}
+                autoFeatherOn={autoFeatherOn}
+                hideOverlays={hideOverlays}
                 gesturing={gesturing}
                 editPixelsRef={editPixelsRef}
                 spaceRef={spaceRef}
@@ -1765,6 +2082,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
                 spaceRef={spaceRef}
                 newSize={newEyeSize}
                 newDarken={newEyeDarken}
+                hideOverlays={hideOverlays}
               />
             )}
           </div>
@@ -1809,6 +2127,19 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         </div>
       </div>
       {hudUI && <div className="hud-dock">{hudUI}</div>}
+      {siblings && siblings.length >= 2 && (
+        <Filmstrip
+          items={siblings}
+          currentId={photo.id}
+          onSelect={switchTo}
+          selectedIds={selected}
+          onToggleSel={onToggleSel}
+          onRangeSel={onRangeSel}
+          onContext={onContextExport}
+          height={filmstripHeight}
+          onResize={onFilmstripResize}
+        />
+      )}
       {wbHud}
       {aiPrompt}
       {fillPill}
@@ -1816,61 +2147,28 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         <canvas ref={floatHistCanvasRef} className="float-hist-canvas" />
       </div>
       </div>
-      <div className="meta" onScroll={onMetaScroll}>
-        <div className="side-tabs" role="tablist">
-          <button role="tab" aria-selected={sideTab === "develop"} onClick={() => setSideTab("develop")}>Develop</button>
-          <button role="tab" aria-selected={sideTab === "info"} onClick={() => setSideTab("info")}>Info</button>
+      <div className="meta-resize" onPointerDown={startMetaResize} />
+      <div className="meta" style={metaWidth ? { width: metaWidth } : undefined}>
+        <div className="meta-scroll" onScroll={onMetaScroll}>
+          <div className="side-tabs" role="tablist">
+            <button role="tab" aria-selected={sideTab === "develop"} onClick={() => setSideTab("develop")}>Develop</button>
+            <button role="tab" aria-selected={sideTab === "info"} onClick={() => setSideTab("info")}>Info</button>
+          </div>
+          {sideTab === "develop" ? (
+            <DevelopPanel
+              photo={photo} iw={iw} ih={ih} crop={histCrop} adjust={adjust} onAdjustChange={setAdjust} onSliderStart={snapshot}
+              wbPicking={wbPicking}
+              onToggleWBPick={toggleWB}
+              showClipping={showClipping}
+              onToggleClipping={toggleClipping}
+              mirrorCanvasRef={floatHistCanvasRef}
+            />
+          ) : (
+            <MetaPanel photo={photo} outW={outW} outH={outH} theta={theta} exif={exif} />
+          )}
         </div>
-        {sideTab === "develop" ? (
-          <DevelopPanel
-            photo={photo} iw={iw} ih={ih} crop={histCrop} adjust={adjust} onAdjustChange={setAdjust} onSliderStart={snapshot}
-            wbPicking={wbPicking}
-            onToggleWBPick={toggleWB}
-            showClipping={showClipping}
-            onToggleClipping={toggleClipping}
-            mirrorCanvasRef={floatHistCanvasRef}
-          />
-        ) : (
-          <MetaPanel photo={photo} outW={outW} outH={outH} theta={theta} exif={exif} />
-        )}
       </div>
       </div>
-
-      {siblings && siblings.length >= 2 && (
-        <>
-          <div
-            className="filmstrip-resize"
-            onPointerDown={(e) => {
-              e.preventDefault();
-              const startY = e.clientY;
-              const startH = filmstripHeight;
-              const move = (ev) => {
-                // dragging UP (toward smaller clientY) grows the panel — the
-                // handle sits on the panel's TOP edge, same convention as
-                // dragging a window's own top edge to make it taller.
-                const dy = startY - ev.clientY;
-                onFilmstripResize(clamp(startH + dy, FILMSTRIP_MIN_H, FILMSTRIP_MAX_H));
-              };
-              const up = () => {
-                window.removeEventListener("pointermove", move);
-                window.removeEventListener("pointerup", up);
-              };
-              window.addEventListener("pointermove", move);
-              window.addEventListener("pointerup", up, { once: true });
-            }}
-          />
-          <Filmstrip
-            items={siblings}
-            currentId={photo.id}
-            onSelect={switchTo}
-            selectedIds={selected}
-            onToggleSel={onToggleSel}
-            onRangeSel={onRangeSel}
-            onContext={onContextExport}
-            height={filmstripHeight}
-          />
-        </>
-      )}
     </div>
   );
 }

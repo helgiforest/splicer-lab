@@ -1,19 +1,19 @@
-import { memo, useState, useRef, useEffect, useCallback } from "react";
+import { memo, useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import {
-  CURRENT_PV, defaultAdjust, isDefaultAdjust, compileAdjust, needsGuides, computeGuides,
+  CURRENT_PV, compileAdjust, needsGuides, computeGuides,
   applyAdjustToRGBBuffer, computeAutoWhiteBlack,
   isDefaultHsl, isDefaultCurve,
 } from "../../electron/colorAdjust.mjs";
-import ToneCurve from "./ToneCurve.jsx";
+import ToneCurve, { CurveChannels } from "./ToneCurve.jsx";
 import SelectiveColor from "./SelectiveColor.jsx";
 import { isEmptyStamp, applyStampToRGBBuffer } from "../../electron/stampTool.mjs";
 import { isEmptyRedEye, applyRedEyeToRGBBuffer } from "../../electron/redEyeTool.mjs";
-import { setAsyncFill, fillDeferred } from "../../electron/removeTool.mjs";
 import {
-  rad, loadImage, fmtSize, thumbURL, proxyURL, mapStampStrokes, mapRedEyeEdits,
+  rad, clamp, loadImage, getCachedImage, fmtSize, thumbURL, editSrcURL, mapStampStrokes, mapRedEyeEdits,
+  FILMSTRIP_MIN_H, FILMSTRIP_MAX_H,
 } from "../utils/photoUtils.js";
-import { I, Tip, Stars, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, Thumb } from "./ui.jsx";
-import { fillRedraws, drainFillJobs, drainNeuralJobs } from "../editor/GLImage.jsx";
+import { I, Tip, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, Thumb } from "./ui.jsx";
+import { fillRedraws } from "../editor/GLImage.jsx";
 
 /* ---------- live RGB histogram ----------
    Caches one small (~480px-long-edge) downsampled RGBA buffer per photo
@@ -68,7 +68,7 @@ function smoothHistBins(arr) {
   return out;
 }
 
-const HIST_SAMPLE_DIM = 480; // long-edge px — wide enough that per-bin counts aren't sparse/noisy before any smoothing even runs
+const HIST_SAMPLE_DIM = 256; // crisp smoothed histogram at low CPU cost
 // a clipped edge bin needs to hold a REAL, visible fraction of the sample
 // to warn about — a handful of naturally pure-black/white pixels (a deep
 // shadow, a specular highlight) exists in almost every photo and isn't
@@ -83,7 +83,7 @@ const HIST_CLIP_FRACTION = 0.004;
    Keep the transform math hand-in-sync with bakePreview if either changes.
    `crop` may be null (rect/view not ready yet) — falls back to the whole
    original frame, same default bakePreview itself uses. */
-async function sampleCroppedRGBBuffer(srcUrl, origW, origH, crop, maxDim, backgroundFills = false) {
+async function sampleCroppedRGBBuffer(srcUrl, origW, origH, crop, maxDim) {
   const img = await loadImage(srcUrl);
   const s0 = img.naturalWidth / origW;
   const e = crop || { theta: 0, qcx: 0, qcy: 0, cw: origW, ch: origH, stamp: [] };
@@ -273,7 +273,7 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
     if (!srcUrl || !iw || !ih) return undefined;
     const delay = photoChanged ? 0 : 140;
     const t = setTimeout(() => {
-      sampleCroppedRGBBuffer(srcUrl, iw, ih, crop, HIST_SAMPLE_DIM, false).then((buf) => {
+      sampleCroppedRGBBuffer(srcUrl, iw, ih, crop, HIST_SAMPLE_DIM).then((buf) => {
         if (!alive) return;
         bufRef.current = buf;
         draw();
@@ -288,6 +288,14 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
     rafRef.current = requestAnimationFrame(() => { rafRef.current = 0; draw(); });
     return () => { if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0; } };
   }, [adjust, draw]);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    const ro = new ResizeObserver(() => draw());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [draw]);
 
   return (
     <div className={`hist ${showClipping ? "clip-on" : ""}`}>
@@ -368,63 +376,11 @@ const SECTIONS_KEY = "splicer.develop.closed";
 const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, onAdjustChange, onSliderStart, wbPicking, onToggleWBPick, showClipping, onToggleClipping, mirrorCanvasRef }) {
   const setField = (key, v) => onAdjustChange({ ...adjust, [key]: v });
   const legacy = (adjust.pv || 1) < CURRENT_PV;
-  const [curveHistPath, setCurveHistPath] = useState(null);
+  const [curveHist, setCurveHist] = useState(null);
+  const [curveCh, setCurveCh] = useState("rgb");
   const [hueBins, setHueBins] = useState(null);
-
-  // Subtle background luma histogram for Tone Curve + rainbow Hue Histogram for Selective Color
-  const devPhotoRef = useRef(null);
-  useEffect(() => {
-    let alive = true;
-    const photoChanged = devPhotoRef.current !== photo;
-    devPhotoRef.current = photo;
-    const delay = photoChanged ? 0 : 160;
-    const t = setTimeout(() => {
-      sampleCroppedRGBBuffer(proxyURL(photo), iw, ih, crop, 240, false).then((sample) => {
-        if (!alive || !sample) return;
-        const bins = new Float64Array(64);
-        const hBins = new Float64Array(72);
-        const n = sample.w * sample.h;
-        const d = sample.data;
-        for (let i = 0; i < n; i++) {
-          const o = i * 4;
-          const r = d[o], g = d[o + 1], b = d[o + 2];
-          const l = Math.min(63, Math.floor((0.2126 * r + 0.7152 * g + 0.0722 * b) / 4));
-          bins[l]++;
-          // Hue histogram (weighted by chroma so neutrals don't flood red)
-          const mx = Math.max(r, g, b), mn = Math.min(r, g, b), delta = mx - mn;
-          if (delta > 16 && mx > 24) {
-            let h;
-            if (mx === r) h = (g - b) / delta + (g < b ? 6 : 0);
-            else if (mx === g) h = (b - r) / delta + 2;
-            else h = (r - g) / delta + 4;
-            const idx = Math.floor(((h / 6) % 1) * 72) % 72;
-            hBins[idx] += delta / 255;
-          }
-        }
-        let peak = 1;
-        for (let i = 2; i < 62; i++) if (bins[i] > peak) peak = bins[i];
-        const PAD = 8, INNER = 180;
-        let path = `M${PAD},${PAD + INNER}`;
-        for (let i = 0; i < 64; i++) {
-          const x = PAD + (i / 63) * INNER;
-          const h = Math.min(1, bins[i] / (peak * 1.15)) * (INNER * 0.78);
-          path += `L${x.toFixed(1)},${(PAD + INNER - h).toFixed(1)}`;
-        }
-        path += `L${PAD + INNER},${PAD + INNER}Z`;
-        setCurveHistPath(path);
-        setHueBins(hBins);
-      }).catch(() => {});
-    }, delay);
-    return () => { alive = false; clearTimeout(t); };
-  }, [photo, iw, ih, crop]);
-
-  const runAutoWhiteBlack = async (key) => {
-    const sample = await sampleCroppedRGBBuffer(proxyURL(photo), iw, ih, crop, 480, true);
-    if (!sample) return;
-    const val = computeAutoWhiteBlack(sample.data, sample.w, sample.h, 4, adjust, key);
-    onSliderStart();
-    onAdjustChange({ ...adjust, [key]: val });
-  };
+  const [editingKey, setEditingKey] = useState(null);
+  const [editingVal, setEditingVal] = useState("");
 
   // which sections are folded — a per-viewer convenience, so localStorage
   const [closed, setClosed] = useState(() => {
@@ -436,12 +392,103 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
     return next;
   });
 
+  const needCurveHist = !closed["Tone Curve"];
+  const needHueHist = !closed["Selective Color"];
+
+  // Compute Curve luma histogram / Selective Color hue histogram only when expanded
+  const devPhotoRef = useRef(null);
+  useEffect(() => {
+    if (!needCurveHist && !needHueHist) return undefined;
+    let alive = true;
+    const photoChanged = devPhotoRef.current !== photo;
+    devPhotoRef.current = photo;
+    const delay = photoChanged ? 0 : 160;
+    const t = setTimeout(() => {
+      sampleCroppedRGBBuffer(editSrcURL(photo), iw, ih, crop, 240).then((sample) => {
+        if (!alive || !sample) return;
+        const n = sample.w * sample.h;
+        const d = sample.data;
+        if (needCurveHist) {
+          const N = 64;
+          const raw = { r: new Float64Array(N), g: new Float64Array(N), b: new Float64Array(N), l: new Float64Array(N) };
+          for (let i = 0; i < n; i++) {
+            const o = i * 4;
+            const r = d[o], g = d[o + 1], b = d[o + 2];
+            raw.r[r >> 2]++; raw.g[g >> 2]++; raw.b[b >> 2]++;
+            raw.l[Math.min(63, Math.floor((0.2126 * r + 0.7152 * g + 0.0722 * b) / 4))]++;
+          }
+          const smooth = (a) => {
+            const out = new Float64Array(N);
+            for (let i = 0; i < N; i++) out[i] = (a[Math.max(0, i - 1)] + 2 * a[i] + a[Math.min(N - 1, i + 1)]) / 4;
+            return out;
+          };
+          const sm = { r: smooth(raw.r), g: smooth(raw.g), b: smooth(raw.b), l: smooth(raw.l) };
+          const peakOf = (arrs) => {
+            let p = 1;
+            for (const a of arrs) for (let i = 2; i < N - 2; i++) if (a[i] > p) p = a[i];
+            return p;
+          };
+          const PAD = 8, INNER = 180;
+          const toPath = (a, peak) => {
+            let path = `M${PAD},${PAD + INNER}`;
+            for (let i = 0; i < N; i++) {
+              const x = PAD + (i / (N - 1)) * INNER;
+              const h = Math.pow(Math.min(1, a[i] / (peak * 1.08)), 0.7) * (INNER * 0.8);
+              path += `L${x.toFixed(1)},${(PAD + INNER - h).toFixed(1)}`;
+            }
+            return path + `L${PAD + INNER},${PAD + INNER}Z`;
+          };
+          const shared = peakOf([sm.r, sm.g, sm.b, sm.l]);
+          setCurveHist({
+            r: toPath(sm.r, shared), g: toPath(sm.g, shared), b: toPath(sm.b, shared), l: toPath(sm.l, shared),
+            solo: { r: toPath(sm.r, peakOf([sm.r])), g: toPath(sm.g, peakOf([sm.g])), b: toPath(sm.b, peakOf([sm.b])) },
+          });
+        }
+        if (needHueHist) {
+          const hBins = new Float64Array(72);
+          for (let i = 0; i < n; i++) {
+            const o = i * 4;
+            const r = d[o], g = d[o + 1], b = d[o + 2];
+            const mx = Math.max(r, g, b), mn = Math.min(r, g, b), delta = mx - mn;
+            if (delta > 16 && mx > 24) {
+              let h;
+              if (mx === r) h = (g - b) / delta + (g < b ? 6 : 0);
+              else if (mx === g) h = (b - r) / delta + 2;
+              else h = (r - g) / delta + 4;
+              const idx = Math.floor(((h / 6) % 1) * 72) % 72;
+              hBins[idx] += delta / 255;
+            }
+          }
+          setHueBins(hBins);
+        }
+      }).catch(() => {});
+    }, delay);
+    return () => { alive = false; clearTimeout(t); };
+  }, [photo, iw, ih, crop, needCurveHist, needHueHist]);
+
+  const runAutoWhiteBlack = async (key) => {
+    const sample = await sampleCroppedRGBBuffer(editSrcURL(photo), iw, ih, crop, 480);
+    if (!sample) return;
+    const val = computeAutoWhiteBlack(sample.data, sample.w, sample.h, 4, adjust, key);
+    onSliderStart();
+    onAdjustChange({ ...adjust, [key]: val });
+  };
+
+  const commitInlineVal = (key, minV, maxV) => {
+    const n = parseFloat(editingVal.replace("−", "-"));
+    if (Number.isFinite(n)) {
+      onSliderStart();
+      setField(key, Math.round(clamp(n, minV, maxV)));
+    }
+    setEditingKey(null);
+  };
+
   const hslChanged = !isDefaultHsl(adjust.hsl);
   const curveChanged = !isDefaultCurve(adjust.curve);
 
   return (
     <>
-      <Histogram srcUrl={proxyURL(photo)} iw={iw} ih={ih} crop={crop} adjust={adjust} showClipping={showClipping} onToggleClipping={onToggleClipping} mirrorCanvasRef={mirrorCanvasRef} />
+      <Histogram srcUrl={editSrcURL(photo)} iw={iw} ih={ih} crop={crop} adjust={adjust} showClipping={showClipping} onToggleClipping={onToggleClipping} mirrorCanvasRef={mirrorCanvasRef} />
       {legacy && (
         /* An older edit renders with the process version it was made in
            (see colorAdjust.mjs's PROCESS VERSIONS) — offered, never forced:
@@ -501,14 +548,36 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
                   const origV = f.origin ?? 0;
                   const dimmed = (f.key === "sharpenMask" && (adjust.sharpen || 0) === 0)
                     || (f.key === "vignetteFeather" && (adjust.vignette || 0) === 0);
+                  const dispVal = minV >= 0 ? `${Math.round(v)}` : fmtSigned(v);
                   return (
                     <div className={`sl ${v !== defVal ? "mod" : ""}`} style={dimmed ? { opacity: 0.45 } : undefined} key={f.key}>
                       <div className="sl-head">
                         <span className="sl-label">{f.label}</span>
-                        <span className="sl-val">{minV >= 0 ? `${Math.round(v)}` : fmtSigned(v)}</span>
+                        {editingKey === f.key ? (
+                          <input
+                            className="sl-val-inp"
+                            type="text"
+                            autoFocus
+                            value={editingVal}
+                            onChange={(e) => setEditingVal(e.target.value)}
+                            onBlur={() => commitInlineVal(f.key, minV, maxV)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") commitInlineVal(f.key, minV, maxV);
+                              else if (e.key === "Escape") setEditingKey(null);
+                            }}
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            className="sl-val sl-val-btn"
+                            onClick={() => { setEditingKey(f.key); setEditingVal(String(Math.round(v))); }}
+                          >
+                            {dispVal}
+                          </button>
+                        )}
                       </div>
                       <RangeTrack
-                        min={minV} max={maxV} origin={origV} value={v} grad={f.grad} bubble={minV >= 0 ? `${Math.round(v)}` : fmtSigned(v)}
+                        min={minV} max={maxV} origin={origV} value={v} grad={f.grad} bubble={dispVal}
                         className="adj"
                         onPointerDown={onSliderStart}
                         onChange={(e) => setField(f.key, parseFloat(e.target.value))}
@@ -537,6 +606,15 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
             <span>Tone Curve</span>
             {curveChanged && <span className="sec-dot" />}
           </button>
+          {!closed["Tone Curve"] && (
+            <CurveChannels
+              curve={adjust.curve}
+              ch={curveCh}
+              onCh={setCurveCh}
+              onStart={onSliderStart}
+              onChange={(next) => onAdjustChange({ ...adjust, curve: isDefaultCurve(next) ? null : next })}
+            />
+          )}
           {curveChanged && (
             <Tip text="Reset Tone Curve">
               <button
@@ -553,7 +631,8 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
           <div className="sec-body">
             <ToneCurve
               curve={adjust.curve}
-              histPath={curveHistPath}
+              hist={curveHist}
+              ch={curveCh}
               onStart={onSliderStart}
               onChange={(next) => onAdjustChange({ ...adjust, curve: isDefaultCurve(next) ? null : next })}
             />
@@ -645,18 +724,46 @@ const MetaPanel = memo(function MetaPanel({ photo, outW, outH, theta, exif }) {
   );
 });
 
-const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selectedIds, onToggleSel, onRangeSel, onContext, height }) {
+const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selectedIds, onToggleSel, onRangeSel, onContext, height, onResize }) {
   const ref = useRef(null);
   const anchor = useRef(null);
-  useEffect(() => {
-    const el = ref.current?.querySelector(".strip-item.current");
-    el?.scrollIntoView({ block: "nearest", inline: "center" });
+  const cleanupResizeRef = useRef(null);
+  const resizeAnchorRef = useRef(null);
+  const hoverPrefetchRef = useRef(null);
+  useEffect(() => () => {
+    if (cleanupResizeRef.current) cleanupResizeRef.current();
+    clearTimeout(hoverPrefetchRef.current);
+  }, []);
+  const didInitScrollRef = useRef(false);
+  /* Center the active thumb ONLY when the Editor first opens from Library.
+     On every click inside the filmstrip, keep scrollLeft completely still;
+     only nudge minimally if arrow-key navigation walks past the visible edge. */
+  useLayoutEffect(() => {
+    const box = ref.current;
+    const el = box?.querySelector(".strip-item.current");
+    if (!box || !el) return;
+    if (!didInitScrollRef.current) {
+      didInitScrollRef.current = true;
+      el.scrollIntoView({ block: "nearest", inline: "center" });
+      return;
+    }
+    const b = box.getBoundingClientRect(), r = el.getBoundingClientRect();
+    if (r.left < b.left + 2) box.scrollLeft -= (b.left - r.left) + 8;
+    else if (r.right > b.right - 2) box.scrollLeft += (r.right - b.right) + 8;
   }, [currentId]);
+  const prefetchItem = (p, immediate) => {
+    if (!p || p.id === currentId) return;
+    const url = editSrcURL(p);
+    if (getCachedImage(url)) return;
+    clearTimeout(hoverPrefetchRef.current);
+    if (immediate) loadImage(url).catch(() => {});
+    else hoverPrefetchRef.current = setTimeout(() => { loadImage(url).catch(() => {}); }, 45);
+  };
   if (!items || items.length < 2) return null;
+  const curIdx = items.findIndex((x) => x.id === currentId);
   const click = (p, idx, e) => {
     if (e.shiftKey) {
-      // no anchor yet? the current photo is the natural range start
-      const from = anchor.current ?? items.findIndex((x) => x.id === currentId);
+      const from = anchor.current ?? curIdx;
       const [a, b] = [Math.min(from, idx), Math.max(from, idx)];
       onRangeSel(items.slice(Math.max(0, a), b + 1).map((x) => x.id));
       anchor.current = idx;
@@ -670,29 +777,124 @@ const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selected
     anchor.current = idx;
     onSelect(p.id);
   };
+  const onStripWheel = (e) => {
+    const el = ref.current;
+    if (!el || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    e.preventDefault();
+    el.scrollLeft += e.deltaY;
+  };
+  const startResize = (e) => {
+    if (!onResize) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (cleanupResizeRef.current) cleanupResizeRef.current();
+    const box = ref.current;
+    if (box) {
+      const slots = box.querySelectorAll(".strip-slot");
+      const bRect = box.getBoundingClientRect();
+      const curEl = box.querySelector(".strip-item.current");
+      let chosen = null;
+      if (curEl && slots.length) {
+        const cRect = curEl.getBoundingClientRect();
+        // If the active photo is visible in the viewport, lock it in place
+        if (cRect.right > bRect.left + 6 && cRect.left < bRect.right - 6) {
+          const curSlot = curEl.closest(".strip-slot") || curEl;
+          const idx = Array.prototype.indexOf.call(slots, curSlot);
+          if (idx >= 0) {
+            const slotCenter = curSlot.offsetLeft + curSlot.offsetWidth * 0.5;
+            chosen = {
+              idx,
+              frac: 0.5,
+              u: (slotCenter - box.scrollLeft) / Math.max(1, box.clientWidth),
+              keepVisible: cRect.left >= bRect.left && cRect.right <= bRect.right,
+            };
+          }
+        }
+      }
+      if (!chosen && slots.length) {
+        // Active photo is scrolled off-screen: lock whichever photo sits at the viewport center
+        const centerX = box.scrollLeft + box.clientWidth * 0.5;
+        let bestIdx = 0;
+        for (let i = 0; i < slots.length; i++) {
+          bestIdx = i;
+          if (slots[i].offsetLeft + slots[i].offsetWidth >= centerX) break;
+        }
+        const s = slots[bestIdx];
+        const frac = s && s.offsetWidth > 0 ? clamp((centerX - s.offsetLeft) / s.offsetWidth, 0, 1) : 0.5;
+        chosen = { idx: bestIdx, frac, u: 0.5, keepVisible: false };
+      }
+      resizeAnchorRef.current = chosen;
+    }
+    const startY = e.clientY;
+    const startH = height || 78;
+    const move = (ev) => {
+      onResize(clamp(startH + (startY - ev.clientY), FILMSTRIP_MIN_H, FILMSTRIP_MAX_H));
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      cleanupResizeRef.current = null;
+      resizeAnchorRef.current = null;
+    };
+    const up = () => cleanup();
+    cleanupResizeRef.current = cleanup;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up, { once: true });
+  };
+  const dockH = height || 78;
+  const thumbH = Math.max(38, dockH - 20); // 11px top pad + 9px bottom pad
+  useLayoutEffect(() => {
+    const anchorInfo = resizeAnchorRef.current;
+    const box = ref.current;
+    if (!anchorInfo || !box) return;
+    const slots = box.querySelectorAll(".strip-slot");
+    const slot = slots[anchorInfo.idx];
+    if (!slot) return;
+    const targetX = slot.offsetLeft + slot.offsetWidth * anchorInfo.frac;
+    let nextScroll = targetX - box.clientWidth * anchorInfo.u;
+    if (anchorInfo.keepVisible) {
+      const minScroll = slot.offsetLeft + slot.offsetWidth + 4 - box.clientWidth;
+      const maxScroll = slot.offsetLeft - 4;
+      if (minScroll <= maxScroll) nextScroll = clamp(nextScroll, minScroll, maxScroll);
+    }
+    box.scrollLeft = nextScroll;
+  }, [dockH]);
   return (
-    <div className="filmstrip" ref={ref} style={height ? { height, "--strip-h": `${height}px` } : undefined}>
-      {items.map((p, idx) => {
-        const isSel = selectedIds?.has(p.id);
-        return (
-          <Tip key={p.id} text={`${p.name} — Ctrl+click to select, Shift+click for a range, right-click to export`}>
-            <div
-              className={`strip-item ${p.id === currentId ? "current" : ""} ${isSel ? "sel" : ""}`}
-              onClick={(e) => click(p, idx, e)}
-              onContextMenu={(e) => { e.preventDefault(); onContext && onContext(p.id, e.clientX, e.clientY); }}
-              onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
-            >
-              <Thumb src={p.previewUrl || thumbURL(p)} />
-              {p.edits && <div className="sedit" />}
-              {isSel && <div className="scheck">{I.check}</div>}
-              <div className="sinfo">
-                <span>{fmtSize(p.sizeBytes)}</span>
-                {p.rating > 0 && <span className="sstars">{"★".repeat(p.rating)}</span>}
-              </div>
-            </div>
-          </Tip>
-        );
-      })}
+    <div className="filmstrip-dock">
+      <div className="filmstrip-shell glass" style={{ height: dockH }}>
+        {onResize && (
+          <div className="filmstrip-grab" onPointerDown={startResize} aria-label="Drag to resize filmstrip" />
+        )}
+        <div className="filmstrip-track" ref={ref} onWheel={onStripWheel}>
+          {items.map((p, idx) => {
+            const isSel = selectedIds?.has(p.id);
+            const ar = p.w && p.h ? clamp(p.w / p.h, 0.62, 1.85) : 1;
+            const thumbW = Math.round(thumbH * ar);
+            return (
+              <Tip key={p.id} text={`${p.name} — Ctrl+click to select, Shift+click for a range, right-click to export`}>
+                <div className="strip-slot" style={{ width: thumbW }}>
+                  <div
+                    className={`strip-item ${p.id === currentId ? "current" : ""} ${isSel ? "sel" : ""}`}
+                    style={{ width: thumbW, height: thumbH }}
+                    onMouseEnter={() => prefetchItem(p, false)}
+                    onPointerDown={() => prefetchItem(p, true)}
+                    onClick={(e) => click(p, idx, e)}
+                    onContextMenu={(e) => { e.preventDefault(); onContext && onContext(p.id, e.clientX, e.clientY); }}
+                    onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+                  >
+                    <Thumb src={p.previewUrl || thumbURL(p)} />
+                    {isSel && <div className="scheck">{I.check}</div>}
+                    {p.edits && <span className="strip-edited" aria-label="Edited" />}
+                    {p.rating > 0 && <div className="strip-rating" aria-label={`${p.rating} stars`}>{"★".repeat(p.rating)}</div>}
+                  </div>
+                </div>
+              </Tip>
+            );
+          })}
+        </div>
+        <div className="strip-sep" />
+        <div className="strip-counter">{curIdx >= 0 ? curIdx + 1 : 1} / {items.length}</div>
+      </div>
     </div>
   );
 });

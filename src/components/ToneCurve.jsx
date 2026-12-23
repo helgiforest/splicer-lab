@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo } from "react";
+import { useState, useRef, useMemo, useEffect } from "react";
 import { defaultCurve, evalCurveLUT } from "../../electron/colorAdjust.mjs";
 import { clamp } from "../utils/photoUtils.js";
 
@@ -15,13 +15,45 @@ const INNER = SIZE - PAD * 2;
 const toSvgX = (x) => PAD + x * INNER;
 const toSvgY = (y) => PAD + (1 - y) * INNER;
 
-export default function ToneCurve({ curve, onChange, onStart, histPath }) {
-  const [ch, setCh] = useState("rgb");
+const isModCh = (c, key) =>
+  Array.isArray(c?.[key]) && (c[key].length !== 2 || c[key][0][1] !== 0 || c[key][1][1] !== 1 || c[key][0][0] !== 0 || c[key][1][0] !== 1);
+
+/* Compact channel switcher — lives in the Tone Curve card header:
+   "RGB" + three pure color dots, no boxed bar. Double-click resets. */
+export function CurveChannels({ curve, ch, onCh, onStart, onChange }) {
+  return (
+    <div className="curve-chs" onClick={(e) => e.stopPropagation()}>
+      {CHANNELS.map((item) => {
+        const mod = isModCh(curve, item.key);
+        return (
+          <button
+            key={item.key}
+            className={`curve-chb ${item.key === "rgb" ? "txt" : ""} ${ch === item.key ? "on" : ""} ${mod ? "mod" : ""}`}
+            title={`${item.key === "rgb" ? "RGB" : item.label} — double-click to reset`}
+            onClick={() => onCh(item.key)}
+            onDoubleClick={() => {
+              if (!mod) return;
+              onStart && onStart();
+              const base = { ...defaultCurve(), ...(curve || {}) };
+              base[item.key] = [[0, 0], [1, 1]];
+              onChange(base);
+            }}
+          >
+            {item.key === "rgb" ? "RGB" : <i style={{ background: item.dot }} />}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }) {
   const [activeIdx, setActiveIdx] = useState(-1);
   const [hoverIdx, setHoverIdx] = useState(-1);
   const svgRef = useRef(null);
   const dragRef = useRef(null);
   const lastClickRef = useRef({ time: 0, idx: -1, x: 0, y: 0 });
+  useEffect(() => { dragRef.current = null; setActiveIdx(-1); setHoverIdx(-1); }, [ch]);
 
   const c = curve || defaultCurve();
   const pts = Array.isArray(c[ch]) && c[ch].length >= 2 ? c[ch] : [[0, 0], [1, 1]];
@@ -206,27 +238,6 @@ export default function ToneCurve({ curve, onChange, onStart, histPath }) {
 
   return (
     <div className="curve-wrap">
-      <div className="curve-ch">
-        {CHANNELS.map((item) => {
-          const mod = Array.isArray(c[item.key]) && (c[item.key].length !== 2 || c[item.key][0][1] !== 0 || c[item.key][1][1] !== 1 || c[item.key][0][0] !== 0 || c[item.key][1][0] !== 1);
-          return (
-            <button
-              key={item.key}
-              className={`curve-btn ${ch === item.key ? "on" : ""} ${mod ? "mod" : ""}`}
-              title="Click to select · double-click to reset channel"
-              onClick={() => { dragRef.current = null; setActiveIdx(-1); setHoverIdx(-1); setCh(item.key); }}
-              onDoubleClick={() => {
-                if (!mod) return;
-                onStart && onStart();
-                commitPts([[0, 0], [1, 1]], item.key);
-              }}
-            >
-              <span className="curve-dot" style={{ background: item.dot }} />
-              {item.label}
-            </button>
-          );
-        })}
-      </div>
       <div className="curve-box">
         <svg
           ref={svgRef}
@@ -240,7 +251,17 @@ export default function ToneCurve({ curve, onChange, onStart, histPath }) {
           onPointerLeave={() => { if (!dragRef.current) setHoverIdx(-1); }}
           onContextMenu={onContextMenu}
         >
-          {histPath && <path d={histPath} className="curve-hist" pointerEvents="none" />}
+          {hist && ch === "rgb" && (
+            <g className="curve-hist-rgb" pointerEvents="none">
+              <path d={hist.l} className="ch-l" />
+              <path d={hist.r} className="ch-r" />
+              <path d={hist.g} className="ch-g" />
+              <path d={hist.b} className="ch-b" />
+            </g>
+          )}
+          {hist && ch !== "rgb" && hist.solo?.[ch] && (
+            <path d={hist.solo[ch]} className={`curve-hist-solo ch-${ch}`} pointerEvents="none" />
+          )}
           {[0.25, 0.5, 0.75].map((f) => (
             <g key={f} pointerEvents="none">
               <line x1={toSvgX(f)} y1={PAD} x2={toSvgX(f)} y2={SIZE - PAD} className="curve-grid" />
@@ -248,7 +269,7 @@ export default function ToneCurve({ curve, onChange, onStart, histPath }) {
             </g>
           ))}
           <line x1={toSvgX(0)} y1={toSvgY(0)} x2={toSvgX(1)} y2={toSvgY(1)} className="curve-diag" pointerEvents="none" />
-          <path d={pathD} fill="none" stroke={activeMeta.stroke} strokeWidth="1.8" strokeLinejoin="round" pointerEvents="none" />
+          <path d={pathD} fill="none" stroke={activeMeta.stroke} strokeWidth="1.4" strokeLinejoin="round" pointerEvents="none" />
           {pts.map(([x, y], i) => {
             const isHot = i === activeIdx || i === hoverIdx;
             return (
@@ -256,10 +277,10 @@ export default function ToneCurve({ curve, onChange, onStart, histPath }) {
                 key={i}
                 cx={toSvgX(x)}
                 cy={toSvgY(y)}
-                r={isHot ? "5.2" : "4.0"}
+                r={isHot ? "3.6" : "2.8"}
                 fill={i === activeIdx ? activeMeta.stroke : "var(--bg2)"}
                 stroke={activeMeta.stroke}
-                strokeWidth="1.8"
+                strokeWidth="1.3"
                 pointerEvents="none"
               />
             );

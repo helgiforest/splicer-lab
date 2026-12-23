@@ -189,19 +189,60 @@ function deriveRoot(photo) {
   return prefix + photo.folder.split("/")[0];
 }
 
+const IMG_CACHE_MAX = 24;
 const imgCache = new Map();
+const imgReady = new Map();
 const exifCache = new Map();
+function getCachedImage(url) {
+  return imgReady.get(url) || null;
+}
 function loadImage(url) {
-  if (imgCache.has(url)) return imgCache.get(url);
+  const isBlob = typeof url === "string" && url.startsWith("blob:");
+  if (!isBlob && imgCache.has(url)) {
+    const hit = imgCache.get(url);
+    imgCache.delete(url);
+    imgCache.set(url, hit);
+    if (imgReady.has(url)) {
+      const im = imgReady.get(url);
+      imgReady.delete(url);
+      imgReady.set(url, im);
+    }
+    return hit;
+  }
   const p = new Promise((res, rej) => {
     const im = new Image();
     im.crossOrigin = "anonymous"; // avoid tainting the canvas when drawing photo:// images
-    im.onload = () => res(im);
-    im.onerror = rej;
+    im.onload = () => {
+      const finish = () => {
+        if (!isBlob && imgCache.has(url)) imgReady.set(url, im);
+        res(im);
+      };
+      if (im.decode) im.decode().then(finish, finish);
+      else finish();
+    };
+    im.onerror = (e) => {
+      if (!isBlob) { imgCache.delete(url); imgReady.delete(url); }
+      rej(e);
+    };
     im.src = url;
   });
-  imgCache.set(url, p);
+  if (!isBlob) {
+    imgCache.set(url, p);
+    while (imgCache.size > IMG_CACHE_MAX) {
+      const oldest = imgCache.keys().next().value;
+      imgCache.delete(oldest);
+      imgReady.delete(oldest);
+    }
+  }
   return p;
+}
+
+function fmtPresetSub(pr) {
+  if (!pr) return "";
+  const fmt = pr.format === "avif" ? "AVIF" : pr.format === "webp" ? "WebP" : "JPG";
+  const sz = pr.longEdge > 0 ? `${pr.longEdge}px` : pr.scale && pr.scale !== 100 ? `${pr.scale}%` : "";
+  const lim = pr.targetMB > 0 ? `≤ ${pr.targetMB} MB` : pr.quality > 0 ? `Q ${pr.quality}` : "Max";
+  return [lim, fmt, sz].filter(Boolean).join(" · ");
 }
 
 function toBlobAsync(canvas, type, quality) {
@@ -388,21 +429,23 @@ const swapLabel = (label) => {
   const m = label.match(/^(\d+):(\d+)$/);
   return m ? `${m[2]}:${m[1]}` : label;
 };
-const PAD = 36;
+const PAD = 20;
 const MIN_CROP = 64;
 
-const FILMSTRIP_MIN_H = 92;
+const FILMSTRIP_MIN_H = 64;
 const FILMSTRIP_MAX_H = 184;
 const SIDEBAR_MIN_W = 208;
 const SIDEBAR_MAX_W = 416;
+const META_MIN_W = 248;
+const META_MAX_W = 420;
 
 export {
   NATIVE, photoURL, thumbURL, proxyURL, PROXY_LONG, FLIP_MAX_JUMP, EMPTY_STAMP,
   FULL_RES_SIZE_LIMIT, isFullResEligible, editSrcURL,
   mapStampStrokes, mapRedEyeEdits, bakePreview, cachePreviewToDisk, setDrainFillJobs,
-  uid, clamp, rad, rot, irot, fmtMB, fmtSize, baseName, isUnder, deriveRoot,
-  imgCache, exifCache, loadImage, toBlobAsync, makeSizeSolver, bakeCanvas,
+  uid, clamp, rad, rot, irot, fmtMB, fmtSize, fmtPresetSub, baseName, isUnder, deriveRoot,
+  imgCache, exifCache, getCachedImage, loadImage, toBlobAsync, makeSizeSolver, bakeCanvas,
   isImageFile, walkEntry, filesFromDataTransfer,
   ASPECTS, swapLabel, PAD, MIN_CROP,
-  FILMSTRIP_MIN_H, FILMSTRIP_MAX_H, SIDEBAR_MIN_W, SIDEBAR_MAX_W,
+  FILMSTRIP_MIN_H, FILMSTRIP_MAX_H, SIDEBAR_MIN_W, SIDEBAR_MAX_W, META_MIN_W, META_MAX_W,
 };

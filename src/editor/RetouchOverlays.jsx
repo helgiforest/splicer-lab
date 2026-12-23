@@ -1,15 +1,13 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
-import { findHealSource } from "../../electron/stampTool.mjs";
 import { detectRedEye, REDEYE_DEFAULT_SIZE, REDEYE_DEFAULT_DARKEN } from "../../electron/redEyeTool.mjs";
 import { clamp, rad, rot, irot } from "../utils/photoUtils.js";
 import { MAX_STAMP_DABS } from "./GLImage.jsx";
 
 const CLONE_OUTLINE = "rgba(130,215,255,.95)"; // unselected Clone stroke outline
-const HEAL_OUTLINE = "rgba(120,230,140,.95)";  // unselected Heal stroke outline
 const REMOVE_OUTLINE = "rgba(255,160,90,.95)";  // unselected Remove stroke outline
 const STAMP_MODES = ["clone", "remove"];
 const STAMP_MODE_LABEL = { clone: "Clone", heal: "Heal", remove: "Remove" };
-const outlineFor = (mode) => (mode === "heal" ? HEAL_OUTLINE : mode === "remove" ? REMOVE_OUTLINE : CLONE_OUTLINE);
+const outlineFor = (mode) => (mode === "heal" ? "rgba(120,230,140,.95)" : mode === "remove" ? REMOVE_OUTLINE : CLONE_OUTLINE);
 const STAMP_SOURCE_OFFSET_MULT = 2.5; // default source distance, as a multiple of radius
 const STAMP_MIN_RADIUS = 3;           // image-px floor so a stroke never collapses to zero
 const STAMP_DAB_SPACING = 0.5;        // new dab emitted once the pointer has moved radius*this
@@ -278,7 +276,7 @@ function distToSegment(px, py, ax, ay, bx, by) {
   return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
 }
 
-function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSelectedStroke, snapshot, view, rect, iw, ih, stageRef, toast, brushRadius, feather, opacity, gesturing, editPixelsRef, spaceRef, stampMode, aiMode }) {
+function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSelectedStroke, snapshot, view, rect, iw, ih, stageRef, toast, brushRadius, feather, opacity, autoFeatherOn = true, hideOverlays = false, gesturing, editPixelsRef, spaceRef, stampMode, aiMode }) {
   // reads the CURRENT view (viewRef), not the one this render closed over:
   // a drag's window listeners keep the screenToImage of its pointerdown,
   // and a wheel zoom mid-drag used to map the rest of the drag through the
@@ -412,15 +410,25 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
   // view changes mid-drag (see the zoom layout effect), so what's being
   // dragged stays under the pointer while a wheel zoom moves the photo
   const dragRef = useRef(null);
+  const cleanupDragRef = useRef(null);
+  useEffect(() => () => {
+    if (cleanupDragRef.current) cleanupDragRef.current();
+  }, []);
   const beginWindowDrag = (onMove, onUp) => {
+    if (cleanupDragRef.current) cleanupDragRef.current();
     const drag = dragRef.current = { onMove, ev: null };
     const move = (ev) => { drag.ev = ev; onMove(ev); };
-    const up = (ev) => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       if (dragRef.current === drag) dragRef.current = null;
+      cleanupDragRef.current = null;
+    };
+    const up = (ev) => {
+      cleanup();
       if (onUp) onUp(ev);
     };
+    cleanupDragRef.current = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up, { once: true });
   };
@@ -499,55 +507,17 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     // single curved stroke can sample from itself.
     const otherStrokesObstacles = (excludeIndex) =>
       stamp.flatMap((s, i) => (i === excludeIndex ? [] : s.points.map((p) => ({ x: p.x, y: p.y, radius: s.radius }))));
-    // Heal has no user-chosen source: electron/stampTool.mjs findHealSource
-    // picks it from the photo (on the cached proxy buffer, then scaled back
-    // to original-image px). null if the buffer isn't decoded yet or nothing
-    // fits — callers keep whatever offset they already had.
-    const autoHealOffset = (points, radius, strokeFeatherVal, excludeIndex) => {
-      const px = editPixelsRef.current;
-      if (!px || !points.length) return null;
-      const s = px.scale;
-      const found = findHealSource(
-        px.data, px.width, px.height, 4,
-        points.map((p) => ({ x: p.x * s, y: p.y * s })), radius * s, strokeFeatherVal,
-        otherStrokesObstacles(excludeIndex).map((o) => ({ x: o.x * s, y: o.y * s, radius: o.radius * s })),
-      );
-      return found ? { dx: found.dx / s, dy: found.dy / s } : null;
-    };
 
-    // strokeMeta (dx/dy/radius), obstacles (a plain mutable list of every
-    // existing dab, own-stroke and other-strokes alike, updated in
-    // lockstep with `last` below rather than read back from React state),
-    // and preferred (this stroke's current effective {angle, distMult}, so
-    // it can ease smoothly rather than jump per dab — see pickDabOffset)
-    // are local for the whole gesture regardless of when it commits.
-    // `newPoints` accumulates ONLY this gesture's own new dabs — never
-    // written to `stamp` until pointerup (see beginWindowDrag's onUp
-    // below); `setDraft` drives the destination-only outline preview in
-    // the meantime, so no cloned pixels appear and no source ring/handles
-    // show until the stroke is actually finished.
     let index, isNew, last, strokeMeta, obstacles, preferred, newPoints, strokeFeather;
-    // fixed for the whole gesture (a mid-drag H press must not split a
-    // stroke into two modes); undefined = Clone, the stored default
     const strokeMode = stampMode === "clone" ? undefined : stampMode;
-    // a NEW stroke follows the brush mode; continuing one keeps its own
-    let healStroke = strokeMode === "heal";
+    let healStroke = false;
     let removeStroke = strokeMode === "remove";
-    // heal: one automatic offset for the whole stroke, re-searched as it
-    // grows; remove: no source at all. Neither uses per-dab overrides —
-    // those exist for Clone's manual source.
     const placeDab = (np) => {
       if (healStroke || removeStroke) return np;
       const result = pickDabOffset(strokeMeta, obstacles, np, preferred, editPixelsRef.current, iw, ih);
       preferred = result;
       const isNominal = Math.hypot(result.dx - strokeMeta.dx, result.dy - strokeMeta.dy) < 0.01;
       return isNominal ? np : { ...np, dx: result.dx, dy: result.dy };
-    };
-    const allPoints = () => (isNew ? newPoints : [...stamp[index].points.map((p) => ({ x: p.x, y: p.y })), ...newPoints]);
-    const reHeal = () => {
-      if (!healStroke) return;
-      const o = autoHealOffset(allPoints(), strokeMeta.radius, strokeFeather, index);
-      if (o) strokeMeta = { ...strokeMeta, dx: o.dx, dy: o.dy };
     };
     if (canContinue) {
       index = cont.index;
@@ -572,7 +542,6 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
         obstacles.push({ x: finalPoint.x, y: finalPoint.y, radius: strokeMeta.radius });
         newPoints = [finalPoint];
       }
-      reHeal();
       setDraft({ index, isNew: false, points: newPoints, radius: strokeMeta.radius, dx: strokeMeta.dx, dy: strokeMeta.dy });
     } else {
       setSelectedStroke(null);
@@ -584,23 +553,15 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
       index = stamp.length;
       isNew = true;
       const initialObstacles = otherStrokesObstacles(index);
-      // direction picked contextually (see pickInitialOffset) instead of
-      // always defaulting to due horizontal — that default only happens to
-      // work when the thing being traced runs roughly vertically.
       const initOffset = pickInitialOffset(editPixelsRef.current, { x: sx, y: sy }, brushRadius * STAMP_SOURCE_OFFSET_MULT, initialObstacles, brushRadius, iw, ih);
       strokeMeta = { dx: initOffset.dx, dy: initOffset.dy, radius: brushRadius };
       preferred = { angle: Math.atan2(strokeMeta.dy, strokeMeta.dx), distMult: 1 };
       const firstPoint = { x: sx, y: sy };
       obstacles = [...initialObstacles, { x: sx, y: sy, radius: brushRadius }];
-      // auto-feather: decided once, from what's actually around the first
-      // dab, instead of the flat session default — see autoFeather's own
-      // comment. Falls back to the session slider value if the proxy
-      // buffer hasn't finished decoding yet.
-      strokeFeather = autoFeather(editPixelsRef.current, firstPoint, brushRadius, feather);
+      strokeFeather = autoFeatherOn ? autoFeather(editPixelsRef.current, firstPoint, brushRadius, feather) : feather;
       newPoints = [firstPoint];
       last = firstPoint;
       if (removeStroke) strokeMeta = { ...strokeMeta, dx: 0, dy: 0 };
-      reHeal();
       setDraft({ index, isNew: true, points: newPoints, radius: brushRadius, dx: strokeMeta.dx, dy: strokeMeta.dy, feather: strokeFeather, opacity, mode: strokeMode });
     }
 
@@ -609,13 +570,6 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
       const [cx, cy] = clampToImage(cur.x, cur.y);
       const spacing = brushRadius * STAMP_DAB_SPACING;
       const dist = Math.hypot(cx - last.x, cy - last.y);
-      // a fast drag can jump much further than one dab-spacing between two
-      // consecutive pointermove events (the browser simply samples less
-      // often than the mouse moves) — placing only one dab at the new
-      // position, as this used to do, left a gap the eye reads as separate
-      // circles instead of one continuous stroke. Resampling the straight
-      // segment from the last dab to here at fixed spacing fills that gap
-      // regardless of how far a single tick's jump was.
       const steps = Math.floor(dist / spacing);
       if (steps < 1) return;
       const interpolated = [];
@@ -628,7 +582,6 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
       }
       last = { x: interpolated[interpolated.length - 1].x, y: interpolated[interpolated.length - 1].y };
       newPoints = [...newPoints, ...interpolated];
-      reHeal();
       setDraft((d) => (d ? { ...d, points: newPoints, dx: strokeMeta.dx, dy: strokeMeta.dy } : d));
     }, () => {
       lastStrokeEndRef.current = { index, point: last, at: performance.now() };
@@ -646,8 +599,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
           const room = MAX_STAMP_DABS - dabCount;
           if (room <= 0) return prev;
           const toAdd = newPoints.slice(0, room);
-          // heal: the whole stroke's automatic source was re-searched (reHeal)
-          return prev.map((s, i) => (i === index ? { ...s, points: [...s.points, ...toAdd], ...(healStroke ? { dx: strokeMeta.dx, dy: strokeMeta.dy } : null) } : s));
+          return prev.map((s, i) => (i === index ? { ...s, points: [...s.points, ...toAdd] } : s));
         });
       }
       setSelectedStroke(index);
@@ -739,7 +691,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
         style={{ width: cursorPx, height: cursorPx, opacity: 0 }}
       />
       <svg className="stamp-svg">
-        {stamp.map((stroke, i) => {
+        {!hideOverlays && stamp.map((stroke, i) => {
           // a stroke actively being EXTENDED (continuation drag in
           // progress — see `draft`) shows just its destination outline,
           // same as everything else while the mouse is held; the source
@@ -779,7 +731,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
           return <g key="stamp-draft">{strokeRing("stamp-draft", draft, 0, 0, rPx, ringW, outlineFor(draft.mode))}</g>;
         })()}
       </svg>
-      {stamp.map((stroke, i) => {
+      {!hideOverlays && stamp.map((stroke, i) => {
         if (i !== selectedStroke || (draft && draft.index === i)) return null;
         const rPx = stroke.radius * view.k;
         const anchor = stroke.points[0];
@@ -873,9 +825,11 @@ const REDEYE_CLICK_BOX = 0.05;   // click without a drag: box side as a fraction
 const REDEYE_DRAG_MIN_PX = 4;    // screen px of movement before a press counts as a box drag
 const REDEYE_OUTLINE_STEPS = 48;
 
-function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapshot, view, rect, iw, ih, stageRef, toast, editPixelsRef, spaceRef, newSize, newDarken }) {
+function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapshot, view, rect, iw, ih, stageRef, toast, editPixelsRef, spaceRef, newSize, newDarken, hideOverlays = false }) {
   const [box, setBox] = useState(null); // in-progress drag, image px { x0, y0, x1, y1 }
   const [hoverCursor, setHoverCursor] = useState("crosshair");
+  const cleanupRef = useRef(null);
+  useEffect(() => () => { if (cleanupRef.current) cleanupRef.current(); }, []);
 
   // the current view, not the pointerdown render's (see StampOverlay's)
   const viewRef = useRef(view);
@@ -973,7 +927,9 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
       const up = () => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        cleanupRef.current = null;
       };
+      cleanupRef.current = up;
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
       return;
@@ -988,10 +944,14 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
       const p = screenToImage(ev.clientX, ev.clientY);
       setBox({ x0: p0.x, y0: p0.y, x1: p.x, y1: p.y });
     };
-    const up = (ev) => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       boxDragRef.current = null;
+      cleanupRef.current = null;
+    };
+    const up = (ev) => {
+      cleanup();
       setBox(null);
       if (dragging) {
         const p = screenToImage(ev.clientX, ev.clientY);
@@ -1001,6 +961,7 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
         addFromBox({ x0: p0.x - h, y0: p0.y - h, x1: p0.x + h, y1: p0.y + h });
       }
     };
+    cleanupRef.current = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
   };
@@ -1039,7 +1000,7 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
   return (
     <div className="redeye-overlay" style={{ cursor: hoverCursor }} onPointerMove={onHover} onPointerDown={onDown} onDoubleClick={onDouble}>
       <svg className="stamp-svg">
-        {redeye.map((e, i) => (
+        {!hideOverlays && redeye.map((e, i) => (
           <g key={i}>
             <polygon points={outline(e)} fill="none" stroke="rgba(0,0,0,.55)" strokeWidth="3" />
             <polygon points={outline(e)} fill="none" stroke={i === selectedEye ? "var(--accent)" : "#fff"} strokeWidth="1.4" />
@@ -1052,6 +1013,6 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
 }
 
 export {
-  CLONE_OUTLINE, HEAL_OUTLINE, REMOVE_OUTLINE, STAMP_MODES, STAMP_MODE_LABEL,
+  CLONE_OUTLINE, REMOVE_OUTLINE, STAMP_MODES, STAMP_MODE_LABEL,
   outlineFor, StampOverlay, WBPickOverlay, RedEyeOverlay,
 };

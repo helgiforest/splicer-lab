@@ -493,7 +493,7 @@ function healSource(best, snap, rx0, ry0, rw, rh, width, outer, ringR) {
    pixels actually near its path are a small fraction of that area. The
    Map only ever holds entries for pixels within `radius*(1+feather)` of
    some segment, i.e. proportional to the stroke's own length. */
-function applyStrokeToBuffer(buf, width, height, channels, stroke) {
+function applyStrokeToBuffer(buf, width, height, channels, stroke, precomputedKey = null) {
   const radius = stroke.radius;
   const pts = stroke.points;
   if (!(radius > 0) || !pts || !pts.length) return;
@@ -528,9 +528,11 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke) {
   // bail before allocating the snapshot below.
   if (!box) return;
   const [rx0, ry0, rx1, ry1] = box;
-  // same stroke over the same pixels as last time → write what it wrote
-  const cacheKey = strokeCacheKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1);
-  const diskKey = strokeDiskKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1);
+  // STRICT INVARIANT: finished strokes are indexed by pure geometry-chain
+  // `strokeCanonicalKeys` (zero pixel-byte hash, zero algorithm version tags,
+  // zero runtime flags) — 100% bit-identical across Chromium Display-P3/sRGB,
+  // Node sharp Export, app restarts, and future algorithm updates.
+  const cacheKey = precomputedKey || strokeCanonicalKeys([stroke], width, height)[0];
   // a Remove stroke still waiting for its network result is cached too,
   // but only until the next result lands anywhere (neuralVersion)
   const waitKey = stroke.mode === "remove" ? `${cacheKey}|nv${neuralVersion()}` : null;
@@ -645,7 +647,7 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke) {
     rgb[i * 3] = buf[o]; rgb[i * 3 + 1] = buf[o + 1]; rgb[i * 3 + 2] = buf[o + 2];
   }
   if (removed && !removed.final) strokeCachePut(waitKey, { keys, rgb }, false);
-  else strokeCachePut(cacheKey, { keys, rgb }, true, diskKey);
+  else strokeCachePut(cacheKey, { keys, rgb }, true, cacheKey);
 }
 
 /* the box a stroke reads (footprint + heal ring + clone source), clamped
@@ -681,21 +683,58 @@ function replayStroke(entry, buf, channels) {
 const STROKE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const strokeCache = new Map();
 let strokeCacheBytes = 0;
-/* Version-independent persistent disk key for approved strokes: keyed ONLY by
-   user-authored stroke geometry, mode/aiMode, dimensions, and underlying pixel
-   hash — NEVER by internal algorithm tags (FILL_LOOK / STROKE_LOOK). Future app
-   updates therefore replay existing finished fills verbatim from disk in ~5 ms
-   instead of recomputing or changing already-edited photos. */
-function strokeDiskKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1) {
-  const pts = stroke.points.map((p) => `${p.x},${p.y}${p.dx != null ? `,${p.dx},${p.dy}` : ""}`).join(";");
-  const ai = stroke.mode === "remove" ? `|${stroke.aiMode || neuralState().split("|")[0]}` : "";
-  return `stable|${stroke.mode}|${stroke.radius}|${stroke.feather}|${stroke.opacity}|${stroke.dx},${stroke.dy}|${pts}|${width}x${height}${ai}|${hashRegion(buf, width, channels, rx0, ry0, rx1, ry1)}`;
+/* =========================================================================
+   STRICT IMMUTABILITY RULE FOR SAVED STROKES (DO NOT VIOLATE IN UPDATES):
+   `strokeCanonicalKeys` MUST NEVER include internal algorithm constants
+   (`FILL_LOOK`, `STROKE_LOOK`, `NET_LOOK`, `REMOVE_EDGE_IN`, `HEAL_RING_FRAC`),
+   runtime async flags (`neural.lama`, global `neural.mode`), `readBox`, or
+   raw pixel-byte hashes (which shift ±1 LSB across Display-P3 vs sRGB canvas
+   and Chromium vs libjpeg/Sharp). Each stroke's key is determined solely by
+   its user-authored geometry + any earlier overlapping strokes in `stamp`.
+   ========================================================================= */
+function fnv1aStr(str, seed = 2166136261) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h = Math.imul(h ^ str.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h >>> 0;
 }
-function strokeCacheKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1) {
-  const pts = stroke.points.map((p) => `${p.x},${p.y}${p.dx != null ? `,${p.dx},${p.dy}` : ""}`).join(";");
-  const ai = `${stroke.mode === "remove" ? `${neuralState(stroke.aiMode || null)}|${FILL_LOOK}` : ""}|${STROKE_LOOK}`;
-  // buffer type too: a Uint8ClampedArray rounds the blend, a Buffer truncates it
-  return `${stroke.mode}|${stroke.radius}|${stroke.feather}|${stroke.opacity}|${stroke.dx},${stroke.dy}|${pts}|${width}x${height}x${channels}|${buf.constructor.name}|${ai}|${hashRegion(buf, width, channels, rx0, ry0, rx1, ry1)}`;
+
+function strokeFootprintBox(stroke) {
+  const r = (stroke.radius || 0) * (1 + (Number.isFinite(stroke.feather) ? stroke.feather : DEFAULT_FEATHER)) + 4;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of stroke.points) {
+    const sx = p.x + (p.dx ?? stroke.dx ?? 0), sy = p.y + (p.dy ?? stroke.dy ?? 0);
+    x0 = Math.min(x0, p.x - r, sx - r);
+    y0 = Math.min(y0, p.y - r, sy - r);
+    x1 = Math.max(x1, p.x + r, sx + r);
+    y1 = Math.max(y1, p.y + r, sy + r);
+  }
+  return [x0, y0, x1, y1];
+}
+
+export function strokeCanonicalKeys(stamp, width, height) {
+  const list = normalizeStamp(stamp);
+  const boxes = list.map(strokeFootprintBox);
+  const keys = [];
+  for (let i = 0; i < list.length; i++) {
+    const stroke = list[i];
+    const mode = stroke.mode || "clone";
+    const ai = mode === "remove" ? (stroke.aiMode || "any") : "";
+    const pts = stroke.points
+      .map((p) => `${Math.round(p.x * 10)},${Math.round(p.y * 10)}${p.dx != null ? `,${Math.round(p.dx * 10)},${Math.round(p.dy * 10)}` : ""}`)
+      .join(";");
+    let under = 0;
+    const bi = boxes[i];
+    for (let j = 0; j < i; j++) {
+      const bj = boxes[j];
+      if (bi[0] <= bj[2] && bj[0] <= bi[2] && bi[1] <= bj[3] && bj[1] <= bi[3]) {
+        under = fnv1aStr(keys[j], under || 2166136261);
+      }
+    }
+    keys.push(`sp2|${mode}|${ai}|${Math.round(stroke.radius * 100)}|${Math.round((stroke.feather ?? DEFAULT_FEATHER) * 1000)}|${Math.round((stroke.opacity ?? DEFAULT_OPACITY) * 1000)}|${Math.round((stroke.dx || 0) * 100)},${Math.round((stroke.dy || 0) * 100)}|${pts}|${width}x${height}|u${under}`);
+  }
+  return keys;
 }
 function strokeCachePut(key, entry, final = true, diskKey = null) {
   if (final && strokeCacheSink) strokeCacheSink(diskKey || key, entry);
@@ -711,169 +750,6 @@ function strokeCachePut(key, entry, final = true, diskKey = null) {
   }
 }
 
-/* ============================================================
-   Automatic source for HEAL strokes — Heal has no user-chosen source
-   (Lightroom's Heal picks it for you, the same way: Camera Raw's own
-   "FindRetouchSource" step), so the stroke's (dx, dy) is computed here
-   from the photo instead of dragged by hand. Clone keeps its manual,
-   dragged source — this is only ever called for mode "heal".
-
-   Candidates: HEAL_SRC_ANGLES directions × HEAL_SRC_DIST_MULTS distances
-   around the stroke. A candidate is rejected if its copied area would
-   leave the buffer, overlap the stroke's own footprint (it would copy the
-   very defect being removed), or overlap another stroke (`obstacles`).
-   Survivors are scored, lowest wins:
-     context  — around the ring: destination − source, minus the best-fit
-                PLANE per channel (the heal blend itself removes any tone
-                offset and smooth gradient, so those must not count), then
-                the MEDIAN size of what's left. Low = the source's
-                surrounding STRUCTURE matches the destination's: a source
-                taken along a shadow band, a fold, a horizon continues it
-                (a plain squared difference preferred flat, uniform areas
-                instead, and on a spot inside the shadow under a lip pasted
-                a light "window" into the shadow). Median, so a wire or a
-                spire crossing part of the ring can't dominate.
-     patch    — a light penalty (HEAL_SRC_PATCH_W) on the candidate's
-                interior differing from the median color of the
-                destination's surroundings, against copying in an obvious
-                foreign object
-     distance — a small tie-breaker toward nearer sources
-   The heal blend then removes whatever tone difference remains, so the
-   search only has to get texture and content right.
-   ============================================================ */
-const HEAL_SRC_ANGLES = 24;
-const HEAL_SRC_DIST_MULTS = [1.15, 1.5, 2, 2.7, 3.6, 5, 7]; // × the footprint's WIDTH (2·outer) — not its length: a long
-                                                       // wire needs a small sideways shift, and along-the-stroke
-                                                       // candidates are rejected by the overlap check anyway
-const HEAL_SRC_BAND = 0.6;                             // context band width, × radius
-const HEAL_SRC_SAMPLES = 360;
-const HEAL_SRC_PATCH_W = 0.50;                          // prefer source matching destination brightness & hue
-
-/* Least-squares plane v ≈ a + b·x + c·y through the samples; returns the
-   residuals (falls back to "minus the mean" if the fit is degenerate). */
-function planeResiduals(xs, ys, vs) {
-  const n = vs.length;
-  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sv = 0, sxv = 0, syv = 0;
-  for (let i = 0; i < n; i++) { const x = xs[i], y = ys[i], v = vs[i]; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; sv += v; sxv += x * v; syv += y * v; }
-  const A = [[n, sx, sy], [sx, sxx, sxy], [sy, sxy, syy]], b = [sv, sxv, syv];
-  const det3 = (M) => M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
-  const D = det3(A);
-  if (Math.abs(D) < 1e-9) { const m = sv / n; return vs.map((v) => v - m); }
-  const p = [0, 1, 2].map((col) => det3(A.map((r, i) => r.map((x, j) => (j === col ? b[i] : x)))) / D);
-  return vs.map((v, i) => v - (p[0] + p[1] * xs[i] + p[2] * ys[i]));
-}
-
-function distToPolyline(pts, x, y) {
-  let best = Infinity;
-  const segs = pts.length > 1 ? pts.length - 1 : 1;
-  for (let s = 0; s < segs; s++) {
-    const a = pts[s], b = pts[pts.length > 1 ? s + 1 : 0];
-    const c = closestOnSegment(x, y, a.x, a.y, b.x, b.y);
-    const d = Math.hypot(x - c.x, y - c.y);
-    if (d < best) best = d;
-  }
-  return best;
-}
-
-/* pts/radius/obstacles in this buffer's pixel space. Returns { dx, dy },
-   or null when no candidate fits (tiny buffer, stroke covering most of it). */
-export function findHealSource(buf, width, height, channels, pts, radius, feather, obstacles = []) {
-  if (!pts || !pts.length || !(radius > 0)) return null;
-  const outer = radius * (1 + (Number.isFinite(feather) ? feather : DEFAULT_FEATHER));
-  const band = outer + Math.max(3, radius * HEAL_SRC_BAND);
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const p of pts) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
-  // sample the footprint (hole) and the context band on a grid sized to
-  // land near HEAL_SRC_SAMPLES points each
-  const bandArea = Math.PI * (band * band - outer * outer) + 2 * (band - outer) * Math.hypot(x1 - x0, y1 - y0);
-  const step = Math.max(1, Math.sqrt(bandArea / HEAL_SRC_SAMPLES));
-  const hole = [], ring = [];
-  for (let y = Math.floor(y0 - band); y <= y1 + band; y += step) {
-    for (let x = Math.floor(x0 - band); x <= x1 + band; x += step) {
-      const xi = Math.round(x), yi = Math.round(y);
-      if (xi < 0 || yi < 0 || xi >= width || yi >= height) continue;
-      const d = distToPolyline(pts, xi, yi);
-      if (d <= outer) hole.push(xi, yi);
-      else if (d <= band) ring.push(xi, yi);
-    }
-  }
-  if (hole.length === 0 || ring.length < 6) return null;
-  const px = (x, y, c) => buf[(y * width + x) * channels + c];
-
-  // background reference: per-channel median of the destination's band
-  const med = [0, 1, 2].map((c) => {
-    const v = [];
-    for (let i = 0; i < ring.length; i += 2) v.push(px(ring[i], ring[i + 1], c));
-    return median(v);
-  });
-
-  // footprint occupancy mask (radius outer·1.05) over its own bounding box,
-  // rasterized segment by segment — makes the per-candidate overlap test
-  // O(1) per sample instead of a distance-to-polyline walk (which made a
-  // long wire stroke cost ~50 ms per search)
-  const keep = outer * 1.05;
-  const mx0 = Math.floor(x0 - keep), my0 = Math.floor(y0 - keep);
-  const mw = Math.ceil(x1 + keep) - mx0 + 1, mh = Math.ceil(y1 + keep) - my0 + 1;
-  const mask = new Uint8Array(mw * mh);
-  const segs = pts.length > 1 ? pts.length - 1 : 1;
-  for (let sgi = 0; sgi < segs; sgi++) {
-    const a = pts[sgi], b = pts[pts.length > 1 ? sgi + 1 : 0];
-    const sx0 = Math.max(mx0, Math.floor(Math.min(a.x, b.x) - keep)), sx1 = Math.min(mx0 + mw - 1, Math.ceil(Math.max(a.x, b.x) + keep));
-    const sy0 = Math.max(my0, Math.floor(Math.min(a.y, b.y) - keep)), sy1 = Math.min(my0 + mh - 1, Math.ceil(Math.max(a.y, b.y) + keep));
-    for (let y = sy0; y <= sy1; y++) for (let x = sx0; x <= sx1; x++) {
-      const c = closestOnSegment(x, y, a.x, a.y, b.x, b.y);
-      if (Math.hypot(x - c.x, y - c.y) <= keep) mask[(y - my0) * mw + (x - mx0)] = 1;
-    }
-  }
-  const inFootprint = (x, y) => {
-    const ix = Math.round(x) - mx0, iy = Math.round(y) - my0;
-    return ix >= 0 && iy >= 0 && ix < mw && iy < mh && mask[iy * mw + ix] === 1;
-  };
-
-  const diam = 2 * outer;
-  const cxs = 0.5 * (x0 + x1), cys = 0.5 * (y0 + y1);
-  let best = null;
-  for (const mult of HEAL_SRC_DIST_MULTS) {
-    const dist = diam * mult;
-    for (let k = 0; k < HEAL_SRC_ANGLES; k++) {
-      const ang = (k / HEAL_SRC_ANGLES) * Math.PI * 2;
-      const dx = Math.cos(ang) * dist, dy = Math.sin(ang) * dist;
-      // reject: copied area off-buffer, or overlapping this stroke / others
-      let ok = true;
-      for (let i = 0; i < hole.length && ok; i += 2) {
-        const sx = hole[i] + dx, sy = hole[i + 1] + dy;
-        if (sx < 0 || sy < 0 || sx >= width - 1 || sy >= height - 1) ok = false;
-        else if (inFootprint(sx, sy)) ok = false;
-        else for (const o of obstacles) if (Math.hypot(sx - o.x, sy - o.y) <= o.radius * 1.05) { ok = false; break; }
-      }
-      if (!ok) continue;
-      // fit: dest − source around the ring, minus the best PLANE per channel
-      // (heal's own correction removes any tone offset and smooth gradient),
-      // scored by the robust (median) size of what's left — i.e. "does the
-      // source's surrounding STRUCTURE match", independent of its tone
-      const dl = [[], [], []], xs = [], ys = [];
-      for (let i = 0; i < ring.length; i += 2) {
-        const sx = Math.round(ring[i] + dx), sy = Math.round(ring[i + 1] + dy);
-        if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue;
-        xs.push(ring[i] - cxs); ys.push(ring[i + 1] - cys);
-        for (let c = 0; c < 3; c++) dl[c].push((px(ring[i], ring[i + 1], c) - px(sx, sy, c)) / 255);
-      }
-      const nc = xs.length;
-      if (nc < 6) continue;
-      let context = 0;
-      for (let c = 0; c < 3; c++) context += median(planeResiduals(xs, ys, dl[c]).map(Math.abs));
-      let patch = 0;
-      for (let i = 0; i < hole.length; i += 2) {
-        const sx = Math.round(hole[i] + dx), sy = Math.round(hole[i + 1] + dy);
-        for (let c = 0; c < 3; c++) { const e = (px(sx, sy, c) - med[c]) / 255; patch += e * e; }
-      }
-      const score = context + HEAL_SRC_PATCH_W * patch / (hole.length / 2) + 0.0005 * mult;
-      if (!best || score < best.score) best = { score, dx, dy };
-    }
-  }
-  return best ? { dx: best.dx, dy: best.dy } : null;
-}
-
 /* Mutates buf in place (a Node Buffer or a Uint8ClampedArray alike) and
    returns it. `stamp` is an array of strokes (see header); strokes are
    composited in array order, so a later stroke's source/blend can
@@ -885,11 +761,19 @@ export function findHealSource(buf, width, height, channels, pts, radius, feathe
    it drew is final (every stroke's output is in the stroke cache). */
 let pendingStrokes = 0;
 export function stampPending() { return pendingStrokes; }
+export function applyStampSingle(buf, width, height, channels, stroke, canonicalKey) {
+  pendingStrokes = 0;
+  applyStrokeToBuffer(buf, width, height, channels, stroke, canonicalKey);
+  return buf;
+}
+
 export function applyStampToRGBBuffer(buf, width, height, channels, stamp) {
   pendingStrokes = 0;
   if (isEmptyStamp(stamp)) return buf;
-  for (const stroke of normalizeStamp(stamp)) {
-    applyStrokeToBuffer(buf, width, height, channels, stroke);
+  const list = normalizeStamp(stamp);
+  const keys = strokeCanonicalKeys(list, width, height);
+  for (let i = 0; i < list.length; i++) {
+    applyStrokeToBuffer(buf, width, height, channels, list[i], keys[i]);
   }
   return buf;
 }
@@ -922,32 +806,29 @@ function unpackStrokeEntry(bytes) {
   new Uint8Array(keys.buffer).set(bytes.subarray(4, 4 + n * 4));
   return { keys, rgb: bytes.slice(4 + n * 4) };
 }
-export async function restoreStrokeCache(buf, width, height, channels, stamp, load) {
-  let restored = 0;
-  const unknown = []; // read boxes of strokes not restored: their pixels aren't final here
-  const touches = (b) => unknown.some((u) => b[0] <= u[2] && u[0] <= b[2] && b[1] <= u[3] && u[1] <= b[3]);
-  for (const stroke of normalizeStamp(stamp)) {
-    const radius = stroke.radius, pts = stroke.points;
-    if (!(radius > 0) || !pts || !pts.length) continue;
-    const feather = Number.isFinite(stroke.feather) ? stroke.feather : DEFAULT_FEATHER;
-    const heal = stroke.mode === "heal";
-    const dxs = pts.map((p) => (heal ? stroke.dx : (p.dx ?? stroke.dx)));
-    const dys = pts.map((p) => (heal ? stroke.dy : (p.dy ?? stroke.dy)));
-    const outer = stroke.mode === "remove" ? radius : radius * (1 + feather);
-    const reach = outer + (heal ? Math.max(HEAL_RING_MIN, radius * HEAL_RING_FRAC) : 0);
-    const box = readBox(pts, dxs, dys, reach, width, height);
-    if (!box) continue;
-    if (touches(box)) { unknown.push(box); continue; }
-    const key = strokeCacheKey(stroke, width, height, buf, channels, ...box);
-    const diskKey = strokeDiskKey(stroke, width, height, buf, channels, ...box);
-    let entry = strokeCache.get(key);
-    if (!entry) {
-      entry = unpackStrokeEntry(await load(diskKey)) || unpackStrokeEntry(await load(key));
-      if (!entry) { unknown.push(box); continue; }
-      strokeCachePut(key, entry, false);
-      restored++;
-    }
-    replayStroke(entry, buf, channels);
+export function areStrokesCached(width, height, stamp) {
+  const list = normalizeStamp(stamp);
+  if (!list.length) return true;
+  const keys = strokeCanonicalKeys(list, width, height);
+  for (let i = 0; i < list.length; i++) {
+    if (!(list[i].radius > 0) || !list[i].points?.length) continue;
+    if (!strokeCache.has(keys[i])) return false;
   }
-  return restored;
+  return true;
+}
+
+export async function restoreStrokeCache(width, height, stamp, load) {
+  const list = normalizeStamp(stamp);
+  if (!list.length) return 0;
+  const keys = strokeCanonicalKeys(list, width, height);
+  const results = await Promise.all(list.map(async (stroke, i) => {
+    if (!(stroke.radius > 0) || !stroke.points?.length) return false;
+    const key = keys[i];
+    if (strokeCache.has(key)) return true;
+    const entry = unpackStrokeEntry(await load(key));
+    if (!entry) return false;
+    strokeCachePut(key, entry, false);
+    return true;
+  }));
+  return results.filter(Boolean).length;
 }

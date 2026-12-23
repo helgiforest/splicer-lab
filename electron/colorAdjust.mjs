@@ -431,31 +431,42 @@ function smoothstep(edge0, edge1, x) {
 function srgbToLinear(c) {
   return c <= 0.04045 ? c / 12.92 : Math.pow(Math.max(0, (c + 0.055) / 1.055), 2.4);
 }
-function linearToSrgb(c) {
+function linearToSrgbExact(c) {
   return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(Math.max(0, c), 1 / 2.4) - 0.055;
 }
 
-/* srgbToLinear precomputed for every one of the 256 possible input BYTE
-   values — the buffer this module reads is always 8-bit, so there's no
-   need to call Math.pow twice per channel per pixel when the input only
-   ever takes 256 distinct values. (linearToSrgb, the OUTPUT side, stays
-   a direct call: by then the value is a continuous float, not one of a
-   fixed 256 levels, so a lookup table doesn't apply the same way.) A
-   module-level constant, not part of compileAdjust()'s result — it
-   doesn't depend on any adjust setting, only on the fixed sRGB curve
-   itself, so it's built once total, not once per adjust change. */
 const SRGB_TO_LINEAR_LUT = (() => {
   const t = new Float64Array(256);
   for (let i = 0; i < 256; i++) t[i] = srgbToLinear(i / 255);
   return t;
 })();
 
+const LIN_TO_SRGB_MAX = 4096;
+const LINEAR_TO_SRGB_LUT = (() => {
+  const t = new Float64Array(LIN_TO_SRGB_MAX + 1);
+  for (let i = 0; i <= LIN_TO_SRGB_MAX; i++) t[i] = linearToSrgbExact(i / LIN_TO_SRGB_MAX);
+  return t;
+})();
+
+function linearToSrgb(c) {
+  if (c <= 0) return 0;
+  if (c >= 1) return linearToSrgbExact(c);
+  const f = c * LIN_TO_SRGB_MAX;
+  const i = f | 0;
+  const t = f - i;
+  return LINEAR_TO_SRGB_LUT[i] + (LINEAR_TO_SRGB_LUT[i + 1] - LINEAR_TO_SRGB_LUT[i]) * t;
+}
+
+// Reusable scratch buffers for zero-allocation hot pixel loops
+const _hslScratch = [0, 0, 0];
+const _rgbScratch = [0, 0, 0];
+
 /* r,g,b: 0-255 in, 0-255 out. `c` is a compileAdjust() result. `gd` is
    this pixel's [fine, mid, coarse, darkChannel] guide sample (0..1, see
    computeGuides/sampleGuide) — only read when needsGuides(c); may be
-   omitted otherwise.
-   KEEP IN SYNC WITH the GLSL fragment shader in src/App.jsx (GLImage). */
-export function adjustPixel(r, g, b, c, gd, nx = 0, ny = 0) {
+   omitted otherwise. Optional `out` (length ≥ 3) avoids per-pixel alloc.
+   KEEP IN SYNC WITH the GLSL fragment shader in src/editor/GLImage.jsx. */
+export function adjustPixel(r, g, b, c, gd, nx = 0, ny = 0, out = null) {
   // white balance, exposure, saturation: all physically multiplicative
   // gains on LIGHT, done here in LINEAR space — see this module's header.
   let lr = SRGB_TO_LINEAR_LUT[r], lg = SRGB_TO_LINEAR_LUT[g], lb = SRGB_TO_LINEAR_LUT[b];
@@ -553,7 +564,7 @@ export function adjustPixel(r, g, b, c, gd, nx = 0, ny = 0) {
   let cr = linearToSrgb(Math.max(0, lr)), cg = linearToSrgb(Math.max(0, lg)), cb = linearToSrgb(Math.max(0, lb));
 
   if (c.pv >= 2) {
-    return finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny);
+    return finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny, out);
   }
 
   // contrast: linear pivot around mid-gray
@@ -604,7 +615,7 @@ export function adjustPixel(r, g, b, c, gd, nx = 0, ny = 0) {
     cb = (cb - lo) / denom;
   }
 
-  return applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny);
+  return applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny, out);
 }
 
 /* Texture + Clarity, as one luminance shift added equally to R/G/B (so it
@@ -620,17 +631,18 @@ function detailShift(cr, cg, cb, c, gd, lumIn) {
 
 const HSL_HUE_NORM = [0, 30 / 360, 60 / 360, 120 / 360, 180 / 360, 240 / 360, 280 / 360, 320 / 360, 1];
 
-function rgbToHsl(r, g, b) {
+function rgbToHsl(r, g, b, out) {
   const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
   const l = 0.5 * (mx + mn);
   const d = mx - mn;
-  if (d < 1e-6) return [0, 0, l];
+  if (d < 1e-6) { out[0] = 0; out[1] = 0; out[2] = l; return out; }
   const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
   let h;
   if (mx === r) h = (g - b) / d + (g < b ? 6 : 0);
   else if (mx === g) h = (b - r) / d + 2;
   else h = (r - g) / d + 4;
-  return [h / 6, s, l];
+  out[0] = h / 6; out[1] = s; out[2] = l;
+  return out;
 }
 
 function hue2rgb(p, q, t) {
@@ -643,12 +655,15 @@ function hue2rgb(p, q, t) {
   return p;
 }
 
-function hslToRgb(h, s, l) {
+function hslToRgb(h, s, l, out) {
   h = h - Math.floor(h);
-  if (s <= 1e-6) return [l, l, l];
+  if (s <= 1e-6) { out[0] = l; out[1] = l; out[2] = l; return out; }
   const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
   const p = 2 * l - q;
-  return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3)];
+  out[0] = hue2rgb(p, q, h + 1 / 3);
+  out[1] = hue2rgb(p, q, h);
+  out[2] = hue2rgb(p, q, h - 1 / 3);
+  return out;
 }
 
 function sampleLut(lut, ch, v) {
@@ -661,7 +676,7 @@ function sampleLut(lut, ch, v) {
 /* Shared final stage for both pv 1 & pv 2: Detail Sharpening + Masking,
    Point Tone Curve (RGB + R/G/B), 8-band HSL Color Mixer, and Post-Crop
    Vignette. KEEP IN SYNC WITH GLImage.jsx GL_FRAG. */
-function applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny) {
+function applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny, out) {
   cr = Math.min(1, Math.max(0, cr));
   cg = Math.min(1, Math.max(0, cg));
   cb = Math.min(1, Math.max(0, cb));
@@ -686,7 +701,8 @@ function applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny) {
 
   // 3) 8-band HSL Color Mixer (Lightroom-style piecewise smooth interpolation)
   if (c.useHsl) {
-    const [h, s, l] = rgbToHsl(cr, cg, cb);
+    rgbToHsl(cr, cg, cb, _hslScratch);
+    const h = _hslScratch[0], s = _hslScratch[1], l = _hslScratch[2];
     const satGate = smoothstep(0.0, 0.08, s);
     if (satGate > 1e-4) {
       let i0 = 0;
@@ -701,7 +717,8 @@ function applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny) {
       const nh = h + dh * satGate;
       const ns = Math.min(1, Math.max(0, s * (1 + ds)));
       const nl = Math.min(1, Math.max(0, l + dl * satGate * (1 - Math.abs(2 * l - 1) * 0.5)));
-      [cr, cg, cb] = hslToRgb(nh, ns, nl);
+      hslToRgb(nh, ns, nl, _rgbScratch);
+      cr = _rgbScratch[0]; cg = _rgbScratch[1]; cb = _rgbScratch[2];
     }
   }
 
@@ -720,16 +737,16 @@ function applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny) {
     }
   }
 
-  return [
-    Math.round(Math.min(1, Math.max(0, cr)) * 255),
-    Math.round(Math.min(1, Math.max(0, cg)) * 255),
-    Math.round(Math.min(1, Math.max(0, cb)) * 255),
-  ];
+  const target = out || [0, 0, 0];
+  target[0] = Math.round(Math.min(1, Math.max(0, cr)) * 255);
+  target[1] = Math.round(Math.min(1, Math.max(0, cg)) * 255);
+  target[2] = Math.round(Math.min(1, Math.max(0, cb)) * 255);
+  return target;
 }
 
 /* pv 2's display-referred tail: S-curve contrast, texture/clarity, soft
    whites/blacks, then shared final effects. KEEP IN SYNC WITH GL_FRAG. */
-function finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny) {
+function finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny, out) {
   if (c.contrastS !== 0) {
     const k = c.contrastS, tau = 2 * Math.PI;
     cr = Math.min(1, Math.max(0, cr)); cg = Math.min(1, Math.max(0, cg)); cb = Math.min(1, Math.max(0, cb));
@@ -744,7 +761,7 @@ function finishPv2(cr, cg, cb, c, gd, lumIn, nx, ny) {
     const d = c.whitesAmt * smoothstep(0.45, 1.0, lum) + c.blacksAmt * (1 - smoothstep(0.0, 0.55, lum));
     cr += d; cg += d; cb += d;
   }
-  return applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny);
+  return applyFinalEffects(cr, cg, cb, c, gd, lumIn, nx, ny, out);
 }
 
 /* ============================================================
@@ -849,7 +866,8 @@ function minFilter(src, w, h, r) {
 export function computeGuides(buf, width, height, channels, opts = {}) {
   const scale = opts.scale > 0 ? opts.scale : 1;
   const origDiag = opts.origDiag > 0 ? opts.origDiag : Math.hypot(width, height) / scale;
-  const gs = Math.min(1, GUIDE_MAX_DIM / Math.max(width, height));
+  const maxDim = opts.maxDim > 0 ? opts.maxDim : GUIDE_MAX_DIM;
+  const gs = Math.min(1, maxDim / Math.max(width, height));
   const gw = Math.max(1, Math.round(width * gs)), gh = Math.max(1, Math.round(height * gs));
   const n = gw * gh;
   // area-average into the working copy: perceptual luminance + per-pixel
@@ -928,6 +946,7 @@ export function sampleGuide(guides, x, y, width, height, out) {
    by applyAdjustToRGBBuffer and by parallel worker_threads during export. */
 export function applyAdjustRows(buf, width, height, channels, compiled, guides, yStart = 0, yEnd = height) {
   const gd = guides ? [0, 0, 0, 0] : undefined;
+  const pxOut = [0, 0, 0];
   const y0 = Math.max(0, yStart | 0);
   const y1 = Math.min(height, yEnd | 0);
   const needVig = compiled.vignetteAmt !== 0;
@@ -937,8 +956,8 @@ export function applyAdjustRows(buf, width, height, channels, compiled, guides, 
       const o = (y * width + x) * channels;
       if (gd) sampleGuide(guides, x, y, width, height, gd);
       const nx = needVig ? ((x + 0.5) / width) * 2 - 1 : 0;
-      const [r, g, b] = adjustPixel(buf[o], buf[o + 1], buf[o + 2], compiled, gd, nx, ny);
-      buf[o] = r; buf[o + 1] = g; buf[o + 2] = b;
+      adjustPixel(buf[o], buf[o + 1], buf[o + 2], compiled, gd, nx, ny, pxOut);
+      buf[o] = pxOut[0]; buf[o + 1] = pxOut[1]; buf[o + 2] = pxOut[2];
     }
   }
   return buf;
@@ -959,7 +978,7 @@ export function applyAdjustToRGBBuffer(buf, width, height, channels, adjust, opt
   return applyAdjustRows(buf, width, height, channels, c, guides, 0, height);
 }
 
-/* ---- Auto Tone & Shift+Double-Click Whites/Blacks (Lightroom-style) ---- */
+/* ---- Shift+Double-Click Whites/Blacks (Lightroom-style) ---- */
 function percentileFromHist(hist, total, frac) {
   const target = total * frac;
   let acc = 0;
@@ -968,66 +987,6 @@ function percentileFromHist(hist, total, frac) {
     if (acc >= target) return i / 255;
   }
   return 1;
-}
-
-/* Computes balanced Lightroom-like Light & Shadows settings from an RGB(A)
-   sample buffer (typically the 480px cropped histogram buffer). Returns
-   integer slider values for { exposure, contrast, highlights, shadows,
-   whitePoint, blackPoint }. */
-export function computeAutoTone(buf, width, height, channels = 4) {
-  const n = width * height;
-  if (!n) return { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whitePoint: 0, blackPoint: 0 };
-  const hist = new Uint32Array(256);
-  let meanLin = 0;
-  for (let i = 0; i < n; i++) {
-    const o = i * channels;
-    const r = buf[o], g = buf[o + 1], b = buf[o + 2];
-    const lin = 0.2126 * SRGB_TO_LINEAR_LUT[r] + 0.7152 * SRGB_TO_LINEAR_LUT[g] + 0.0722 * SRGB_TO_LINEAR_LUT[b];
-    meanLin += lin;
-    const lum = Math.min(255, Math.max(0, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
-    hist[lum]++;
-  }
-  meanLin /= n;
-  const p02 = percentileFromHist(hist, n, 0.002);
-  const p05 = percentileFromHist(hist, n, 0.05);
-  const p50 = percentileFromHist(hist, n, 0.50);
-  const p95 = percentileFromHist(hist, n, 0.95);
-  const p998 = percentileFromHist(hist, n, 0.998);
-
-  const clampInt = (v, lo, hi) => Math.round(Math.min(hi, Math.max(lo, v)));
-
-  // 1) Exposure: gently pull median/mean toward balanced midtone (~0.45 sRGB)
-  //    without ruining intentional night scenes (p95 < 0.35) or high-key
-  const targetMid = p95 < 0.38 ? 0.32 : p05 > 0.45 ? 0.56 : 0.46;
-  const curMid = 0.65 * p50 + 0.35 * linearToSrgb(meanLin);
-  const evDelta = Math.log2(Math.max(0.05, srgbToLinear(targetMid)) / Math.max(0.015, srgbToLinear(curMid)));
-  const exposure = clampInt((evDelta / EV_RANGE) * 100 * 0.55, -35, 40);
-
-  // Estimate shifted percentiles after exposure
-  const expGain = Math.pow(2, (exposure / 100) * EV_RANGE);
-  const shift = (v) => linearToSrgb(Math.min(1, srgbToLinear(v) * expGain));
-  const s02 = shift(p02), s05 = shift(p05), s95 = shift(p95), s998 = shift(p998);
-
-  // 2) Highlights & Shadows: tame bright highlights and open crushed shadows
-  let highlights = 0;
-  if (s95 > 0.78) highlights = clampInt(-((s95 - 0.78) / 0.22) * 60, -55, 0);
-  else if (s95 < 0.65) highlights = clampInt(((0.65 - s95) / 0.25) * 20, 0, 20);
-
-  let shadows = 0;
-  if (s05 < 0.18) shadows = clampInt(((0.18 - s05) / 0.18) * 48, 0, 48);
-  else if (s05 > 0.30) shadows = clampInt(-((s05 - 0.30) / 0.25) * 18, -18, 0);
-
-  // 3) Contrast: subtle punch on flat scenes, soften extreme dynamic range
-  const spread = s95 - s05;
-  let contrast = 0;
-  if (spread < 0.65) contrast = clampInt(((0.65 - spread) / 0.35) * 22, 4, 22);
-  else if (spread > 0.86) contrast = clampInt(-((spread - 0.86) / 0.14) * 12, -12, 0);
-
-  // 4) Whites & Blacks: stretch endpoints cleanly toward [0.02, 0.98]
-  const whitePoint = clampInt((0.975 - s998) * 140, -30, 35);
-  const blackPoint = clampInt((0.022 - s02) * 160, -35, 25);
-
-  return { exposure, contrast, highlights, shadows, whitePoint, blackPoint };
 }
 
 /* Lightroom's Shift+Double-Click on Whites or Blacks: finds the slider value
