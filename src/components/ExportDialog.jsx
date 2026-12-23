@@ -7,16 +7,18 @@ import { Tip } from "./ui.jsx";
 /* ============================================================
    EXPORT DIALOG — Photomator Glass (Option A)
    ============================================================ */
-function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onExportNative, toast }) {
+function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, onRunPreset, onExportNative, toast }) {
   const [format, setFormat] = useState("jpeg");
-  const [targetMB, setTargetMB] = useState("2");
+  const [targetMB, setTargetMB] = useState("");
   const [scale, setScale] = useState(100);
+  const [dir, setDir] = useState(null);
   const [estimate, setEstimate] = useState(null);
   const [calculating, setCalculating] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState(null);
   const [showPresetForm, setShowPresetForm] = useState(false);
   const [presetName, setPresetName] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(null); // preset object awaiting delete confirmation
   const [template] = useState("{name}");
   const [keepExif, setKeepExif] = useState(false);
   const presetInputRef = useRef(null);
@@ -28,20 +30,23 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
   const canvasCache = useRef({}); // scale -> canvas (browser fallback)
   const solverCache = useRef({}); // `${scale}|${mime}` -> solve() (browser fallback)
   const single = items.length === 1;
-  const mime = format === "jpeg" ? "image/jpeg" : "image/webp";
-  const targetBytes = Math.max(0.05, parseFloat(targetMB) || 0.05) * 1024 * 1024;
-  const targetMBn = Math.max(0.05, parseFloat(targetMB) || 0.05);
+  const mime = format === "avif" ? "image/avif" : format === "jpeg" ? "image/jpeg" : "image/webp";
+  const parsedMB = parseFloat(targetMB);
+  const hasLimit = targetMB.trim() !== "" && Number.isFinite(parsedMB) && parsedMB > 0;
+  const targetMBn = hasLimit ? Math.max(0.05, parsedMB) : null;
+  const targetBytes = hasLimit ? targetMBn * 1024 * 1024 : Infinity;
 
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === "Escape" && !exporting) {
         e.preventDefault();
-        onClose();
+        if (confirmDelete) setConfirmDelete(null);
+        else onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [exporting, onClose]);
+  }, [exporting, confirmDelete, onClose]);
 
   useEffect(() => {
     if (showPresetForm) presetInputRef.current?.focus();
@@ -109,7 +114,7 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
     if (NATIVE && items.every((it) => it.photo.path)) {
       const serial = items.map((it) => ({ path: it.photo.path, name: it.photo.name, edits: it.edits }));
       onClose();
-      onExportNative(serial, { format, targetMB: targetMBn, scale, template, keepExif });
+      onExportNative(serial, { format, targetMB: targetMBn, scale, dir, template, keepExif });
       return;
     }
 
@@ -148,12 +153,18 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
   const handleSavePreset = async () => {
     if (!presetName.trim() || exporting) return;
     const ok = await onSavePreset({
-      name: presetName.trim(), format, targetMB: targetMBn, scale, template, keepExif,
+      name: presetName.trim(), format, targetMB: targetMBn, scale, dir, template, keepExif,
     });
     if (ok) {
       setPresetName("");
       setShowPresetForm(false);
     }
+  };
+
+  const pickExportFolder = async () => {
+    if (!NATIVE) return;
+    const picked = await window.meridian.pickDir();
+    if (picked) setDir(picked);
   };
 
   const firstPhoto = items[0]?.photo;
@@ -176,7 +187,7 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
             <div className="ex-title">
               {single ? firstPhoto.name : `Export ${items.length} Photos`}
             </div>
-            <div className={`ex-stat ${estimate?.over && !calculating ? "warn" : ""}`}>
+            <div className={`ex-stat ${hasLimit && estimate?.over && !calculating ? "warn" : ""}`}>
               {single ? (
                 <>
                   {calculating && <span className="ex-spin" />}
@@ -194,7 +205,10 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
                   )}
                 </>
               ) : (
-                <span>≤ <strong>{parseFloat(targetMB) || 0} MB</strong> each · {format.toUpperCase()} · {scale}%</span>
+                <span>
+                  {hasLimit ? <>≤ <strong>{targetMBn} MB</strong> each</> : <strong>Max quality</strong>}
+                  {" · "}{format.toUpperCase()} · {scale}%
+                </span>
               )}
             </div>
           </div>
@@ -213,18 +227,34 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
           <div className="ex-section">
             <div className="ex-label">Quick Presets</div>
             <div className="ex-presets">
-              {presets.map((pr) => (
-                <Tip key={pr.id} text={`One-click export → ${baseName(pr.dir)}`}>
-                  <button
-                    className="ex-preset-card"
-                    disabled={exporting}
-                    onClick={() => onRunPreset(pr)}
-                  >
-                    <span className="ex-pr-name">{pr.name}</span>
-                    <span className="ex-pr-sub">≤{pr.targetMB} MB · {pr.format === "jpeg" ? "JPG" : "WebP"}</span>
-                  </button>
-                </Tip>
-              ))}
+              {presets.map((pr) => {
+                const fmtLabel = pr.format === "avif" ? "AVIF" : pr.format === "webp" ? "WebP" : "JPG";
+                return (
+                  <div key={pr.id} className="ex-preset-wrap">
+                    <Tip text={`One-click export → ${baseName(pr.dir)}`}>
+                      <button
+                        className="ex-preset-card"
+                        disabled={exporting}
+                        onClick={() => onRunPreset(pr)}
+                      >
+                        <span className="ex-pr-name">{pr.name}</span>
+                        <span className="ex-pr-sub">{pr.targetMB > 0 ? `≤${pr.targetMB} MB` : "Max"} · {fmtLabel}</span>
+                      </button>
+                    </Tip>
+                    {onDeletePreset && (
+                      <button
+                        type="button"
+                        className="ex-pr-del"
+                        aria-label={`Delete preset ${pr.name}`}
+                        disabled={exporting}
+                        onClick={(e) => { e.stopPropagation(); setConfirmDelete(pr); }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -236,18 +266,7 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
             <div className="ex-seg">
               <button className={format === "jpeg" ? "on" : ""} onClick={() => setFormat("jpeg")}>JPEG</button>
               <button className={format === "webp" ? "on" : ""} onClick={() => setFormat("webp")}>WebP</button>
-            </div>
-          </div>
-
-          <div className="ex-row">
-            <span className="ex-row-k">Max File Size</span>
-            <div className="ex-num">
-              <input
-                type="number" min="0.1" step="0.1" value={targetMB}
-                onChange={(e) => setTargetMB(e.target.value)}
-                aria-label="Max file size in MB"
-              />
-              <span>MB{single ? "" : " ea"}</span>
+              {NATIVE && <button className={format === "avif" ? "on" : ""} onClick={() => setFormat("avif")}>AVIF</button>}
             </div>
           </div>
 
@@ -257,6 +276,21 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
               {[100, 75, 50, 25].map((p) => (
                 <button key={p} className={scale === p ? "on" : ""} onClick={() => setScale(p)}>{p}%</button>
               ))}
+            </div>
+          </div>
+
+          <div className="ex-row">
+            <span className="ex-row-k">
+              Max File Size <span className="ex-opt">optional</span>
+            </span>
+            <div className={`ex-num ${hasLimit ? "" : "muted"}`}>
+              <input
+                type="number" min="0.1" step="0.1" value={targetMB}
+                placeholder="No limit"
+                onChange={(e) => setTargetMB(e.target.value)}
+                aria-label="Max file size in MB (optional)"
+              />
+              {hasLimit && <span>MB{single ? "" : " ea"}</span>}
             </div>
           </div>
 
@@ -275,12 +309,43 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
               />
             </div>
           )}
+
+          {NATIVE && (
+            <div className="ex-row">
+              <span className="ex-row-k">
+                Folder <span className="ex-opt">optional</span>
+              </span>
+              <div className="ex-folder">
+                {dir ? (
+                  <>
+                    <Tip text={dir}>
+                      <button type="button" className="ex-folder-btn set" onClick={pickExportFolder}>
+                        {baseName(dir)}
+                      </button>
+                    </Tip>
+                    <button
+                      type="button"
+                      className="ex-folder-clear"
+                      aria-label="Clear folder"
+                      onClick={() => setDir(null)}
+                    >
+                      ×
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="ex-folder-btn" onClick={pickExportFolder}>
+                    Ask every time
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Contextual warning only when target cannot be met at current scale */}
-        {single && estimate?.over && !calculating && (
+        {single && hasLimit && estimate?.over && !calculating && (
           <div className="ex-warn">
-            Smallest possible at {scale}% is <strong>{fmtMB(estimate.size)}</strong> — lower Scale to hit {targetMB} MB.
+            Smallest possible at {scale}% is <strong>{fmtMB(estimate.size)}</strong> — lower Scale to hit {targetMBn} MB.
           </div>
         )}
 
@@ -290,7 +355,7 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
             <input
               ref={presetInputRef}
               type="text"
-              placeholder="Preset name (picks folder on save)"
+              placeholder={dir ? `Preset name → ${baseName(dir)}` : "Preset name (picks folder on save)"}
               value={presetName}
               onChange={(e) => setPresetName(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") handleSavePreset(); }}
@@ -300,8 +365,31 @@ function ExportDialog({ items, onClose, onSavePreset, presets, onRunPreset, onEx
               disabled={!presetName.trim() || exporting}
               onClick={handleSavePreset}
             >
-              Save…
+              {dir ? "Save" : "Save…"}
             </button>
+          </div>
+        )}
+
+        {/* Preset Delete Confirmation Pop-up */}
+        {confirmDelete && (
+          <div className="ex-confirm-veil" onClick={() => setConfirmDelete(null)}>
+            <div className="ex-confirm" role="alertdialog" aria-label="Delete preset" onClick={(e) => e.stopPropagation()}>
+              <div className="ex-confirm-title">Delete preset “{confirmDelete.name}”?</div>
+              <div className="ex-confirm-sub">This only removes the preset shortcut. Exported files stay on disk.</div>
+              <div className="ex-confirm-actions">
+                <button type="button" className="ex-btn-cancel" onClick={() => setConfirmDelete(null)}>Cancel</button>
+                <button
+                  type="button"
+                  className="ex-btn-danger"
+                  onClick={() => {
+                    onDeletePreset(confirmDelete.id);
+                    setConfirmDelete(null);
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

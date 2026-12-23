@@ -1,7 +1,10 @@
-import { applyAdjustToRGBBuffer } from "../../electron/colorAdjust.mjs";
+import { isDefaultAdjust, applyAdjustToRGBBuffer } from "../../electron/colorAdjust.mjs";
 import { isEmptyStamp, applyStampToRGBBuffer, normalizeStamp } from "../../electron/stampTool.mjs";
 import { isEmptyRedEye, applyRedEyeToRGBBuffer, mapRedEye } from "../../electron/redEyeTool.mjs";
 import { setAsyncFill, fillDeferred } from "../../electron/removeTool.mjs";
+
+let onDrainFillJobs = null;
+function setDrainFillJobs(fn) { onDrainFillJobs = fn; }
 
 const NATIVE = typeof window !== "undefined" && !!window.meridian;
 const photoURL = (absPath) => `photo://${encodeURIComponent(absPath)}`;
@@ -127,7 +130,7 @@ async function bakePreview(srcUrl, origW, origH, edits, maxDim = 560, bg = null)
       if (!isEmptyStamp(stampData)) {
         if (bg) setAsyncFill(true);
         applyStampToRGBBuffer(id.data, outW, outH, 4, mapStampStrokes(stampData, origW, origH, e, s, outW, outH));
-        if (bg) { setAsyncFill(false); bg.deferred = fillDeferred(); drainFillJobs(); }
+        if (bg) { setAsyncFill(false); bg.deferred = fillDeferred(); if (onDrainFillJobs) onDrainFillJobs(); }
       }
       if (!isEmptyRedEye(e.redeye)) {
         applyRedEyeToRGBBuffer(id.data, outW, outH, 4, mapRedEyeEdits(e.redeye, origW, origH, e, s, outW, outH));
@@ -138,7 +141,8 @@ async function bakePreview(srcUrl, origW, origH, edits, maxDim = 560, bg = null)
       ctx.putImageData(id, 0, 0);
     }
     return canvas.toDataURL("image/jpeg", 0.82);
-  } catch {
+  } catch (err) {
+    console.error("bakePreview failed:", err);
     return null;
   }
 }
@@ -395,7 +399,7 @@ const SIDEBAR_MAX_W = 416;
 export {
   NATIVE, photoURL, thumbURL, proxyURL, PROXY_LONG, FLIP_MAX_JUMP, EMPTY_STAMP,
   FULL_RES_SIZE_LIMIT, isFullResEligible, editSrcURL,
-  mapStampStrokes, mapRedEyeEdits, bakePreview, cachePreviewToDisk,
+  mapStampStrokes, mapRedEyeEdits, bakePreview, cachePreviewToDisk, setDrainFillJobs,
   uid, clamp, rad, rot, irot, fmtMB, fmtSize, baseName, isUnder, deriveRoot,
   imgCache, exifCache, loadImage, toBlobAsync, makeSizeSolver, bakeCanvas,
   isImageFile, walkEntry, filesFromDataTransfer,

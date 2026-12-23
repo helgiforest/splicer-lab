@@ -530,6 +530,7 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke) {
   const [rx0, ry0, rx1, ry1] = box;
   // same stroke over the same pixels as last time → write what it wrote
   const cacheKey = strokeCacheKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1);
+  const diskKey = strokeDiskKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1);
   // a Remove stroke still waiting for its network result is cached too,
   // but only until the next result lands anywhere (neuralVersion)
   const waitKey = stroke.mode === "remove" ? `${cacheKey}|nv${neuralVersion()}` : null;
@@ -644,7 +645,7 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke) {
     rgb[i * 3] = buf[o]; rgb[i * 3 + 1] = buf[o + 1]; rgb[i * 3 + 2] = buf[o + 2];
   }
   if (removed && !removed.final) strokeCachePut(waitKey, { keys, rgb }, false);
-  else strokeCachePut(cacheKey, { keys, rgb });
+  else strokeCachePut(cacheKey, { keys, rgb }, true, diskKey);
 }
 
 /* the box a stroke reads (footprint + heal ring + clone source), clamped
@@ -680,14 +681,24 @@ function replayStroke(entry, buf, channels) {
 const STROKE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const strokeCache = new Map();
 let strokeCacheBytes = 0;
+/* Version-independent persistent disk key for approved strokes: keyed ONLY by
+   user-authored stroke geometry, mode/aiMode, dimensions, and underlying pixel
+   hash — NEVER by internal algorithm tags (FILL_LOOK / STROKE_LOOK). Future app
+   updates therefore replay existing finished fills verbatim from disk in ~5 ms
+   instead of recomputing or changing already-edited photos. */
+function strokeDiskKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1) {
+  const pts = stroke.points.map((p) => `${p.x},${p.y}${p.dx != null ? `,${p.dx},${p.dy}` : ""}`).join(";");
+  const ai = stroke.mode === "remove" ? `|${stroke.aiMode || neuralState().split("|")[0]}` : "";
+  return `stable|${stroke.mode}|${stroke.radius}|${stroke.feather}|${stroke.opacity}|${stroke.dx},${stroke.dy}|${pts}|${width}x${height}${ai}|${hashRegion(buf, width, channels, rx0, ry0, rx1, ry1)}`;
+}
 function strokeCacheKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1) {
   const pts = stroke.points.map((p) => `${p.x},${p.y}${p.dx != null ? `,${p.dx},${p.dy}` : ""}`).join(";");
   const ai = `${stroke.mode === "remove" ? `${neuralState(stroke.aiMode || null)}|${FILL_LOOK}` : ""}|${STROKE_LOOK}`;
   // buffer type too: a Uint8ClampedArray rounds the blend, a Buffer truncates it
   return `${stroke.mode}|${stroke.radius}|${stroke.feather}|${stroke.opacity}|${stroke.dx},${stroke.dy}|${pts}|${width}x${height}x${channels}|${buf.constructor.name}|${ai}|${hashRegion(buf, width, channels, rx0, ry0, rx1, ry1)}`;
 }
-function strokeCachePut(key, entry, final = true) {
-  if (final && strokeCacheSink) strokeCacheSink(key, entry);
+function strokeCachePut(key, entry, final = true, diskKey = null) {
+  if (final && strokeCacheSink) strokeCacheSink(diskKey || key, entry);
   const old = strokeCache.get(key);
   if (old) strokeCacheBytes -= old.keys.byteLength + old.rgb.byteLength;
   strokeCache.delete(key);
@@ -928,9 +939,10 @@ export async function restoreStrokeCache(buf, width, height, channels, stamp, lo
     if (!box) continue;
     if (touches(box)) { unknown.push(box); continue; }
     const key = strokeCacheKey(stroke, width, height, buf, channels, ...box);
+    const diskKey = strokeDiskKey(stroke, width, height, buf, channels, ...box);
     let entry = strokeCache.get(key);
     if (!entry) {
-      entry = unpackStrokeEntry(await load(key));
+      entry = unpackStrokeEntry(await load(diskKey)) || unpackStrokeEntry(await load(key));
       if (!entry) { unknown.push(box); continue; }
       strokeCachePut(key, entry, false);
       restored++;

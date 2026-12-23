@@ -95,12 +95,12 @@ export default function SelectiveColor({ hsl, onChange, onStart, hueBins }) {
         <div className={`sl ${row.val !== 0 ? "mod" : ""}`} key={row.key}>
           <div className="sl-head">
             <span className="sl-label">{row.label}</span>
-            <span className="sl-val">{fmtSigned(row.val)}%</span>
+            <span className="sl-val">{fmtSigned(row.val)}</span>
           </div>
           <RangeTrack
             min={-100} max={100} origin={0} value={row.val}
             grad={BAND_GRAD(row.key, bandIdx)}
-            bubble={`${fmtSigned(row.val)}%`}
+            bubble={fmtSigned(row.val)}
             className="adj"
             onPointerDown={onStart}
             onChange={(e) => setVal(row.key, parseFloat(e.target.value))}

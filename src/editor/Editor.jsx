@@ -1189,7 +1189,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
       }
       else if (ev.code === "KeyH" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "stamp") {
         ev.preventDefault();
-        // H cycles Clone → Heal → Remove
+        // H cycles Clone ↔ Remove
         pickStampMode(STAMP_MODES[(STAMP_MODES.indexOf(stampMode) + 1) % STAMP_MODES.length]);
       }
       else if ((ev.key === "Delete" || ev.key === "Backspace") && mode === "stamp" && selectedStroke != null) {
@@ -1353,13 +1353,11 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         {railBtn("crop", mode === "crop" ? "Apply crop (Enter)" : "Crop & straighten", mode === "crop", () => railTool("crop"), mode !== "view" && mode !== "crop")}
         <div className="rail-sep" />
         <div className={`rail-group ${mode === "stamp" ? "engaged" : ""}`}>
-          {railBtn("clone", "Clone (S) — exact copy of a source you place · H cycles modes", mode === "stamp" && stampMode === "clone", () => railTool("stamp", "clone"), mode !== "view" && mode !== "stamp")}
-          {railBtn("heal", "Heal — automatic source, blended into the surrounding tone · H cycles modes", mode === "stamp" && stampMode === "heal", () => railTool("stamp", "heal"), mode !== "view" && mode !== "stamp")}
-          {railBtn("remove", "Remove — content-aware fill, rebuilds the area from around it · H cycles modes", mode === "stamp" && stampMode === "remove", () => railTool("stamp", "remove"), mode !== "view" && mode !== "stamp")}
+          {railBtn("clone", "Clone (S) — exact copy of a source you place · H switches mode", mode === "stamp" && stampMode === "clone", () => railTool("stamp", "clone"), mode !== "view" && mode !== "stamp")}
+          {railBtn("remove", "Remove — content-aware fill, rebuilds the area from around it · H switches mode", mode === "stamp" && stampMode === "remove", () => railTool("stamp", "remove"), mode !== "view" && mode !== "stamp")}
         </div>
         <div className="rail-sep" />
         {railBtn("redeye", "Red eye (E)", mode === "redeye", () => railTool("redeye"), mode !== "view" && mode !== "redeye")}
-        {railBtn("wb", "White balance selector (W) — click something neutral gray or white", wbPicking, toggleWB, false)}
       </div>
     </div>
   );

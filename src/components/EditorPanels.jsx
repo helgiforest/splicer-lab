@@ -505,10 +505,10 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
                     <div className={`sl ${v !== defVal ? "mod" : ""}`} style={dimmed ? { opacity: 0.45 } : undefined} key={f.key}>
                       <div className="sl-head">
                         <span className="sl-label">{f.label}</span>
-                        <span className="sl-val">{minV >= 0 ? `${Math.round(v)}%` : `${fmtSigned(v)}%`}</span>
+                        <span className="sl-val">{minV >= 0 ? `${Math.round(v)}` : fmtSigned(v)}</span>
                       </div>
                       <RangeTrack
-                        min={minV} max={maxV} origin={origV} value={v} grad={f.grad} bubble={minV >= 0 ? `${Math.round(v)}%` : `${fmtSigned(v)}%`}
+                        min={minV} max={maxV} origin={origV} value={v} grad={f.grad} bubble={minV >= 0 ? `${Math.round(v)}` : fmtSigned(v)}
                         className="adj"
                         onPointerDown={onSliderStart}
                         onChange={(e) => setField(f.key, parseFloat(e.target.value))}

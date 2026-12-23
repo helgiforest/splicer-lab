@@ -36,7 +36,6 @@
   - **Basic** — fast algorithmic content-aware fill.
   - **Fast** — local MI-GAN neural inpainting (bundled).
   - **Max** — local LaMa neural inpainting for larger objects (optional one-time 208 MB open-source model download, only with your consent).
-- **Heal:** copies surrounding texture while matching local light and color.
 - **Clone Stamp:** raw pixel-for-pixel copy with size, feather, and opacity controls.
 - **Red-Eye Removal:** click or drag to detect and naturally darken red pupils.
 
@@ -45,7 +44,7 @@
 
 ### Export
 - **Size-targeted export:** enter a target size (e.g. `9 MB`) and Splicer Lab finds the highest quality that fits under it, with a live size estimate.
-- MozJPEG, WebP, and PNG output, plus reusable **Export Presets** for one-click batch export.
+- MozJPEG, WebP, and AVIF (`libaom-av1`) output, plus reusable **Export Presets** for one-click batch export.
 
 ### Formats & Performance
 - Proxy pyramid + on-demand 1:1 tiles keep 200 MP+ files smooth when panning and zooming.

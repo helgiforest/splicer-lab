@@ -829,7 +829,8 @@ button.hud-chip:hover { background: var(--glass-hover); }
   animation: progressin .14s ease;
 }
 .ex-dialog {
-  width: 372px; max-width: calc(100vw - 32px);
+  position: relative;
+  width: 384px; max-width: calc(100vw - 32px);
   background: var(--surface);
   border: 1px solid var(--stroke);
   border-radius: 16px;
@@ -888,15 +889,64 @@ button.hud-chip:hover { background: var(--glass-hover); }
   display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
   gap: 6px;
 }
+.ex-preset-wrap { position: relative; min-width: 0; }
 .ex-preset-card {
+  width: 100%;
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
-  padding: 7px 9px; border-radius: 9px; text-align: left;
+  padding: 7px 22px 7px 9px; border-radius: 9px; text-align: left;
   background: var(--raised); border: 1px solid var(--stroke-soft);
   transition: background .12s, border-color .12s;
   min-width: 0;
 }
 .ex-preset-card:hover { background: var(--hover); border-color: rgba(243,195,79,.45); }
 .ex-preset-card:disabled { opacity: .45; cursor: default; }
+.ex-pr-del {
+  position: absolute; top: 4px; right: 4px;
+  width: 17px; height: 17px; border-radius: 50%; border: 0;
+  background: transparent; color: var(--faint);
+  font-size: 13px; line-height: 1; display: grid; place-items: center;
+  opacity: 0; transition: opacity .12s, background .12s, color .12s;
+}
+.ex-preset-wrap:hover .ex-pr-del, .ex-pr-del:focus-visible { opacity: 1; }
+.ex-pr-del:hover { background: rgba(255,95,86,.18); color: #ff6b63; }
+
+.ex-folder { display: inline-flex; align-items: center; gap: 4px; max-width: 190px; }
+.ex-folder-btn {
+  height: 26px; padding: 0 9px; border-radius: 8px;
+  background: var(--raised); border: 1px solid var(--stroke-soft);
+  color: var(--faint); font-size: 12px; font-weight: 450;
+  max-width: 162px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.ex-folder-btn:hover { background: var(--hover); border-color: var(--stroke); color: var(--text); }
+.ex-folder-btn.set { color: var(--text); font-weight: 500; border-color: var(--stroke); }
+.ex-folder-clear {
+  width: 22px; height: 22px; border-radius: 6px; border: 0;
+  background: transparent; color: var(--muted); font-size: 14px; line-height: 1;
+  display: grid; place-items: center; transition: background .12s, color .12s;
+}
+.ex-folder-clear:hover { background: var(--hover); color: var(--text); }
+
+.ex-confirm-veil {
+  position: absolute; inset: 0; border-radius: 16px; z-index: 20;
+  background: rgba(8, 10, 14, 0.56); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  display: grid; place-items: center; padding: 18px;
+}
+.ex-confirm {
+  width: 296px; max-width: 100%; padding: 14px; border-radius: 13px;
+  background: var(--surface); border: 1px solid var(--stroke);
+  box-shadow: 0 18px 44px rgba(0,0,0,.55);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ex-confirm-title { font-size: 13px; font-weight: 600; color: var(--text); line-height: 1.3; }
+.ex-confirm-sub { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.ex-confirm-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
+.ex-btn-danger {
+  height: 28px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(255,95,86,.45);
+  background: rgba(255,95,86,.16); color: #ff7a72;
+  font-size: 12px; font-weight: 600; transition: background .12s, border-color .12s;
+}
+.ex-btn-danger:hover { background: rgba(255,95,86,.26); border-color: rgba(255,95,86,.7); }
 .ex-pr-name {
   font-size: 12px; font-weight: 550; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
@@ -918,6 +968,7 @@ button.hud-chip:hover { background: var(--glass-hover); }
 }
 .ex-row + .ex-row { border-top: 1px solid var(--stroke-soft); }
 .ex-row-k { font-size: 12.5px; color: var(--text); font-weight: 450; }
+.ex-opt { font-size: 11px; color: var(--faint); font-weight: 400; margin-left: 4px; }
 .ex-seg {
   display: inline-flex; padding: 2px; border-radius: 8px;
   background: var(--raised); border: 1px solid var(--stroke-soft);
@@ -937,13 +988,17 @@ button.hud-chip:hover { background: var(--glass-hover); }
   display: inline-flex; align-items: center; gap: 4px;
   background: var(--raised); border: 1px solid var(--stroke);
   border-radius: 8px; padding: 3px 8px; height: 26px;
+  transition: opacity .14s, border-color .14s;
 }
+.ex-num.muted { opacity: .68; border-color: var(--stroke-soft); }
+.ex-num.muted:focus-within, .ex-num.muted:hover { opacity: 1; }
 .ex-num:focus-within { border-color: var(--accent); }
 .ex-num input {
-  width: 46px; background: transparent; border: 0; outline: none;
+  width: 56px; background: transparent; border: 0; outline: none;
   color: var(--text); font-size: 12px; font-weight: 500;
   text-align: right; font-variant-numeric: tabular-nums;
 }
+.ex-num input::placeholder { color: var(--faint); font-weight: 400; }
 .ex-num input::-webkit-outer-spin-button,
 .ex-num input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .ex-num span { font-size: 11px; color: var(--muted); }

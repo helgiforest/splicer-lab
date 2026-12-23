@@ -12,7 +12,7 @@ import {
   fillsInProgress, inpaint,
 } from "../../electron/removeTool.mjs";
 import { isEmptyRedEye, applyRedEyeToRGBBuffer, mapRedEye } from "../../electron/redEyeTool.mjs";
-import { NATIVE, loadImage } from "../utils/photoUtils.js";
+import { NATIVE, loadImage, setDrainFillJobs } from "../utils/photoUtils.js";
 
 /* ============================================================
    GLImage — WebGL-backed drop-in replacement for a plain <img>.
@@ -366,6 +366,16 @@ function mapRedEyeToTexSpace(redeye, texRegion, texW) {
    slightly behind retouching instead (still correct for the image as a
    whole, just not yet aware of the newest stroke for a moment). */
 const GUIDE_RECOMPUTE_DELAY = 350;
+// Session LRU cache for guide planes (Highlights/Shadows/Texture/Clarity/Dehaze)
+// so reopening or flipping between edited photos renders instantaneously with
+// zero "original flash → edit applied 400ms later" jump.
+const GUIDES_CACHE_MAX = 16;
+const guidesCache = new Map();
+function guidesCachePut(key, val) {
+  guidesCache.delete(key);
+  guidesCache.set(key, val);
+  if (guidesCache.size > GUIDES_CACHE_MAX) guidesCache.delete(guidesCache.keys().next().value);
+}
 
 /* Remove mode's fills, both off the UI thread. PatchMatch: a GLImage
    composite queues it (removeTool's setAsyncFill) and it runs in a Web
@@ -442,6 +452,7 @@ function drainFillJobs() {
   }
   updateFillBusy();
 }
+setDrainFillJobs(drainFillJobs);
 function drainNeuralJobs() {
   if (!NATIVE || !window.meridian?.neuralInpaint) return;
   for (const j of takeNeuralJobs()) {
@@ -573,6 +584,15 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   const unfinishedRef = useRef(null); // the last composite, while some stroke in it is still filling (see adoptOrphan)
   const viewTokenRef = useRef(Symbol("glview"));
 
+  const uploadGuideTexture = useCallback((g, comp, guides) => {
+    const { gl } = g;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, guides.width, guides.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, guides.data);
+    gl.activeTexture(gl.TEXTURE0);
+    guideRef.current = { src: comp.src, version: comp.version, airlight: guides.airlight };
+  }, []);
+
   /* Guide planes for the latest composite (see GUIDE_RECOMPUTE_DELAY).
      Only ever runs when a guide-reading slider is actually in use — draw()
      is what asks for it — so photos edited with per-pixel sliders only
@@ -583,18 +603,17 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       const comp = compositeRef.current;
       const g = glRef.current;
       if (!comp || !g) return;
-      const guides = computeGuides(comp.data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current });
-      const { gl } = g;
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, guides.width, guides.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, guides.data);
-      gl.activeTexture(gl.TEXTURE0);
-      guideRef.current = { src: comp.src, version: comp.version, airlight: guides.airlight };
+      let guides = guidesCache.get(comp.guideKey);
+      if (!guides) {
+        guides = computeGuides(comp.data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current });
+        guidesCachePut(comp.guideKey, guides);
+      }
+      uploadGuideTexture(g, comp, guides);
       // via ref: scheduleDraw is defined below (and itself depends on draw,
       // which depends on this)
       if (redrawRef.current) redrawRef.current();
     }, delay);
-  }, []);
+  }, [uploadGuideTexture]);
   const redrawRef = useRef(null);
 
   const draw = useCallback(() => {
@@ -606,11 +625,29 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     // guides: usable if they belong to this image (possibly one composite
     // behind — see GUIDE_RECOMPUTE_DELAY); (re)computed on demand
     const comp = compositeRef.current;
-    const gr = guideRef.current;
+    let gr = guideRef.current;
     const wantGuides = needsGuides(c);
-    const useGuide = wantGuides && gr && comp && gr.src === comp.src;
-    if (wantGuides && comp && (!gr || gr.version !== comp.version)) {
-      scheduleGuides(gr && gr.src === comp.src ? GUIDE_RECOMPUTE_DELAY : 0);
+    let useGuide = wantGuides && gr && comp && gr.src === comp.src;
+    if (wantGuides && comp && !useGuide) {
+      // First frame for this photo with guide-dependent edits (Shadows/Highlights/
+      // Clarity/Dehaze): never flash an unedited frame first — grab from LRU
+      // cache (0 ms) or compute once synchronously before drawing the first frame.
+      let guides = guidesCache.get(comp.guideKey);
+      if (!guides) {
+        guides = computeGuides(comp.data, comp.width, comp.height, 4, { scale: comp.scale, origDiag: origDiagRef.current });
+        guidesCachePut(comp.guideKey, guides);
+      }
+      uploadGuideTexture(g, comp, guides);
+      gr = guideRef.current;
+      useGuide = true;
+    } else if (wantGuides && comp && gr.version !== comp.version) {
+      const cached = guidesCache.get(comp.guideKey);
+      if (cached) {
+        uploadGuideTexture(g, comp, cached);
+        gr = guideRef.current;
+      } else {
+        scheduleGuides(GUIDE_RECOMPUTE_DELAY);
+      }
     }
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.useProgram(g.prog);
@@ -901,9 +938,11 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     // what the guide planes get computed from (see scheduleGuides); version
     // bumps on every upload so draw() knows the current guides are stale
     const tr = texRegionRef.current;
+    const stampSig = texStamp.length ? `${texStamp.length}:${texStamp.reduce((a, s) => a + s.points.length, 0)}:${unfinishedRef.current ? "p" : "d"}` : "0";
     compositeRef.current = {
       src: p.src,
       version: (compositeRef.current ? compositeRef.current.version : 0) + 1,
+      guideKey: `${p.src}|${p.width}x${p.height}|${stampSig}`,
       data: pixels, width: p.width, height: p.height,
       scale: tr && tr.sw ? p.width / tr.sw : 1,
     };

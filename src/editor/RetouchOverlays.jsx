@@ -7,7 +7,7 @@ import { MAX_STAMP_DABS } from "./GLImage.jsx";
 const CLONE_OUTLINE = "rgba(130,215,255,.95)"; // unselected Clone stroke outline
 const HEAL_OUTLINE = "rgba(120,230,140,.95)";  // unselected Heal stroke outline
 const REMOVE_OUTLINE = "rgba(255,160,90,.95)";  // unselected Remove stroke outline
-const STAMP_MODES = ["clone", "heal", "remove"];
+const STAMP_MODES = ["clone", "remove"];
 const STAMP_MODE_LABEL = { clone: "Clone", heal: "Heal", remove: "Remove" };
 const outlineFor = (mode) => (mode === "heal" ? HEAL_OUTLINE : mode === "remove" ? REMOVE_OUTLINE : CLONE_OUTLINE);
 const STAMP_SOURCE_OFFSET_MULT = 2.5; // default source distance, as a multiple of radius

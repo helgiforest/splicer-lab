@@ -178,6 +178,21 @@ export default function App() {
       // with the library in place, so the scan merges into it
       window.meridian.rescanRoots?.();
       if (missing > 0) toast(`${missing} photo${missing > 1 ? "s" : ""} removed — files no longer on disk`);
+      // Quietly backfill missing cached previews for already-edited photos
+      const needPv = items.filter((it) => it.edits && !it.previewUrl && it.path && it.w && it.h);
+      if (needPv.length) {
+        (async () => {
+          for (const it of needPv) {
+            try {
+              const url = await bakePreview(`photo://${encodeURIComponent(it.path)}?proxy`, it.w, it.h, it.edits, 560);
+              if (url) {
+                cachePreviewToDisk(it.path, url);
+                setPhotos((prev) => prev.map((x) => (x.id === it.id && !x.previewUrl ? { ...x, previewUrl: url } : x)));
+              }
+            } catch {}
+          }
+        })();
+      }
     })();
   }, [toast]);
 
@@ -679,7 +694,7 @@ export default function App() {
     setBusyExport(serial.length > 1 ? `Exporting ${serial.length}…` : "Exporting…");
     try {
       const res = await window.meridian.exportPhotos(serial, {
-        format: opts.format, targetMB: opts.targetMB, scale: opts.scale, dir: null,
+        format: opts.format, targetMB: opts.targetMB, scale: opts.scale, dir: opts.dir || null,
         template: opts.template, keepExif: opts.keepExif,
       });
       if (res.canceled) { setBusyExport(null); return; }
@@ -692,7 +707,7 @@ export default function App() {
   }, [flashBusy]);
 
   const savePreset = useCallback(async (draft) => {
-    const dir = await window.meridian.pickDir();
+    const dir = draft.dir || await window.meridian.pickDir();
     if (!dir) return false;
     setPresets((prev) => [...prev, { ...draft, dir, id: uid() }]);
     toast(`Preset "${draft.name}" saved → ${baseName(dir)}`);
@@ -1115,6 +1130,7 @@ export default function App() {
           items={exportItems}
           onClose={() => setExportItems(null)}
           onSavePreset={NATIVE ? savePreset : null}
+          onDeletePreset={NATIVE ? deletePreset : null}
           presets={NATIVE ? presets : []}
           onRunPreset={(pr) => {
             const ids = exportItems.map((i) => i.photo.id);

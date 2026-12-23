@@ -177,7 +177,7 @@ function callNeural(msg) {
    removeFill), so an entry can only ever match the exact same input. LRU
    by mtime, capped at FILL_CACHE_MAX_BYTES. */
 const FILL_CACHE_VERSION = 1; // bump when a fill's output for the same input changes
-const FILL_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+const FILL_CACHE_MAX_BYTES = 1024 * 1024 * 1024;
 const fillCacheDir = () => path.join(app.getPath("userData"), "fill-cache");
 const fillCacheFile = (key) => path.join(fillCacheDir(), crypto.createHash("sha1").update(`${FILL_CACHE_VERSION}|${key}`).digest("hex") + ".bin");
 async function fillCacheGet(key, len) {
@@ -1026,19 +1026,28 @@ async function bakeRaw(item, scalePct) {
   return rawObj;
 }
 
-function encoderFor(rawObj, format, meta) {
+function encoderFor(rawObj, format, meta, fast = false) {
   const sharp = require("sharp");
   const opts = { raw: { width: rawObj.info.width, height: rawObj.info.height, channels: rawObj.info.channels } };
   // withMetadata() always attaches an sRGB ICC profile (correct colors on
   // wide-gamut displays); meta.exif optionally carries key camera fields
   const md = meta && meta.exif ? { exif: meta.exif } : {};
-  return (q) =>
-    format === "webp"
-      ? sharp(rawObj.data, opts).webp({ quality: q, effort: 5 }).withMetadata(md).toBuffer()
-      : sharp(rawObj.data, opts)
-          .jpeg({ quality: q, mozjpeg: true, chromaSubsampling: q >= 90 ? "4:4:4" : "4:2:0" })
-          .withMetadata(md)
-          .toBuffer();
+  return (q) => {
+    if (format === "avif") {
+      // libaom-av1 via sharp/libheif: visually lossless 4:4:4 at high Q, compact 4:2:0 below
+      return sharp(rawObj.data, opts)
+        .avif({ quality: q, effort: fast ? 3 : 6, chromaSubsampling: q >= 85 ? "4:4:4" : "4:2:0" })
+        .withMetadata(md)
+        .toBuffer();
+    }
+    if (format === "webp") {
+      return sharp(rawObj.data, opts).webp({ quality: q, effort: fast ? 3 : 5 }).withMetadata(md).toBuffer();
+    }
+    return sharp(rawObj.data, opts)
+      .jpeg({ quality: q, mozjpeg: true, chromaSubsampling: q >= 90 ? "4:4:4" : "4:2:0" })
+      .withMetadata(md)
+      .toBuffer();
+  };
 }
 
 /* binary-search encoder quality to fit targetBytes; quality can reach 100 —
@@ -1067,8 +1076,9 @@ async function downscaleRaw(rawObj, maxPixels) {
    log-linear secant interpolation (with midpoint fallback) so typical
    exports finish in 4-5 encodes instead of 8-9 while landing on the exact
    highest quality <= targetBytes. */
-async function encodeToTarget(rawObj, format, targetBytes, meta) {
-  const enc = encoderFor(rawObj, format, meta);
+async function encodeToTarget(rawObj, format, targetBytes, meta, fast = false) {
+  const enc = encoderFor(rawObj, format, meta, fast);
+  const maxQ = format === "avif" ? 90 : 100;
   const cache = new Map();
   const probe = async (q) => {
     if (cache.has(q)) return cache.get(q);
@@ -1077,21 +1087,28 @@ async function encodeToTarget(rawObj, format, targetBytes, meta) {
     return b;
   };
 
-  let lo = 5, hi = 100;
+  // No size limit specified → export at full quality
+  if (!targetBytes || !Number.isFinite(targetBytes) || targetBytes <= 0) {
+    const top = await probe(maxQ);
+    return { buf: top, quality: maxQ, over: false, maxed: true };
+  }
+
+  let lo = 5, hi = maxQ;
   let sLo = null, sHi = null;
   let best = null;
 
-  const b85 = await probe(85);
+  const midQ = Math.min(85, maxQ);
+  const b85 = await probe(midQ);
   if (b85.length <= targetBytes) {
-    lo = 85; sLo = b85.length;
-    best = { buf: b85, quality: 85, over: false, maxed: false };
-    const top = await probe(100);
-    if (top.length <= targetBytes) return { buf: top, quality: 100, over: false, maxed: true };
-    hi = 100; sHi = top.length;
+    lo = midQ; sLo = b85.length;
+    best = { buf: b85, quality: midQ, over: false, maxed: false };
+    const top = await probe(maxQ);
+    if (top.length <= targetBytes) return { buf: top, quality: maxQ, over: false, maxed: true };
+    hi = maxQ; sHi = top.length;
   } else {
-    hi = 85; sHi = b85.length;
+    hi = midQ; sHi = b85.length;
     // Empirical ~2x file size per ~28 quality points
-    const q2 = clampN(Math.round(85 - 28 * Math.log2(b85.length / Math.max(1, targetBytes))), 5, 82);
+    const q2 = clampN(Math.round(midQ - 28 * Math.log2(b85.length / Math.max(1, targetBytes))), 5, midQ - 3);
     const b2 = await probe(q2);
     if (b2.length <= targetBytes) {
       lo = q2; sLo = b2.length;
@@ -1438,7 +1455,7 @@ function uniquePath(dir, fileName) {
 ipcMain.handle("estimate-photo", async (_e, item, opts) => {
   if (!isAllowedPath(item.path)) return { error: "not found" };
   try {
-    const targetBytes = opts.targetMB * 1024 * 1024;
+    const targetBytes = opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null;
     const fullRaw = await bakeCached(item, opts.scale);
     const meta = opts.keepExif ? await exifMetaFor(item.path) : null;
     const fullPixels = fullRaw.info.width * fullRaw.info.height;
@@ -1447,7 +1464,7 @@ ipcMain.handle("estimate-photo", async (_e, item, opts) => {
     // capped ~1400px) downscaled in memory from fullRaw — avoids re-decoding
     // and re-baking the photo from disk a second time.
     const { raw, ratio: sizeRatio } = await downscaleRaw(fullRaw, 1400 * 1400);
-    const res = await encodeToTarget(raw, opts.format, targetBytes / sizeRatio, meta);
+    const res = await encodeToTarget(raw, opts.format, targetBytes ? targetBytes / sizeRatio : null, meta, true);
     const scaledSize = Math.round(res.buf.length * sizeRatio);
     return {
       size: sizeRatio > 1 ? Math.min(scaledSize, res.over ? scaledSize : Math.max(scaledSize, 1)) : res.buf.length,
@@ -1471,7 +1488,7 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
   items = items.filter((it) => isAllowedPath(it.path));
   if (!items.length) return { canceled: true };
   let dir = opts.dir || null;
-  const ext = opts.format === "webp" ? "webp" : "jpg";
+  const ext = opts.format === "avif" ? "avif" : opts.format === "webp" ? "webp" : "jpg";
   if (!dir) {
     if (items.length === 1) {
       const name = buildExportName(items[0], opts.template, ext);
@@ -1480,7 +1497,7 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
       if (res.canceled || !res.filePath) return { canceled: true };
       const raw = await bakeCached(items[0], opts.scale);
       const meta = opts.keepExif ? await exifMetaFor(items[0].path) : null;
-      const enc = await encodeToTarget(raw, opts.format, opts.targetMB * 1024 * 1024, meta);
+      const enc = await encodeToTarget(raw, opts.format, opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null, meta);
       await fsp.writeFile(res.filePath, enc.buf);
       setLastExportDir(path.dirname(res.filePath));
       return { ok: true, dir: lastExportDir, exported: 1 };
@@ -1500,7 +1517,7 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
     try {
       const raw = await bakeCached(it, opts.scale);
       const meta = opts.keepExif ? await exifMetaFor(it.path) : null;
-      const enc = await encodeToTarget(raw, opts.format, opts.targetMB * 1024 * 1024, meta);
+      const enc = await encodeToTarget(raw, opts.format, opts.targetMB > 0 ? opts.targetMB * 1024 * 1024 : null, meta);
       await fsp.writeFile(uniquePath(dir, buildExportName(it, opts.template, ext)), enc.buf);
       exported++;
     } catch {

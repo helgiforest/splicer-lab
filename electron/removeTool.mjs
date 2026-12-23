@@ -340,7 +340,7 @@ const LAMA_HOLE_FRACTION = 0.002;
 // e: the letterbox margin beyond a hole at the photo's edge is hole too)
 const NET_LOOK = { lama: "|c0.6e", gen: "|fluxq4" };
 // part of a Remove stroke's cached OUTPUT key — bump when textureFill changes
-export const FILL_LOOK = "tt12";
+export const FILL_LOOK = "tt15";
 // mode: the user's opt-in choice — "off" (PatchMatch only), "fast" (MI-GAN
 // for every hole), "max" (LaMa for big holes once downloaded), or "gen"
 // (local FLUX.1 Fill on Apple Silicon Metal); null = never asked = off.
@@ -931,20 +931,17 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
 
   // Coherent full-resolution patch synthesis directly in full image `buf`
   // coordinates: ONLY activates on richly textured surroundings (grass,
-  // foliage, clover, gravel) where medium-scale texture energy is high, and
-  // hard-rejects any candidate shift that touches a foreign high-contrast
-  // object (e.g., a patterned bowl next to a smooth sheet).
+  // foliage, clover, gravel, asphalt, film grain) where medium-scale texture
+  // energy is high, and hard-rejects both foreign high-contrast objects AND
+  // out-of-focus bokeh regions (macro DOF) that are softer than the rim.
   let cohDetail = null;
   const cbw = x1 - x0 + 1, cbh = y1 - y0 + 1;
   {
     const LBc = LB[2];
-    // Measure both medium-scale texture energy AND coarse color uniformity of
-    // the ring around the hole: coherent full-res patch synthesis only fires
-    // when the surroundings are ONE uniform rich texture (grass, clover,
-    // foliage, gravel — ringMedTex >= 12 AND ringCoarseStd < 22), never on
-    // mixed city scenes (buildings + sky + asphalt) where a rigid shift would
-    // copy roofs onto a road.
-    const ringTex = [], ringL = [];
+    // Measure texture energy, coarse uniformity, and crisp 2px focus sharpness
+    // right around the hole rim (dOut 4..60px) so macro depth-of-field bokeh
+    // far above/below the subject doesn't drag down the target sharpness.
+    const ringTex = [], ringL = [], rimHF = [];
     const rStep = Math.max(1, Math.floor(srcs.length / 4000));
     for (let k = 0; k < srcs.length; k += rStep) {
       const q = srcs[k];
@@ -952,7 +949,18 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
       ringTex.push(t);
       ringL.push(0.299 * LBc[0][q] + 0.587 * LBc[1][q] + 0.114 * LBc[2][q]);
     }
+    const rimStep = Math.max(1, Math.floor(srcs.length / 12000));
+    for (let k = 0; k < srcs.length; k += rimStep) {
+      const q = srcs[k];
+      if (dOut[q] > 56) continue;
+      const qx = q % bw, qy = (q - qx) / bw;
+      if (qx + 2 >= bw || qy + 2 >= bh) continue;
+      const hf = (Math.abs(P[0][q] - P[0][q + 2]) + Math.abs(P[1][q] - P[1][q + 2]) + Math.abs(P[2][q] - P[2][q + 2])
+        + Math.abs(P[0][q] - P[0][q + 2 * bw]) + Math.abs(P[1][q] - P[1][q + 2 * bw]) + Math.abs(P[2][q] - P[2][q + 2 * bw])) / 6;
+      rimHF.push(hf);
+    }
     const ringMedTex = ringTex.length > 32 ? kthSmallest(Float32Array.from(ringTex), ringTex.length >> 1) : 0;
+    const rimTargetHF = rimHF.length > 32 ? (rimHF.reduce((a, b) => a + b, 0) / rimHF.length) : 0;
     let ringCoarseStd = 999;
     if (ringL.length > 32) {
       let mean = 0;
@@ -962,44 +970,68 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
       for (const v of ringL) v2 += (v - mean) * (v - mean);
       ringCoarseStd = Math.sqrt(v2 / ringL.length);
     }
-    if (ringMedTex >= 12.0 && ringCoarseStd < 22.0) {
+    if (ringMedTex >= 5.5 && ringCoarseStd < 20.0) {
       const inHoleBox = new Uint8Array(cbw * cbh);
       for (let k = 0; k < n; k++) {
         const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
         inHoleBox[(gy - y0) * cbw + (gx - x0)] = 1;
       }
       const isHoleAt = (gx, gy) => gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1 && inHoleBox[(gy - y0) * cbw + (gx - x0)] === 1;
-      let bestC = Infinity, cohDx = 0, cohDy = 0, foundCoh = false;
-      const stepS = Math.max(4, Math.floor(Math.sqrt(n) / 16));
+      // Candidate shifts: 16 radial directions + explicit horizontal same-focus-plane
+      // shifts (sdy ≈ 0), which preserve perspective scale and macro depth-of-field.
+      const candShifts = [];
       for (let ang = 0; ang < 16; ang++) {
         const a = (ang / 16) * Math.PI * 2;
         for (const mult of [1.03, 1.22]) {
-          const sdx = Math.round(Math.cos(a) * cbw * mult);
-          const sdy = Math.round(Math.sin(a) * cbh * mult);
-          if (x0 + sdx < 4 || x1 + sdx >= width - 4 || y0 + sdy < 4 || y1 + sdy >= height - 4) continue;
-          let valid = true, err = 0, texSum = 0, maxLocal = 0, cnt = 0;
-          for (let k = 0; k < n; k += stepS) {
-            const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
-            const sx = gx + sdx, sy = gy + sdy;
-            if (isHoleAt(sx, sy)) { valid = false; break; }
-            const o = (sy * width + sx) * channels;
-            // Local 8px contrast check at source to reject foreign objects
-            const oR = (sy * width + Math.min(width - 1, sx + 4)) * channels;
-            const oD = (Math.min(height - 1, sy + 4) * width + sx) * channels;
-            const loc = (Math.abs(buf[o] - buf[oR]) + Math.abs(buf[o + 1] - buf[oR + 1]) + Math.abs(buf[o + 2] - buf[oR + 2])
-              + Math.abs(buf[o] - buf[oD]) + Math.abs(buf[o + 1] - buf[oD + 1]) + Math.abs(buf[o + 2] - buf[oD + 2])) / 6;
-            if (loc > maxLocal) maxLocal = loc;
-            texSum += loc;
-            err += Math.abs(LBc[0][p] - buf[o]) + Math.abs(LBc[1][p] - buf[o + 1]) + Math.abs(LBc[2][p] - buf[o + 2]);
-            cnt++;
-          }
-          if (!valid || cnt < 12) continue;
-          // Reject shifts whose average or peak texture wildly exceeds the ring (foreign object)
-          const avgTex = texSum / cnt;
-          if (avgTex > ringMedTex * 2.2 + 8 || maxLocal > ringMedTex * 4.5 + 25) continue;
-          const sc = err / cnt + Math.abs(avgTex - ringMedTex) * 1.5 + Math.abs(sdy) * 0.035 + Math.abs(sdx) * 0.004;
-          if (sc < bestC) { bestC = sc; cohDx = sdx; cohDy = sdy; foundCoh = true; }
+          candShifts.push([Math.round(Math.cos(a) * cbw * mult), Math.round(Math.sin(a) * cbh * mult)]);
         }
+      }
+      for (const side of [-1, 1]) {
+        for (const mult of [1.02, 1.15, 1.35]) {
+          for (const dyOff of [0, -Math.round(cbh * 0.12), Math.round(cbh * 0.12)]) {
+            candShifts.push([Math.round(side * cbw * mult), dyOff]);
+          }
+        }
+      }
+      let bestC = Infinity, cohDx = 0, cohDy = 0, foundCoh = false, bestHF = 0;
+      const stepS = Math.max(4, Math.floor(Math.sqrt(n) / 16));
+      for (const [sdx, sdy] of candShifts) {
+        if (x0 + sdx < 6 || x1 + sdx >= width - 6 || y0 + sdy < 6 || y1 + sdy >= height - 6) continue;
+        let valid = true, err = 0, texSum = 0, hfSum = 0, maxLocal = 0, cnt = 0;
+        for (let k = 0; k < n; k += stepS) {
+          const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
+          const sx = gx + sdx, sy = gy + sdy;
+          if (isHoleAt(sx, sy)) { valid = false; break; }
+          const o = (sy * width + sx) * channels;
+          // Compare smoothed local 5-tap color average against LBc (NEVER raw pixel
+          // vs smooth LBc — raw-vs-smooth systematically prefers out-of-focus bokeh!).
+          const oL = (sy * width + (sx - 4)) * channels, oR = (sy * width + (sx + 4)) * channels;
+          const oU = ((sy - 4) * width + sx) * channels, oD = ((sy + 4) * width + sx) * channels;
+          const avgR = (buf[o] + buf[oL] + buf[oR] + buf[oU] + buf[oD]) * 0.2;
+          const avgG = (buf[o + 1] + buf[oL + 1] + buf[oR + 1] + buf[oU + 1] + buf[oD + 1]) * 0.2;
+          const avgB = (buf[o + 2] + buf[oL + 2] + buf[oR + 2] + buf[oU + 2] + buf[oD + 2]) * 0.2;
+          err += Math.abs(LBc[0][p] - avgR) + Math.abs(LBc[1][p] - avgG) + Math.abs(LBc[2][p] - avgB);
+          // 4px contrast for foreign-object check + 2px crispness for DOF matching
+          const loc = (Math.abs(buf[o] - buf[oR]) + Math.abs(buf[o + 1] - buf[oR + 1]) + Math.abs(buf[o + 2] - buf[oR + 2])
+            + Math.abs(buf[o] - buf[oD]) + Math.abs(buf[o + 1] - buf[oD + 1]) + Math.abs(buf[o + 2] - buf[oD + 2])) / 6;
+          if (loc > maxLocal) maxLocal = loc;
+          texSum += loc;
+          const oR2 = (sy * width + (sx + 2)) * channels, oD2 = ((sy + 2) * width + sx) * channels;
+          const hf2 = (Math.abs(buf[o] - buf[oR2]) + Math.abs(buf[o + 1] - buf[oR2 + 1]) + Math.abs(buf[o + 2] - buf[oR2 + 2])
+            + Math.abs(buf[o] - buf[oD2]) + Math.abs(buf[o + 1] - buf[oD2 + 1]) + Math.abs(buf[o + 2] - buf[oD2 + 2])) / 6;
+          hfSum += hf2;
+          cnt++;
+        }
+        if (!valid || cnt < 12) continue;
+        // Reject shifts whose average or extreme peak texture wildly exceeds the ring (foreign object)
+        const avgTex = texSum / cnt;
+        const avgHF = hfSum / cnt;
+        if (avgTex > ringMedTex * 2.4 + 10 || maxLocal > ringMedTex * 8.0 + 55) continue;
+        // Strongly penalize out-of-focus bokeh patches that are noticeably softer than the hole rim!
+        const softPenalty = rimTargetHF > 2 && avgHF < rimTargetHF * 0.88 ? (rimTargetHF - avgHF) * 14 : 0;
+        const hfDiff = rimTargetHF > 0 ? Math.abs(avgHF - rimTargetHF) * 3.5 : 0;
+        const sc = err / cnt + hfDiff + softPenalty + Math.abs(sdy) * 0.04 + Math.abs(sdx) * 0.004;
+        if (sc < bestC) { bestC = sc; cohDx = sdx; cohDy = sdy; foundCoh = true; bestHF = avgHF; }
       }
       if (foundCoh) {
         for (let k = 0; k < n; k++) {
@@ -1017,7 +1049,10 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
             rawC[0][idx] = buf[o]; rawC[1][idx] = buf[o + 1]; rawC[2][idx] = buf[o + 2];
           }
         }
-        const cohSig = Math.min(20, Math.max(10, sigma * 4));
+        // Match the low-pass cutoff of LB[2] (sigma * 6) so adding cohDetail onto
+        // LB[2] reproduces 100% of the source patch's true high & mid frequencies
+        // without double-attenuating medium gravel/pebbles!
+        const cohSig = Math.max(6, sigma * 6);
         cohDetail = [0, 1, 2].map((c) => {
           const low = gaussBlur(rawC[c], cbw, cbh, cohSig);
           const det = new Float32Array(cbw * cbh);
@@ -1086,10 +1121,10 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
         flat[b] = (1 - keep[b]) * (m <= 1.5 ? 1 : m >= 4 ? 0 : (4 - m) / 2.5) * (mf <= 3 ? 1 : mf >= 6 ? 0 : (6 - mf) / 3);
       }
     }
-    // Prefer coherent full-res patch `cohDetail` when available and off structural
-    // edges (preserves 100% sharp grass blades, clover flowers, and natural grain
-    // without seams or multi-patch averaging); fall back to best local displacement `qb`.
-    const useCoh = !!cohDetail && keep[1] < 0.35 && keep[2] < 0.35;
+    // Prefer coherent full-res patch `cohDetail` when available and off real
+    // structural edges (`edgeOf(2, p)` — NOT `eBad`, which spikes precisely
+    // when the neural fill blurred away the texture we want to restore!).
+    const useCoh = !!cohDetail && edgeOf(2, p) < 0.55;
     usedCoh[k] = useCoh ? 1 : 0;
     const cIdx = useCoh ? ((y + by0 - y0) * cbw + (x + bx0 - x0)) : 0;
     for (let c = 0; c < 3; c++) {
@@ -1353,11 +1388,11 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
       const edgeOnly = textureFill(buf, width, height, channels, holeKeys, base, key, 1.5, band, false);
       done = { rgb: addMatchedGrain(buf, width, height, channels, holeKeys, base, key), alpha: edgeOnly ? edgeOnly.alpha : null };
     } else {
-      // detail is missing wherever the base came through a resampling: the
-      // 512² CNN grid, or PatchMatch's downsampled crop (at full scale
-      // PatchMatch copies real pixels and already has it)
-      const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 0;
-      done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, !!sigma)
+      // detail is missing wherever the base came through resampling (512² CNN
+      // grid, downsampled PatchMatch) OR PatchMatch's 7×7 patch averaging on
+      // fine grain/asphalt — always run texture restoration at σ ≥ 1.5.
+      const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 1.5;
+      done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, true)
         // too little photo around to copy from: the old matched noise
         || { rgb: nn ? addMatchedGrain(buf, width, height, channels, holeKeys, base, key) : base, alpha: null };
     }
