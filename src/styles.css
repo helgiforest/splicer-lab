@@ -48,41 +48,6 @@
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
 }
-.app.light {
-  --bg: #F2F2F5;
-  --bg2: #E6E8ED;
-  --surface: #FFFFFF;
-  --raised: #EBECEF;
-  --stroke: #D6D9E0;
-  --stroke-soft: #E5E7EC;
-  --text: #1C1E24;
-  --muted: #5C6270;
-  --faint: #979DA9;
-  --accent: #E0A21F;
-  --accent-ink: #241A03;
-  --danger: #D64545;
-  --hover: #E2E4E9;
-  --seg-on: #FFFFFF;
-  --strip: #E9EAEE;
-  --dim: rgba(238,239,242,.8);
-  --accent-text: #9A6500;
-  --accent-soft: rgba(224,162,31,.16);
-  --focus: rgba(224,162,31,.7);
-  --canvas: #E2E3E8;
-  --glass: rgba(255,255,255,.78);
-  --glass-stroke: rgba(18,20,26,.09);
-  --glass-hi: rgba(255,255,255,.9);
-  --glass-hover: rgba(18,20,26,.06);
-  --glass-shadow: 0 12px 34px rgba(30,34,45,.16), 0 1px 2px rgba(30,34,45,.10);
-  --well: rgba(18,20,26,.06);
-  --track: #DDE0E6;
-  --thumb: #FFFFFF;
-  --thumb-ring: rgba(18,20,26,.22);
-  --tip-bg: #1F2128;
-  --tip-text: #F4F5F7;
-  --kbd-bg: rgba(18,20,26,.06);
-  --kbd-stroke: rgba(18,20,26,.14);
-}
 button { font-family: inherit; cursor: pointer; }
 /* a button clicked with a mouse shouldn't keep a visible focus ring
    afterward — :focus-visible already limits the BROWSER's own ring to
@@ -165,14 +130,12 @@ input, select { font-family: inherit; }
 .thumbslider-track { width: 104px; }
 .thumbslider-track .track { height: 20px; }
 .thumbslider-track .track .fill { background: rgba(255,255,255,.38); }
-.app.light .thumbslider-track .track .fill { background: rgba(18,20,26,.3); }
 
 .sel-pill {
   display: inline-flex; align-items: center; gap: 3px;
   height: 29px; padding: 2px 3px 2px 10px; border-radius: 8px;
   background: rgba(255,255,255,.05); border: 1px solid var(--stroke-soft);
 }
-.app.light .sel-pill { background: rgba(18,20,26,.04); }
 .sel-count {
   font-size: 12px; font-weight: 500; color: var(--text);
   font-variant-numeric: tabular-nums; margin-right: 4px; white-space: nowrap;
@@ -245,7 +208,6 @@ input, select { font-family: inherit; }
   background: var(--raised); border: 1px solid rgba(255,255,255,.1);
   display: block;
 }
-.app.light .side-thumb { border-color: rgba(18,20,26,.12); }
 .side-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 
 .folder-pop {
@@ -695,10 +657,6 @@ input, select { font-family: inherit; }
   background: rgba(243,195,79,.2);
   border-color: rgba(243,195,79,.58);
 }
-.app.light .tool[aria-pressed="true"] {
-  background: rgba(224,162,31,.14);
-  border-color: rgba(200,138,10,.38);
-}
 .tool svg { width: 16px; height: 16px; }
 
 .hud-dock { height: 58px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; padding: 0 12px; container-type: inline-size; }
@@ -763,7 +721,6 @@ button.hud-chip:hover { background: var(--glass-hover); }
   transition: background .12s, border-color .12s;
 }
 .hud-auto:hover:not(:disabled) { background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.2); }
-.app.light .hud-auto:hover:not(:disabled) { background: rgba(18,20,26,.1); border-color: rgba(18,20,26,.18); }
 .hud-auto:disabled { opacity: .5; pointer-events: none; }
 .hud-seg button:hover { color: var(--text); background: var(--glass-hover); }
 .hud-seg button[aria-pressed="true"] { background: var(--seg-on); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.25); }
@@ -791,14 +748,6 @@ button.hud-chip:hover { background: var(--glass-hover); }
 .hud-done:active { transform: translateY(.5px); }
 .hud-done .kbd {
   color: var(--accent-text); background: rgba(243,195,79,.14); border-color: rgba(243,195,79,.28);
-}
-.app.light .hud-done {
-  background: rgba(224,162,31,.12);
-  border-color: rgba(200,138,10,.38);
-}
-.app.light .hud-done:hover {
-  background: rgba(224,162,31,.2);
-  border-color: rgba(200,138,10,.56);
 }
 .edge-auto { display: flex; flex-direction: column; justify-content: center; gap: 3px; padding: 0 8px; flex-shrink: 0; line-height: 1; white-space: nowrap; }
 .edge-auto b { font-size: 12px; font-weight: 600; color: var(--text); }
@@ -865,15 +814,6 @@ button.hud-chip:hover { background: var(--glass-hover); }
   border-color: rgba(243,195,79,.58);
 }
 .btn-export:active { transform: translateY(.5px); }
-.app.light .btn-export {
-  background: rgba(224,162,31,.1);
-  border-color: rgba(200,138,10,.36);
-  box-shadow: 0 1px 2px rgba(18,20,26,.06);
-}
-.app.light .btn-export:hover {
-  background: rgba(224,162,31,.18);
-  border-color: rgba(200,138,10,.55);
-}
 .crumbs { display: flex; align-items: center; gap: 7px; font-size: 13px; white-space: nowrap; min-width: 0; overflow: hidden; }
 .crumbs .roll { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 .crumbs .sep { color: var(--faint); }
@@ -971,7 +911,6 @@ button.hud-chip:hover { background: var(--glass-hover); }
   border-radius: 11px;
   overflow: hidden;
 }
-.app.light .ex-group { background: var(--raised); }
 .ex-row {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 8px 11px; min-height: 38px;
@@ -982,7 +921,6 @@ button.hud-chip:hover { background: var(--glass-hover); }
   display: inline-flex; padding: 2px; border-radius: 8px;
   background: var(--raised); border: 1px solid var(--stroke-soft);
 }
-.app.light .ex-seg { background: rgba(18,20,26,.06); border-color: transparent; }
 .ex-seg button {
   height: 22px; padding: 0 9px; border-radius: 6px; border: 0;
   background: transparent; color: var(--muted);
@@ -999,7 +937,6 @@ button.hud-chip:hover { background: var(--glass-hover); }
   background: var(--raised); border: 1px solid var(--stroke);
   border-radius: 8px; padding: 3px 8px; height: 26px;
 }
-.app.light .ex-num { background: var(--surface); }
 .ex-num:focus-within { border-color: var(--accent); }
 .ex-num input {
   width: 46px; background: transparent; border: 0; outline: none;
@@ -1173,8 +1110,6 @@ button.upd-pill:hover { background: rgba(243,195,79,.18); border-color: rgba(243
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.14); border-radius: 99px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.26); }
-.app.light ::-webkit-scrollbar-thumb { background: rgba(18,20,26,.18); }
-.app.light ::-webkit-scrollbar-thumb:hover { background: rgba(18,20,26,.32); }
 ::-webkit-scrollbar-track { background: transparent; }
 @media (prefers-reduced-motion: reduce) {
   .toast { transition: none !important; animation: none !important; }

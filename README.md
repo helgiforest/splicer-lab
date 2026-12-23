@@ -23,7 +23,7 @@
 ### Library
 - Mirrors your real folders on disk and stays in sync automatically.
 - Collapsible folder tree with cover thumbnails and hover contact-sheet previews.
-- Star ratings (`0`–`5`), Edited filter, dark/light themes, EXIF info panel, and multi-select batch export or reset.
+- Star ratings (`0`–`5`), Edited filter, EXIF info panel, and multi-select batch export or reset.
 - Removing a folder from the sidebar never deletes files from disk.
 
 ### Develop

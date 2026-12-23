@@ -18,7 +18,7 @@ import {
   STAMP_MODES, STAMP_MODE_LABEL, StampOverlay, WBPickOverlay, RedEyeOverlay,
 } from "./RetouchOverlays.jsx";
 
-function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onContextExport, suppressKeys, theme, onToggleTheme, toast, busyExport, filmstripHeight, onFilmstripResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
+function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onContextExport, suppressKeys, toast, busyExport, filmstripHeight, onFilmstripResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
   const stageRef = useRef(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
   const [rect, setRect] = useState(null);
@@ -1607,11 +1607,6 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
         )}
         <Tip text="Reset all edits">
           <button className="btn ghost icon" onClick={reset} aria-label="Reset all edits">{I.reset}</button>
-        </Tip>
-        <Tip text={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}>
-          <button className="btn ghost icon" onClick={onToggleTheme} aria-label="Toggle theme">
-            {theme === "dark" ? I.sun : I.moon}
-          </button>
         </Tip>
         <Tip text={selected && selected.size > 0 ? `Export ${selected.size} selected photos` : "Export this photo"}>
           <button

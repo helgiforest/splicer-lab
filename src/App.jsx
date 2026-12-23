@@ -31,7 +31,6 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState(null);
   const [watchedRoots, setWatchedRoots] = useState([]);
   const [copiedAdjust, setCopiedAdjust] = useState(null);
-  const [theme, setTheme] = useState("dark");
   // AI for Remove (see AI_MODES): null until the user has chosen; aiInfo is
   // main's { cpus, memGB, lamaReady, lamaBytes }; lamaDl: { pct } while
   // LaMa downloads
@@ -141,7 +140,6 @@ export default function App() {
         rating: rec.rating ?? 0,
         url: photoURL(rec.path),
       })));
-      if (settings?.theme === "light") setTheme("light");
       if (Array.isArray(settings?.exportPresets)) setPresets(settings.exportPresets);
       if (typeof settings?.filmstripHeight === "number") setFilmstripHeight(clamp(settings.filmstripHeight, FILMSTRIP_MIN_H, FILMSTRIP_MAX_H));
       if (typeof settings?.sidebarWidth === "number") setSidebarWidth(clamp(settings.sidebarWidth, SIDEBAR_MIN_W, SIDEBAR_MAX_W));
@@ -219,10 +217,10 @@ export default function App() {
     const t = setTimeout(() => {
       // previewUrl is a blob: URL scoped to this session — dead on restart
       const serializable = photos.map(({ url, previewUrl, ...rest }) => rest);
-      window.meridian.saveLibrary(serializable, { theme, exportPresets: presets, filmstripHeight, sidebarWidth, aiMode });
+      window.meridian.saveLibrary(serializable, { exportPresets: presets, filmstripHeight, sidebarWidth, aiMode });
     }, 400);
     return () => clearTimeout(t);
-  }, [photos, libLoaded, theme, presets, filmstripHeight, sidebarWidth, aiMode]);
+  }, [photos, libLoaded, presets, filmstripHeight, sidebarWidth, aiMode]);
 
   /* ---- AI for Remove: mode → the fill code here and in main (export),
      then re-render the fills with the new engine ---- */
@@ -742,7 +740,7 @@ export default function App() {
 
   return (
     <div
-      className={`app ${theme === "light" ? "light" : ""}`}
+      className="app"
       onDragEnter={(e) => { e.preventDefault(); dragCount.current++; setDragOver(true); }}
       onDragLeave={() => { dragCount.current--; if (dragCount.current <= 0) { dragCount.current = 0; setDragOver(false); } }}
       onDragOver={(e) => e.preventDefault()}
@@ -817,15 +815,6 @@ export default function App() {
             )}
           </>
         )}
-        <Tip text={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}>
-          <button
-            className="btn ghost icon"
-            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            aria-label="Toggle theme"
-          >
-            {theme === "dark" ? I.sun : I.moon}
-          </button>
-        </Tip>
       </div>
 
       <div className="body">
@@ -995,8 +984,6 @@ export default function App() {
           siblings={editorSiblings}
           suppressKeys={!!exportItems || !!pendingModelDl}
           busyExport={busyExport}
-          theme={theme}
-          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onClose={() => setEditingId(null)}
           onApply={applyEdits}
           onSwitch={switchEditing}
