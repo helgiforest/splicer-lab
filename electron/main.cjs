@@ -1187,7 +1187,8 @@ ipcMain.handle("lama-download", async (e) => {
    Node/Electron net.fetch (never sets browser com.apple.quarantine!), so on
    macOS the new .app replaces the running bundle cleanly with zero terminal
    commands or Gatekeeper prompts. */
-const GH_RELEASES_API = "https://api.github.com/repos/helgiforest/splicer-lab/releases/latest";
+const GH_REPO = "helgiforest/splicer-lab";
+const GH_LATEST_URL = `https://github.com/${GH_REPO}/releases/latest`;
 let updateInfo = null; // { version, url, assetName, downloadedPath }
 function cmpSemver(a, b) {
   const pa = String(a || "").replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
@@ -1197,17 +1198,19 @@ function cmpSemver(a, b) {
   }
   return 0;
 }
-function pickUpdateAsset(assets) {
-  if (!Array.isArray(assets)) return null;
+function candidateAssetNames(ver) {
   if (process.platform === "darwin") {
     const archTag = process.arch === "arm64" ? "arm64" : "x64";
-    return assets.find((a) => a.name.endsWith(".zip") && a.name.includes(archTag))
-      || assets.find((a) => a.name.endsWith(".zip"))
-      || assets.find((a) => a.name.endsWith(".dmg") && a.name.includes(archTag))
-      || assets.find((a) => a.name.endsWith(".dmg"));
+    return [
+      `Splicer.Lab-${ver}-${archTag}-mac.zip`,
+      `Splicer.Lab-${ver}-${archTag}.dmg`,
+    ];
   }
-  if (process.platform === "win32") return assets.find((a) => a.name.endsWith(".exe"));
-  return assets.find((a) => a.name.endsWith(".AppImage"));
+  if (process.platform === "win32") return [`Splicer.Lab.Setup.${ver}.exe`];
+  return [`Splicer.Lab-${ver}.AppImage`];
+}
+async function ghFetch(url, opts) {
+  try { return await net.fetch(url, opts); } catch { return await fetch(url, opts); }
 }
 function sendUpdateStatus(payload) {
   for (const w of BrowserWindow.getAllWindows()) {
@@ -1216,18 +1219,38 @@ function sendUpdateStatus(payload) {
 }
 async function checkForUpdates() {
   try {
-    let res;
-    const opts = { headers: { "User-Agent": `Splicer-Lab/${app.getVersion()}`, Accept: "application/vnd.github+json" } };
-    try { res = await net.fetch(GH_RELEASES_API, opts); } catch { res = await fetch(GH_RELEASES_API, opts); }
-    if (!res.ok) return { available: false };
-    const rel = await res.json();
-    const latest = String(rel.tag_name || "").replace(/^v/, "");
-    if (!latest || cmpSemver(latest, app.getVersion()) <= 0) return { available: false, version: app.getVersion() };
-    const asset = pickUpdateAsset(rel.assets);
-    if (!asset) return { available: false };
-    updateInfo = { version: latest, url: asset.browser_download_url, assetName: asset.name, size: asset.size || 0, downloadedPath: null };
-    sendUpdateStatus({ state: "available", version: latest, assetName: asset.name });
-    return { available: true, version: latest, assetName: asset.name };
+    // Use GitHub's web /releases/latest 302 redirect instead of api.github.com —
+    // zero API rate limits (never 403s behind shared VPN/NAT IPs).
+    const ua = { "User-Agent": `Splicer-Lab/${app.getVersion()}` };
+    const res = await ghFetch(GH_LATEST_URL, { method: "HEAD", redirect: "manual", headers: ua });
+    let tagUrl = res.headers.get("location") || res.url || "";
+    if (!/\/releases\/tag\//.test(tagUrl)) {
+      const follow = await ghFetch(GH_LATEST_URL, { method: "HEAD", redirect: "follow", headers: ua });
+      tagUrl = follow.url || "";
+    }
+    const m = tagUrl.match(/\/releases\/tag\/v?([^/?#]+)/);
+    const latest = m ? m[1] : "";
+    if (!latest || cmpSemver(latest, app.getVersion()) <= 0) {
+      appendLog(`[main] update check: up to date (current=${app.getVersion()}, latest=${latest || "none"})`);
+      return { available: false, version: app.getVersion() };
+    }
+    let chosen = null;
+    for (const name of candidateAssetNames(latest)) {
+      const url = `https://github.com/${GH_REPO}/releases/download/v${latest}/${encodeURIComponent(name)}`;
+      const head = await ghFetch(url, { method: "HEAD", redirect: "manual", headers: ua });
+      if (head.status === 302 || head.status === 301 || head.ok) {
+        chosen = { name, url };
+        break;
+      }
+    }
+    if (!chosen) {
+      appendLog(`[main] update check: v${latest} found, but no matching asset yet`);
+      return { available: false };
+    }
+    updateInfo = { version: latest, url: chosen.url, assetName: chosen.name, size: 0, downloadedPath: null };
+    appendLog(`[main] update available: v${latest} (${chosen.name})`);
+    sendUpdateStatus({ state: "available", version: latest, assetName: chosen.name });
+    return { available: true, version: latest, assetName: chosen.name };
   } catch (err) {
     appendLog(`[main] update check failed: ${err?.message || err}`);
     return { available: false };
