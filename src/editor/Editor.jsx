@@ -1024,6 +1024,10 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
     if (!autoCommitMounted.current) { autoCommitMounted.current = true; return undefined; }
     clearTimeout(autoCommitTimer.current);
     autoCommitTimer.current = setTimeout(() => {
+      if (fillsInProgress() > 0) {
+        rebakeArmed.current = true;
+        return;
+      }
       const bg = {};
       buildEdits(bg).then(([e, preview]) => {
         onApply(e, preview);
@@ -1440,25 +1444,39 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
             />)}
           </>
         )}
-        {NATIVE && stampMode === "remove" && (
-          <>
-            <div className="hsep" />
-            <div className="hud-seg">
-              {AI_MODES.map((m) => {
-                const needsDl = m.key === "max" && aiInfo && !aiInfo.lamaReady;
-                const isAi = m.key !== "off";
-                return (
-                  <Tip key={m.key} text={needsDl ? `${m.tip} · click to review & download` : m.tip}>
-                    <button aria-pressed={(aiMode || "off") === m.key} onClick={() => onAiMode(m.key)}>
-                      {isAi && <span className="ai-spark">✦</span>}
-                      {m.label}{needsDl && !lamaDl && " ↓"}
-                    </button>
-                  </Tip>
-                );
-              })}
-            </div>
-          </>
-        )}
+        {NATIVE && stampMode === "remove" && (() => {
+          const selRemove = selectedStroke != null && stamp[selectedStroke]?.mode === "remove" ? stamp[selectedStroke] : null;
+          const activeAiMode = (selRemove?.aiMode ?? aiMode) || "off";
+          return (
+            <>
+              <div className="hsep" />
+              <div className="hud-seg">
+                {AI_MODES.map((m) => {
+                  const needsDl = m.key === "max" && aiInfo && !aiInfo.lamaReady;
+                  const isAi = m.key !== "off";
+                  return (
+                    <Tip key={m.key} text={needsDl ? `${m.tip} · click to review & download` : m.tip}>
+                      <button
+                        aria-pressed={activeAiMode === m.key}
+                        onClick={() => {
+                          if (needsDl) { onAiMode(m.key); return; }
+                          if (selRemove) {
+                            snapshot();
+                            setStamp((prev) => prev.map((s, i) => (i === selectedStroke ? { ...s, aiMode: m.key } : s)));
+                          }
+                          onAiMode(m.key);
+                        }}
+                      >
+                        {isAi && <span className="ai-spark">✦</span>}
+                        {m.label}{needsDl && !lamaDl && " ↓"}
+                      </button>
+                    </Tip>
+                  );
+                })}
+              </div>
+            </>
+          );
+        })()}
         <div className="hsep" />
         {doneBtn}
       </div>
@@ -1717,6 +1735,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onExport, onExpor
                 editPixelsRef={editPixelsRef}
                 spaceRef={spaceRef}
                 stampMode={stampMode}
+                aiMode={aiMode}
               />
             )}
             {mode === "view" && wbPicking && (

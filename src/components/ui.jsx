@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useLayoutEffect, cloneElement, Children } from "react";
+import { memo, useState, useRef, useEffect, useLayoutEffect, cloneElement, Children } from "react";
 import { createPortal } from "react-dom";
 import { clamp } from "../utils/photoUtils.js";
 
@@ -191,23 +191,26 @@ function CtxMenu(props) {
 }
 
 /* image that fades in over the skeleton shimmer; no flash for cached files */
-function Thumb({ src, alt }) {
+const Thumb = memo(function Thumb({ src, alt }) {
+  const [loaded, setLoaded] = useState(false);
   const r = useRef(null);
   useLayoutEffect(() => {
-    if (r.current?.complete) r.current.style.opacity = 1;
-  });
+    if (r.current?.complete && r.current.naturalWidth > 0) setLoaded(true);
+    else setLoaded(false);
+  }, [src]);
   return (
     <img
       ref={r}
       src={src}
       alt={alt || ""}
       loading="lazy"
+      decoding="async"
       draggable={false}
-      style={{ opacity: 0, transition: "opacity .18s" }}
-      onLoad={(e) => { e.currentTarget.style.opacity = 1; }}
+      className={loaded ? "thumb-img loaded" : "thumb-img"}
+      onLoad={() => setLoaded(true)}
     />
   );
-}
+});
 
 export {
   I, Tip, Stars, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, SPARKLE, TOOL_ICON,

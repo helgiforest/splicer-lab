@@ -340,7 +340,7 @@ const LAMA_HOLE_FRACTION = 0.002;
 // e: the letterbox margin beyond a hole at the photo's edge is hole too)
 const NET_LOOK = { lama: "|c0.6e", gen: "|fluxq4" };
 // part of a Remove stroke's cached OUTPUT key — bump when textureFill changes
-export const FILL_LOOK = "tt11";
+export const FILL_LOOK = "tt12";
 // mode: the user's opt-in choice — "off" (PatchMatch only), "fast" (MI-GAN
 // for every hole), "max" (LaMa for big holes once downloaded), or "gen"
 // (local FLUX.1 Fill on Apple Silicon Metal); null = never asked = off.
@@ -351,14 +351,18 @@ const NEURAL_RESULTS_MAX = 32, NEURAL_PENDING_MAX = 16;
 export function setNeuralEnabled(on) { neural.enabled = !!on; }
 export function setNeuralMode(mode, lamaReady, genReady = false) { neural.mode = mode; neural.lama = !!lamaReady; neural.gen = !!genReady; neural.version++; }
 /* what a Remove stroke's final look depends on besides its pixels */
-export function neuralState() { return `${neural.mode}|${neural.lama}|${neural.gen}${NET_LOOK.lama}`; }
+export function neuralState(modeOverride = null) {
+  const m = modeOverride ?? neural.mode;
+  return `${m}|${neural.lama}|${neural.gen}${NET_LOOK.lama}`;
+}
 /* bumped whenever a network result lands (or the mode changes): a stroke
    still waiting for one may look different after it */
 export function neuralVersion() { return neural.version; }
-function engineFor(holePx, bufferPx) {
-  if (neural.mode === "gen") return neural.gen ? "gen" : (neural.lama ? "lama" : "migan");
-  if (neural.mode === "fast") return "migan";
-  if (neural.mode === "max") return neural.lama && holePx / bufferPx > LAMA_HOLE_FRACTION ? "lama" : "migan";
+function engineFor(holePx, bufferPx, modeOverride = null) {
+  const m = modeOverride ?? neural.mode;
+  if (m === "gen") return neural.gen ? "gen" : (neural.lama ? "lama" : "migan");
+  if (m === "fast") return "migan";
+  if (m === "max") return neural.lama && holePx / bufferPx > LAMA_HOLE_FRACTION ? "lama" : "migan";
   return null;
 }
 export function takeNeuralJobs() {
@@ -693,20 +697,76 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
   // a difference well above that is a real one
   const lpNoise = grain / (3.5 * sigma) + 0.75;
 
-  // the edge: agreement of the original with the fill, on the low-pass of both
+  // Object-aware mask tightening + edge blending:
+  // 1) Never bleed past the painted outline.
+  // 2) If the user painted generously around a smaller object (e.g. a blemish
+  //    on skin or a person in water), flood-fill inward from the stroke border
+  //    across pixels where the original already matches the predicted clean
+  //    background — keeping the untouched skin/water 100% original and only
+  //    replacing the actual object + a tight feathered halo around it.
   const alpha = new Float32Array(n).fill(1);
   if (band > 0) {
     const LP = P.map((p) => gaussBlur(p, bw, bh, sigma));
     const dIn = chamfer(bw, bh, (i) => hole[i] < 0 && !outside[i]);
     const agreeTol = 3 * lpNoise + 2.5;
+    const bgTol = Math.max(7.5, 3.6 * lpNoise + 4.2);
+    const diffArr = new Float32Array(N);
+    const bgReach = new Uint8Array(N);
+    const q = new Int32Array(N);
+    let qh = 0, qt = 0;
+
     for (let p = 0; p < N; p++) {
       const i = hole[p];
       if (i < 0) continue;
-      const e = dIn[p] - 0.5;
-      if (e >= band) continue;
-      const g = e <= 0 ? 0 : (e / band) * (e / band) * (3 - 2 * (e / band));
       const diff = (Math.abs(LP[0][p] - L0[p]) + Math.abs(LP[1][p] - L1[p]) + Math.abs(LP[2][p] - L2[p])) / 3;
-      alpha[i] = 1 - (1 - g) * Math.exp(-((diff / agreeTol) ** 2));
+      diffArr[p] = diff;
+      // Seed BFS along the inner rim of the stroke where original matches predicted background
+      if (dIn[p] <= 1.5 && diff < bgTol) {
+        bgReach[p] = 1;
+        q[qt++] = p;
+      }
+    }
+    while (qh < qt) {
+      const p = q[qh++];
+      const x = p % bw, y = (p - x) / bw;
+      if (x > 0) { const nb = p - 1; if (hole[nb] >= 0 && !bgReach[nb] && diffArr[nb] < bgTol) { bgReach[nb] = 1; q[qt++] = nb; } }
+      if (x + 1 < bw) { const nb = p + 1; if (hole[nb] >= 0 && !bgReach[nb] && diffArr[nb] < bgTol) { bgReach[nb] = 1; q[qt++] = nb; } }
+      if (y > 0) { const nb = p - bw; if (hole[nb] >= 0 && !bgReach[nb] && diffArr[nb] < bgTol) { bgReach[nb] = 1; q[qt++] = nb; } }
+      if (y + 1 < bh) { const nb = p + bw; if (hole[nb] >= 0 && !bgReach[nb] && diffArr[nb] < bgTol) { bgReach[nb] = 1; q[qt++] = nb; } }
+    }
+
+    let coreCount = 0;
+    for (let p = 0; p < N; p++) if (hole[p] >= 0 && !bgReach[p]) coreCount++;
+    // Only tighten when a distinct object core exists inside a larger stroke
+    // (fallback to full stroke for very faint/low-contrast smudges).
+    const useTight = coreCount >= 12 && coreCount < n * 0.92;
+    let dObj = null, keepR = 0, fadeR = 0;
+    if (useTight) {
+      dObj = chamfer(bw, bh, (i) => hole[i] >= 0 && !bgReach[i]);
+      keepR = Math.max(3, Math.min(10, Math.round(Math.sqrt(coreCount) * 0.12)));
+      fadeR = Math.max(3, Math.min(8, Math.round(band)));
+    }
+
+    for (let p = 0; p < N; p++) {
+      const i = hole[p];
+      if (i < 0) continue;
+      let a = 1;
+      if (useTight) {
+        const d = dObj[p];
+        if (d >= keepR + fadeR) {
+          a = 0;
+        } else if (d > keepR) {
+          const t = (d - keepR) / fadeR;
+          a = 1 - t * t * (3 - 2 * t);
+        }
+      }
+      const e = dIn[p] - 0.5;
+      if (e < band && a > 0) {
+        const g = e <= 0 ? 0 : (e / band) * (e / band) * (3 - 2 * (e / band));
+        const aEdge = 1 - (1 - g) * Math.exp(-((diffArr[p] / agreeTol) ** 2));
+        if (aEdge < a) a = aEdge;
+      }
+      alpha[i] = a;
     }
   }
   if (!transfer) return { rgb: base, alpha };
@@ -1217,7 +1277,7 @@ function makeEntry(key, w, h, pm, hole) {
   return entry;
 }
 
-export function removeFill(buf, width, height, channels, holeKeys, strokeKey, band = 0) {
+export function removeFill(buf, width, height, channels, holeKeys, strokeKey, band = 0, modeOverride = null) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const key of holeKeys) {
     const x = key % width, y = (key - x) / width;
@@ -1255,12 +1315,21 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     entry = makeEntry(key, w, h, Uint8ClampedArray.from(img), hole);
   }
 
-  const engine = engineFor(holeKeys.length, width * height);
+  const engine = engineFor(holeKeys.length, width * height, modeOverride);
   const nkey = engine && `${key}|${engine}${NET_LOOK[engine] || ""}`;
   const nn = engine ? neural.results.get(nkey) : null;
-  if (engine && !nn && neural.enabled && !neural.inflight.has(nkey) && !neural.pending.has(nkey) && !neural.failed.has(nkey)) {
-    neural.pending.set(nkey, { key: nkey, w, h, rgb: entry.input, hole: entry.hole, engine });
-    if (neural.pending.size > NEURAL_PENDING_MAX) neural.pending.delete(neural.pending.keys().next().value);
+  if (engine && !nn && neural.enabled && !neural.failed.has(nkey)) {
+    if (!neural.inflight.has(nkey) && !neural.pending.has(nkey)) {
+      neural.pending.set(nkey, { key: nkey, w, h, rgb: entry.input, hole: entry.hole, engine });
+      if (neural.pending.size > NEURAL_PENDING_MAX) neural.pending.delete(neural.pending.keys().next().value);
+    }
+    // In interactive on-screen mode, wait for the AI result instead of flashing
+    // a rough PatchMatch preview first — keep the original visible under the
+    // outline + "Filling…" spinner, then reveal the final fill in one step.
+    if (fill.async) {
+      fill.waiting.push([cx0, cy0, cx1, cy1]);
+      return null;
+    }
   }
 
   // base: the network's fill if there is one, else PatchMatch's — sampled

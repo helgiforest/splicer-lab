@@ -341,6 +341,7 @@ function mapStampToTexSpace(stamp, texRegion, texW) {
     feather: s.feather,
     opacity: s.opacity,
     mode: s.mode,
+    ...(s.aiMode ? { aiMode: s.aiMode } : null),
     points: s.points.map((p) => ({
       x: (p.x - texRegion.sx) * s0, y: (p.y - texRegion.sy) * s0,
       // per-dab offset override (see stampTool.mjs header) — a relative
@@ -376,10 +377,15 @@ const GUIDE_RECOMPUTE_DELAY = 350;
    image may be taken by the deep-zoom tile's drain, or vice versa — the
    module queues are shared). */
 const fillRedraws = new Set();
-// number of fills still running, for the "Filling…" pill (useFillsBusy)
+// number of on-screen GLImage instances currently waiting on a Remove fill
+// (drives the "Filling…" pill via useFillsBusy). Keyed per mounted GLImage
+// so background filmstrip bakes, orphan composites, or superseded jobs from a
+// previous mode never keep "Filling…" stuck once the visible photo is ready.
+const activePendingViews = new Set();
 const fillBusy = { n: 0, subs: new Set() };
+let redrawQueued = false;
 function updateFillBusy() {
-  const n = fillsInProgress();
+  const n = activePendingViews.size;
   if (n === fillBusy.n) return;
   fillBusy.n = n;
   for (const notify of fillBusy.subs) notify();
@@ -388,9 +394,7 @@ function useFillsBusy() {
   return useSyncExternalStore((notify) => { fillBusy.subs.add(notify); return () => fillBusy.subs.delete(notify); }, () => fillBusy.n);
 }
 // coalesced: fills landing close together cost one recomposite, not one each
-let redrawQueued = false;
 function redrawFills() {
-  updateFillBusy();
   if (redrawQueued) return;
   redrawQueued = true;
   setTimeout(() => {
@@ -567,6 +571,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   const uploadRafRef = useRef(0);
   const restoredRef = useRef(null); // { src, done }: the image whose strokes are restored from disk (restoreStrokeCache)
   const unfinishedRef = useRef(null); // the last composite, while some stroke in it is still filling (see adoptOrphan)
+  const viewTokenRef = useRef(Symbol("glview"));
 
   /* Guide planes for the latest composite (see GUIDE_RECOMPUTE_DELAY).
      Only ever runs when a guide-reading slider is actually in use — draw()
@@ -870,16 +875,27 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
         setAsyncFill(true);
         strokePersist = true;
         applyStampToRGBBuffer(pixels, p.width, p.height, 4, texStamp);
-        unfinishedRef.current = stampPending() ? { src: p.src, data: p.data, width: p.width, height: p.height, stamp: texStamp } : null;
+        const pending = stampPending();
+        unfinishedRef.current = pending ? { src: p.src, data: p.data, width: p.width, height: p.height, stamp: texStamp } : null;
+        if (pending) activePendingViews.add(viewTokenRef.current);
+        else activePendingViews.delete(viewTokenRef.current);
         strokePersist = false;
         setAsyncFill(false);
         setNeuralEnabled(false);
         drainFillJobs();
         drainNeuralJobs();
+        updateFillBusy();
+      } else {
+        unfinishedRef.current = null;
+        activePendingViews.delete(viewTokenRef.current);
+        updateFillBusy();
       }
       if (texRedEye.length) applyRedEyeToRGBBuffer(pixels, p.width, p.height, 4, texRedEye);
       g.gl.texImage2D(g.gl.TEXTURE_2D, 0, g.gl.RGBA, p.width, p.height, 0, g.gl.RGBA, g.gl.UNSIGNED_BYTE, pixels);
     } else {
+      unfinishedRef.current = null;
+      activePendingViews.delete(viewTokenRef.current);
+      updateFillBusy();
       g.gl.texImage2D(g.gl.TEXTURE_2D, 0, g.gl.RGBA, g.gl.RGBA, g.gl.UNSIGNED_BYTE, p.img);
     }
     // what the guide planes get computed from (see scheduleGuides); version
@@ -952,6 +968,8 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   useEffect(() => () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     if (uploadRafRef.current) cancelAnimationFrame(uploadRafRef.current);
+    activePendingViews.delete(viewTokenRef.current);
+    updateFillBusy();
   }, []);
 
   return <canvas ref={canvasRef} className={className} style={style} draggable={draggable} />;

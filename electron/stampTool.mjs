@@ -171,7 +171,7 @@ import { removeFill, hashRegion, neuralState, neuralVersion, FILL_LOOK } from ".
 
 const clamp255 = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
 const REMOVE_EDGE_IN = 0.15;      // Remove's automatic edge may fade up to this × radius inside the painted outline
-const STROKE_LOOK = "v4";         // bump when a stroke's output changes for the same input (keys the stroke cache)
+const STROKE_LOOK = "v5";         // bump when a stroke's output changes for the same input (keys the stroke cache)
 const DEFAULT_FEATHER = 0.3;      // default feather zone width, as a fraction of radius (Photoshop's brush "hardness", inverted)
 const DEFAULT_OPACITY = 1;        // default strength — 1 = fully replace, less = blend with the original (Photoshop's Opacity/Flow)
 const HEAL_RING_FRAC = 0.15;      // heal: boundary ring width, as a fraction of radius...
@@ -506,7 +506,9 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke) {
   // normalized by the time it gets here.
   const feather = Number.isFinite(stroke.feather) ? stroke.feather : DEFAULT_FEATHER;
   const opacity = Number.isFinite(stroke.opacity) ? Math.min(1, stroke.opacity) : DEFAULT_OPACITY;
-  const outer = radius * (1 + feather);
+  // Remove stays strictly inside the painted brush outline (no +30% outer
+  // feather halo bleeding outside the circle into untouched skin/water).
+  const outer = stroke.mode === "remove" ? radius : radius * (1 + feather);
   // heal also needs the thin boundary ring just outside the footprint (see
   // the module header's HEAL section); for Clone `ring` is 0 and `reach`
   // is exactly `outer`, so everything below is unchanged for it.
@@ -599,10 +601,9 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke) {
     const holeKeys = [];
     for (const [key, v] of best) if (v.dist <= outer) holeKeys.push(key);
     const strokeKey = `${radius.toFixed(2)}|${feather}|${pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(";")}`;
-    // the edge is automatic (removeTool's textureFill): the band from the
-    // footprint's edge to a little inside the outline the user painted
-    const band = Math.max(2, outer - radius * (1 - REMOVE_EDGE_IN));
-    if (holeKeys.length) removed = removeFill(buf, width, height, channels, holeKeys, strokeKey, band);
+    // Keep edge transition tight and strictly inside the painted outline
+    const band = Math.max(2, Math.min(10, radius * REMOVE_EDGE_IN));
+    if (holeKeys.length) removed = removeFill(buf, width, height, channels, holeKeys, strokeKey, band, stroke.aiMode || null);
     // still being filled in the background (removeTool's setAsyncFill):
     // leave the area as it is until the result lands and re-renders
     if (!removed) { if (holeKeys.length) pendingStrokes++; return; }
@@ -681,7 +682,7 @@ const strokeCache = new Map();
 let strokeCacheBytes = 0;
 function strokeCacheKey(stroke, width, height, buf, channels, rx0, ry0, rx1, ry1) {
   const pts = stroke.points.map((p) => `${p.x},${p.y}${p.dx != null ? `,${p.dx},${p.dy}` : ""}`).join(";");
-  const ai = `${stroke.mode === "remove" ? `${neuralState()}|${FILL_LOOK}` : ""}|${STROKE_LOOK}`;
+  const ai = `${stroke.mode === "remove" ? `${neuralState(stroke.aiMode || null)}|${FILL_LOOK}` : ""}|${STROKE_LOOK}`;
   // buffer type too: a Uint8ClampedArray rounds the blend, a Buffer truncates it
   return `${stroke.mode}|${stroke.radius}|${stroke.feather}|${stroke.opacity}|${stroke.dx},${stroke.dy}|${pts}|${width}x${height}x${channels}|${buf.constructor.name}|${ai}|${hashRegion(buf, width, channels, rx0, ry0, rx1, ry1)}`;
 }
@@ -921,7 +922,7 @@ export async function restoreStrokeCache(buf, width, height, channels, stamp, lo
     const heal = stroke.mode === "heal";
     const dxs = pts.map((p) => (heal ? stroke.dx : (p.dx ?? stroke.dx)));
     const dys = pts.map((p) => (heal ? stroke.dy : (p.dy ?? stroke.dy)));
-    const outer = radius * (1 + feather);
+    const outer = stroke.mode === "remove" ? radius : radius * (1 + feather);
     const reach = outer + (heal ? Math.max(HEAL_RING_MIN, radius * HEAL_RING_FRAC) : 0);
     const box = readBox(pts, dxs, dys, reach, width, height);
     if (!box) continue;

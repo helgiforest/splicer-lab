@@ -241,19 +241,20 @@ input, select { font-family: inherit; }
 .side-item svg { flex-shrink: 0; opacity: .8; }
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
-.gridwrap { flex: 1; overflow-y: auto; padding: 18px; }
+.gridwrap { flex: 1; overflow-y: auto; padding: 18px; will-change: scroll-position; }
 .grid { display: grid; gap: 6px; grid-template-columns: repeat(auto-fill, minmax(var(--cell), 1fr)); }
 
 .cell {
   position: relative; border-radius: 6px; overflow: hidden;
-  background: linear-gradient(110deg, var(--raised) 40%, var(--hover) 50%, var(--raised) 60%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s linear infinite;
+  background: var(--raised);
+  contain: layout style paint;
   cursor: pointer;
   outline: 2px solid transparent; outline-offset: -2px;
   transition: outline-color .12s;
 }
 .cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb-img { opacity: 0; transition: opacity .14s ease-out; }
+.thumb-img.loaded { opacity: 1; }
 .cell.selected { outline-color: var(--accent); }
 .cell .check {
   position: absolute; top: 8px; left: 8px; width: 21px; height: 21px;

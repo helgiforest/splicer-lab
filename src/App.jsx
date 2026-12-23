@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
+import { memo, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import "./styles.css";
 import { isDefaultAdjust } from "../electron/colorAdjust.mjs";
 import { setNeuralEnabled, setNeuralMode } from "../electron/removeTool.mjs";
@@ -13,6 +13,34 @@ import { AI_MODES, redrawFills, drainFillJobs, drainNeuralJobs, adoptOrphan, fin
 import Editor from "./editor/Editor.jsx";
 import ExportDialog from "./components/ExportDialog.jsx";
 import ModelDownloadDialog from "./components/ModelDownloadDialog.jsx";
+
+/* ============================================================
+   VIRTUALIZED GRID CELL (memoized for smooth 120Hz scrolling)
+   ============================================================ */
+const GridCell = memo(function GridCell({
+  photo, idx, left, top, size, isSel, selectActive, onClick, onContext, onToggle,
+}) {
+  return (
+    <div
+      style={{ position: "absolute", left, top, width: size, height: size }}
+      className={`cell ${isSel ? "selected" : ""} ${selectActive ? "selectmode" : ""}`}
+      title={photo.name}
+      onClick={(e) => onClick(photo, idx, e)}
+      onContextMenu={(e) => onContext(photo.id, e)}
+      onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+    >
+      <Thumb src={photo.previewUrl || thumbURL(photo)} alt={photo.name} />
+      <div
+        className="check"
+        onClick={(e) => { e.stopPropagation(); onToggle(photo.id, idx); }}
+      >
+        {isSel && I.check}
+      </div>
+      {photo.edits && <div className="badge">Edited</div>}
+      {photo.rating > 0 && <div className="rbadge">{"★".repeat(photo.rating)}</div>}
+    </div>
+  );
+});
 
 /* ============================================================
    APP
@@ -273,6 +301,7 @@ export default function App() {
     const loaded = await loadRecords(fresh);
     if (!loaded.length) { toast("Couldn't decode those files"); return; }
     setPhotos((prev) => [...prev, ...loaded]);
+    if (loaded.every((p) => !p.folder)) setActiveFolder("__imported__");
     toast(`Imported ${loaded.length} photo${loaded.length > 1 ? "s" : ""}`);
   }, [loadRecords, toast]);
 
@@ -299,6 +328,7 @@ export default function App() {
     }
     if (!loaded.length) { toast("Couldn't decode those files"); return; }
     setPhotos((prev) => [...prev, ...loaded]);
+    if (loaded.every((p) => !p.folder)) setActiveFolder("__imported__");
     toast(`Imported ${loaded.length} photo${loaded.length > 1 ? "s" : ""}`);
   }, [toast]);
 
@@ -393,9 +423,31 @@ export default function App() {
     });
   }, [photos]);
 
+  /* ---- loose photos imported individually (no folder) → virtual "Imported" folder ---- */
+  const looseNode = useMemo(() => {
+    const list = photos.filter((p) => !p.folder);
+    if (!list.length) return null;
+    const previews = [];
+    if (list.length <= 4) {
+      for (const p of list) previews.push(p);
+    } else {
+      for (let i = 0; i < 4; i++) previews.push(list[Math.floor((i * (list.length - 1)) / 3)]);
+    }
+    return {
+      label: "__imported__",
+      depth: 0,
+      name: "Imported",
+      count: list.length,
+      hasChildren: false,
+      cover: previews[0] || null,
+      previews,
+    };
+  }, [photos]);
+
   const visible = useMemo(() => {
     let list = photos;
     if (activeFolder === "__edited__") list = list.filter((p) => p.edits);
+    else if (activeFolder === "__imported__") list = list.filter((p) => !p.folder);
     else if (activeFolder !== "__all__") {
       // a folder node shows its whole subtree
       list = list.filter(
@@ -408,10 +460,11 @@ export default function App() {
 
   useEffect(() => {
     if (activeFolder !== "__all__" && activeFolder !== "__edited__" &&
+        !(activeFolder === "__imported__" && looseNode) &&
         !folderTree.some((n) => n.label === activeFolder)) {
       setActiveFolder("__all__");
     }
-  }, [folderTree, activeFolder]);
+  }, [folderTree, looseNode, activeFolder]);
 
   /* ---- selection / delete ---- */
   const toggleSelect = (id) => {
@@ -532,6 +585,16 @@ export default function App() {
 
   /* ---- remove a whole folder from the library ---- */
   const removeFolder = useCallback(async (folderLabel) => {
+    if (folderLabel === "__imported__") {
+      const targets = photosRef.current.filter((p) => !p.folder);
+      if (!targets.length) return;
+      setPhotos((prev) => prev.filter((p) => !!p.folder));
+      toast(
+        `Removed "Imported" (${targets.length} photo${targets.length > 1 ? "s" : ""})${NATIVE ? " — files stay on disk" : ""}`,
+        { label: "Undo", fn: () => undoRemoval(targets, []) }
+      );
+      return;
+    }
     const group = folderLabel.split("/")[0];
     const inFolder = (p) =>
       p.folder === folderLabel || (p.folder && p.folder.startsWith(folderLabel + "/"));
@@ -681,9 +744,10 @@ export default function App() {
 
   /* ---- virtualized grid: only visible cells are rendered ---- */
   const gridRef = useRef(null);
-  const [gridScroll, setGridScroll] = useState(0);
+  const [scrollRow, setScrollRow] = useState(0);
   const [gridSize, setGridSize] = useState({ w: 0, h: 0 });
   const scrollRaf = useRef(false);
+  const rowHRef = useRef(170);
   useEffect(() => {
     const el = gridRef.current;
     if (!el) return;
@@ -694,24 +758,29 @@ export default function App() {
   }, [photos.length > 0]);
   useEffect(() => {
     if (gridRef.current) gridRef.current.scrollTop = 0;
-    setGridScroll(0);
+    setScrollRow(0);
   }, [activeFolder, minRating, sortDesc]);
-  const onGridScroll = () => {
-    if (scrollRaf.current) return;
-    scrollRaf.current = true;
-    requestAnimationFrame(() => {
-      scrollRaf.current = false;
-      if (gridRef.current) setGridScroll(gridRef.current.scrollTop);
-    });
-  };
   const GAP = 6, PADG = 18;
   const cols = Math.max(1, Math.floor((gridSize.w - PADG * 2 + GAP) / (thumb + GAP)));
   const cellW = cols > 0 ? (gridSize.w - PADG * 2 - GAP * (cols - 1)) / cols : thumb;
   const rowH = cellW + GAP;
+  rowHRef.current = rowH;
+  const onGridScroll = useCallback(() => {
+    if (scrollRaf.current) return;
+    scrollRaf.current = true;
+    requestAnimationFrame(() => {
+      scrollRaf.current = false;
+      const el = gridRef.current;
+      if (!el) return;
+      const next = Math.max(0, Math.floor((el.scrollTop - PADG) / Math.max(1, rowHRef.current)));
+      setScrollRow((prev) => (prev === next ? prev : next));
+    });
+  }, []);
   const totalRows = Math.ceil(visible.length / cols);
   const totalH = Math.max(0, totalRows * rowH - GAP) + PADG * 2;
-  const startRow = Math.max(0, Math.floor((gridScroll - PADG) / rowH) - 2);
-  const endRow = Math.min(totalRows, Math.ceil((gridScroll + gridSize.h - PADG) / rowH) + 2);
+  const visRows = Math.ceil(gridSize.h / Math.max(1, rowH));
+  const startRow = Math.max(0, scrollRow - 3);
+  const endRow = Math.min(totalRows, scrollRow + visRows + 4);
   const winStart = startRow * cols;
   const winEnd = Math.min(visible.length, endRow * cols);
 
@@ -719,10 +788,17 @@ export default function App() {
     setSelected((s) => new Set([...s, ...ids]));
   }, []);
 
-  const cellClick = (p, idx, e) => {
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const selectModeRef = useRef(selectMode);
+  selectModeRef.current = selectMode;
+  const selectedSizeRef = useRef(selected.size);
+  selectedSizeRef.current = selected.size;
+
+  const cellClick = useCallback((p, idx, e) => {
     if (e.shiftKey && anchorIdx.current !== null) {
       const [a, b] = [Math.min(anchorIdx.current, idx), Math.max(anchorIdx.current, idx)];
-      rangeSelect(visible.slice(a, b + 1).map((x) => x.id));
+      rangeSelect(visibleRef.current.slice(a, b + 1).map((x) => x.id));
       return;
     }
     if (e.ctrlKey || e.metaKey) {
@@ -730,13 +806,24 @@ export default function App() {
       anchorIdx.current = idx;
       return;
     }
-    if (selectMode || selected.size > 0) {
+    if (selectModeRef.current || selectedSizeRef.current > 0) {
       toggleSelect(p.id);
       anchorIdx.current = idx;
     } else {
       setEditingId(p.id);
     }
-  };
+  }, [rangeSelect]);
+
+  const cellContext = useCallback((photoId, e) => {
+    if (!NATIVE) return;
+    e.preventDefault();
+    openContextMenu(photoId, e.clientX, e.clientY);
+  }, [openContextMenu]);
+
+  const cellToggle = useCallback((photoId, idx) => {
+    toggleSelect(photoId);
+    anchorIdx.current = idx;
+  }, []);
 
   return (
     <div
@@ -845,7 +932,34 @@ export default function App() {
               </Tip>
             )}
           </div>
-          {folderTree.length > 0 && <div className="side-label">Folders</div>}
+          {(looseNode || folderTree.length > 0) && <div className="side-label">Folders</div>}
+          {looseNode && (() => {
+            const coverSrc = looseNode.cover ? (looseNode.cover.previewUrl || thumbURL(looseNode.cover)) : null;
+            return (
+              <button
+                key="__imported__"
+                className={`side-item side-folder ${activeFolder === "__imported__" ? "active" : ""}`}
+                style={{ paddingLeft: 4 }}
+                onClick={() => { hideFolderHover(); setActiveFolder("__imported__"); }}
+                onMouseEnter={(e) => showFolderHover(looseNode, e.currentTarget)}
+                onMouseLeave={hideFolderHover}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  hideFolderHover();
+                  setCtxMenu({ x: e.clientX, y: e.clientY, type: "folder", label: "__imported__", name: "Imported" });
+                }}
+              >
+                <span className="side-chev-spacer" aria-hidden="true" />
+                {coverSrc ? (
+                  <span className="side-thumb">
+                    <img src={coverSrc} alt="" loading="lazy" decoding="async" />
+                  </span>
+                ) : I.folder}
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>Imported</span>
+                <span className="count">{looseNode.count}</span>
+              </button>
+            );
+          })()}
           {folderTree.filter((node) => {
             if (!collapsedFolders.size) return true;
             const parts = node.label.split("/");
@@ -936,38 +1050,20 @@ export default function App() {
                 {visible.slice(winStart, winEnd).map((p, i) => {
                   const idx = winStart + i;
                   const row = Math.floor(idx / cols), col = idx % cols;
-                  const cellStyle = {
-                    position: "absolute",
-                    left: PADG + col * (cellW + GAP),
-                    top: PADG + row * rowH,
-                    width: cellW,
-                    height: cellW,
-                  };
-                  const isSel = selected.has(p.id);
                   return (
-                    <Tip key={p.id} text={p.name}>
-                      <div
-                        style={cellStyle}
-                        className={`cell ${isSel ? "selected" : ""} ${selectMode || selected.size > 0 ? "selectmode" : ""}`}
-                        onClick={(e) => cellClick(p, idx, e)}
-                        onContextMenu={(e) => {
-                          if (!NATIVE) return;
-                          e.preventDefault();
-                          openContextMenu(p.id, e.clientX, e.clientY);
-                        }}
-                        onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
-                      >
-                        <Thumb src={p.previewUrl || thumbURL(p)} alt={p.name} />
-                        <div
-                          className="check"
-                          onClick={(e) => { e.stopPropagation(); toggleSelect(p.id); anchorIdx.current = idx; }}
-                        >
-                          {isSel && I.check}
-                        </div>
-                        {p.edits && <div className="badge">Edited</div>}
-                        {p.rating > 0 && <div className="rbadge">{"★".repeat(p.rating)}</div>}
-                      </div>
-                    </Tip>
+                    <GridCell
+                      key={p.id}
+                      photo={p}
+                      idx={idx}
+                      left={PADG + col * (cellW + GAP)}
+                      top={PADG + row * rowH}
+                      size={cellW}
+                      isSel={selected.has(p.id)}
+                      selectActive={selectMode || selected.size > 0}
+                      onClick={cellClick}
+                      onContext={cellContext}
+                      onToggle={cellToggle}
+                    />
                   );
                 })}
               </div>

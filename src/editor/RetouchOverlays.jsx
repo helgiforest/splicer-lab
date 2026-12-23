@@ -278,7 +278,7 @@ function distToSegment(px, py, ax, ay, bx, by) {
   return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
 }
 
-function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSelectedStroke, snapshot, view, rect, iw, ih, stageRef, toast, brushRadius, feather, opacity, gesturing, editPixelsRef, spaceRef, stampMode }) {
+function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSelectedStroke, snapshot, view, rect, iw, ih, stageRef, toast, brushRadius, feather, opacity, gesturing, editPixelsRef, spaceRef, stampMode, aiMode }) {
   // reads the CURRENT view (viewRef), not the one this render closed over:
   // a drag's window listeners keep the screenToImage of its pointerdown,
   // and a wheel zoom mid-drag used to map the rest of the drag through the
@@ -639,7 +639,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
         const room = MAX_STAMP_DABS - dabCount;
         const toAdd = newPoints.slice(0, Math.max(0, room));
         if (toAdd.length === 0) { setDraft(null); return; }
-        setStamp((prev) => [...prev, { points: toAdd, radius: strokeMeta.radius, dx: strokeMeta.dx, dy: strokeMeta.dy, feather: strokeFeather, opacity, ...(strokeMode ? { mode: strokeMode } : null) }]);
+        setStamp((prev) => [...prev, { points: toAdd, radius: strokeMeta.radius, dx: strokeMeta.dx, dy: strokeMeta.dy, feather: strokeFeather, opacity, ...(strokeMode ? { mode: strokeMode } : null), ...(strokeMode === "remove" ? { aiMode: aiMode || "off" } : null) }]);
       } else {
         setStamp((prev) => {
           const dabCount = prev.reduce((n, s) => n + s.points.length, 0);
