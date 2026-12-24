@@ -75,7 +75,7 @@ function computeEditsFrom({ rect, view, iw, ih, adjust, stamp, redeye, masks }) 
   return e;
 }
 
-function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, onPreviewReady, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onClearSel, onContextExport, suppressKeys, toast, busyExport, filmstripHeight, onFilmstripResize, metaWidth, onMetaResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
+function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, onPreviewReady, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onClearSel, onContextExport, suppressKeys, toast, busyExport, appUpdate, filmstripHeight, onFilmstripResize, metaWidth, onMetaResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
   const stageRef = useRef(null);
   const glCaptureRef = useRef(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
@@ -2273,6 +2273,34 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
             <span>Downloading {lamaDl.name}… {lamaDl.pct}%</span>
             <span className="dl-bar"><i style={{ width: `${Math.max(4, lamaDl.pct)}%` }} /></span>
           </div>
+        )}
+        {!busyExport && !lamaDl && appUpdate && (
+          appUpdate.state === "downloading" ? (
+            <div className="upd-pill">
+              <span>Updating v{appUpdate.version}… {appUpdate.pct || 0}%</span>
+              <span className="dl-bar"><i style={{ width: `${Math.max(4, appUpdate.pct || 0)}%` }} /></span>
+            </div>
+          ) : appUpdate.state === "installing" ? (
+            <div className="upd-pill">
+              <i className="spin" />
+              <span>Installing v{appUpdate.version}…</span>
+            </div>
+          ) : appUpdate.state === "ready" ? (
+            <button
+              className="upd-pill ready"
+              onClick={() => window.meridian.installUpdate().then((r) => { if (r && !r.ok) toast(`Update failed: ${r.error || "unknown error"}`); })}
+            >
+              Restart to update v{appUpdate.version}
+            </button>
+          ) : appUpdate.state === "error" ? (
+            <button className="upd-pill" onClick={() => window.meridian.downloadUpdate()}>
+              Retry update v{appUpdate.version}
+            </button>
+          ) : (
+            <button className="upd-pill" onClick={() => window.meridian.downloadUpdate()}>
+              Update v{appUpdate.version} ↓
+            </button>
+          )
         )}
         <div className="topbar-stars">
           <Stars value={photo.rating || 0} onChange={rateWithUndo} />

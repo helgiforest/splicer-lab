@@ -964,8 +964,8 @@ app.whenReady().then(() => {
     app.dock.setIcon(path.join(__dirname, "..", "build", "icon.png"));
   }
   createWindow();
-  // Quietly check GitHub Releases for OTA updates 5s after launch
-  if (app.isPackaged) setTimeout(() => { checkForUpdates(); }, 5000);
+  // Quietly check GitHub Releases for OTA updates shortly after launch
+  if (app.isPackaged) setTimeout(() => { checkForUpdates(); }, 2000);
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -1469,7 +1469,9 @@ ipcMain.handle("lama-download", async (e) => {
    commands or Gatekeeper prompts. */
 const GH_REPO = "helgiforest/splicer-lab";
 const GH_LATEST_URL = `https://github.com/${GH_REPO}/releases/latest`;
-let updateInfo = null; // { version, url, assetName, downloadedPath }
+let updateInfo = null; // { version, url, assetName, size, downloadedPath }
+let updateDownloading = false;
+let updateInstalling = false;
 function cmpSemver(a, b) {
   const pa = String(a || "").replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
   const pb = String(b || "").replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
@@ -1489,6 +1491,72 @@ function candidateAssetNames(ver) {
   if (process.platform === "win32") return [`Splicer.Lab.Setup.${ver}.exe`];
   return [`Splicer.Lab-${ver}.AppImage`];
 }
+function pruneOldUpdates(keepName) {
+  try {
+    const dir = path.join(app.getPath("userData"), "updates");
+    if (!fs.existsSync(dir)) return;
+    for (const f of fs.readdirSync(dir)) {
+      if (f === keepName) continue;
+      if (f.startsWith("Splicer.Lab-") || f.endsWith(".part")) {
+        try { fs.rmSync(path.join(dir, f), { force: true }); } catch {}
+      }
+    }
+  } catch {}
+}
+function buildMacSwapScript() {
+  return [
+    "set -u",
+    'pid="$1"',
+    'cur="$2"',
+    'next="$3"',
+    'bak="$4"',
+    'stage="$5"',
+    'zip="$6"',
+    'log="$7"',
+    'ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }',
+    'echo "[$(ts)] updater start: pid=$pid cur=$cur next=$next" >> "$log"',
+    "i=0",
+    'while kill -0 "$pid" 2>/dev/null; do',
+    "  sleep 0.2",
+    "  i=$((i + 1))",
+    '  if [ "$i" -ge 150 ]; then',
+    '    echo "[$(ts)] pid $pid still alive after 30s, sending TERM" >> "$log"',
+    '    kill -TERM "$pid" 2>/dev/null || true',
+    "    sleep 1",
+    "    break",
+    "  fi",
+    "done",
+    'echo "[$(ts)] old process exited (waited $((i * 200))ms)" >> "$log"',
+    'rm -rf "$bak" >> "$log" 2>&1 || true',
+    'if [ -d "$cur" ]; then',
+    '  if ! mv "$cur" "$bak" >> "$log" 2>&1; then',
+    '    echo "[$(ts)] ERROR: failed to move current app to backup" >> "$log"',
+    '    /usr/bin/open -n "$cur" >> "$log" 2>&1 || true',
+    '    rm -rf "$stage" >> "$log" 2>&1 || true',
+    "    exit 1",
+    "  fi",
+    "fi",
+    "moved=0",
+    'if mv "$next" "$cur" >> "$log" 2>&1; then',
+    "  moved=1",
+    'elif /usr/bin/ditto "$next" "$cur" >> "$log" 2>&1; then',
+    "  moved=1",
+    "fi",
+    'if [ "$moved" -eq 1 ] && [ -d "$cur/Contents/MacOS" ]; then',
+    '  echo "[$(ts)] swap succeeded, cleaning up and launching new app" >> "$log"',
+    '  rm -rf "$bak" "$stage" "$zip" >> "$log" 2>&1 || true',
+    '  /usr/bin/xattr -dr com.apple.quarantine "$cur" >> "$log" 2>&1 || true',
+    '  /usr/bin/open -n "$cur" >> "$log" 2>&1 || true',
+    "else",
+    '  echo "[$(ts)] ERROR: swap failed, rolling back" >> "$log"',
+    '  rm -rf "$cur" >> "$log" 2>&1 || true',
+    '  if [ -d "$bak" ]; then mv "$bak" "$cur" >> "$log" 2>&1 || true; fi',
+    '  rm -rf "$stage" >> "$log" 2>&1 || true',
+    '  /usr/bin/open -n "$cur" >> "$log" 2>&1 || true',
+    "  exit 1",
+    "fi",
+  ].join("\n");
+}
 async function ghFetch(url, opts) {
   try { return await net.fetch(url, opts); } catch { return await fetch(url, opts); }
 }
@@ -1498,6 +1566,7 @@ function sendUpdateStatus(payload) {
   }
 }
 async function checkForUpdates() {
+  if (updateDownloading || updateInstalling) return { available: true, version: updateInfo?.version };
   try {
     // Use GitHub's web /releases/latest 302 redirect instead of api.github.com —
     // zero API rate limits (never 403s behind shared VPN/NAT IPs).
@@ -1511,6 +1580,7 @@ async function checkForUpdates() {
     const m = tagUrl.match(/\/releases\/tag\/v?([^/?#]+)/);
     const latest = m ? m[1] : "";
     if (!latest || cmpSemver(latest, app.getVersion()) <= 0) {
+      pruneOldUpdates(null);
       appendLog(`[main] update check: up to date (current=${app.getVersion()}, latest=${latest || "none"})`);
       return { available: false, version: app.getVersion() };
     }
@@ -1519,7 +1589,7 @@ async function checkForUpdates() {
       const url = `https://github.com/${GH_REPO}/releases/download/v${latest}/${encodeURIComponent(name)}`;
       const head = await ghFetch(url, { method: "HEAD", redirect: "manual", headers: ua });
       if (head.status === 302 || head.status === 301 || head.ok) {
-        chosen = { name, url };
+        chosen = { name, url, size: Number(head.headers.get("content-length")) || 0 };
         break;
       }
     }
@@ -1527,10 +1597,36 @@ async function checkForUpdates() {
       appendLog(`[main] update check: v${latest} found, but no matching asset yet`);
       return { available: false };
     }
-    updateInfo = { version: latest, url: chosen.url, assetName: chosen.name, size: 0, downloadedPath: null };
-    appendLog(`[main] update available: v${latest} (${chosen.name})`);
-    sendUpdateStatus({ state: "available", version: latest, assetName: chosen.name });
-    return { available: true, version: latest, assetName: chosen.name };
+    pruneOldUpdates(chosen.name);
+    const existingPath = path.join(app.getPath("userData"), "updates", chosen.name);
+    let alreadyDownloaded = false;
+    try {
+      const st = await fsp.stat(existingPath);
+      if (st.size > 1_000_000) {
+        const { execFileSync } = require("child_process");
+        if (chosen.name.endsWith(".zip")) {
+          execFileSync("/usr/bin/unzip", ["-tq", existingPath], { stdio: "ignore" });
+        }
+        alreadyDownloaded = true;
+      }
+    } catch {
+      try { await fsp.rm(existingPath, { force: true }); } catch {}
+    }
+    updateInfo = {
+      version: latest,
+      url: chosen.url,
+      assetName: chosen.name,
+      size: chosen.size,
+      downloadedPath: alreadyDownloaded ? existingPath : null,
+    };
+    if (alreadyDownloaded) {
+      appendLog(`[main] update already downloaded and verified: v${latest} (${chosen.name})`);
+      sendUpdateStatus({ state: "ready", version: latest, assetName: chosen.name });
+    } else {
+      appendLog(`[main] update available: v${latest} (${chosen.name})`);
+      sendUpdateStatus({ state: "available", version: latest, assetName: chosen.name });
+    }
+    return { available: true, version: latest, assetName: chosen.name, ready: alreadyDownloaded };
   } catch (err) {
     appendLog(`[main] update check failed: ${err?.message || err}`);
     return { available: false };
@@ -1539,79 +1635,121 @@ async function checkForUpdates() {
 ipcMain.handle("check-for-updates", () => checkForUpdates());
 ipcMain.handle("download-update", async () => {
   if (!updateInfo || !updateInfo.url) return { ok: false, error: "No update available" };
+  if (updateDownloading || updateInstalling) return { ok: false, error: "Update already in progress" };
+  if (updateInfo.downloadedPath && fs.existsSync(updateInfo.downloadedPath)) {
+    sendUpdateStatus({ state: "ready", version: updateInfo.version });
+    return { ok: true };
+  }
+  updateDownloading = true;
+  const dir = path.join(app.getPath("userData"), "updates");
+  const dest = path.join(dir, updateInfo.assetName);
+  const tmp = dest + ".part";
   try {
-    const dir = path.join(app.getPath("userData"), "updates");
     await fsp.mkdir(dir, { recursive: true });
-    const dest = path.join(dir, updateInfo.assetName);
-    const tmp = dest + ".part";
+    await fsp.rm(tmp, { force: true }).catch(() => {});
     sendUpdateStatus({ state: "downloading", version: updateInfo.version, pct: 0 });
     let res;
     try { res = await net.fetch(updateInfo.url); } catch { res = await fetch(updateInfo.url); }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const total = Number(res.headers.get("content-length")) || updateInfo.size || 1;
+    const expectedTotal = Number(res.headers.get("content-length")) || updateInfo.size || 0;
+    const total = expectedTotal || 1;
     const out = fs.createWriteStream(tmp);
+    let streamErr = null;
+    out.on("error", (e) => { streamErr = e; });
     let received = 0, lastPct = -1;
     try {
       for await (const chunk of res.body) {
+        if (streamErr) throw streamErr;
         received += chunk.length;
-        if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
+        if (!out.write(chunk)) await new Promise((r, rej) => { out.once("drain", r); out.once("error", rej); });
         const pct = Math.min(99, Math.floor((received / total) * 100));
         if (pct !== lastPct) { lastPct = pct; sendUpdateStatus({ state: "downloading", version: updateInfo.version, pct }); }
       }
     } finally {
       await new Promise((r) => out.end(r));
     }
+    if (streamErr) throw streamErr;
+    if (received <= 0 || (expectedTotal > 0 && received !== expectedTotal)) {
+      throw new Error(`Incomplete download (${received}/${expectedTotal || "?"} bytes)`);
+    }
     await fsp.rename(tmp, dest);
     updateInfo.downloadedPath = dest;
+    appendLog(`[main] update downloaded: v${updateInfo.version} (${received} bytes)`);
     sendUpdateStatus({ state: "ready", version: updateInfo.version });
     return { ok: true };
   } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
     appendLog(`[main] update download failed: ${err?.stack || err}`);
-    sendUpdateStatus({ state: "available", version: updateInfo.version, error: String(err?.message || err) });
+    sendUpdateStatus({ state: "error", version: updateInfo.version, error: String(err?.message || err) });
     return { ok: false, error: String(err?.message || err) };
+  } finally {
+    updateDownloading = false;
   }
 });
 ipcMain.handle("install-update", async () => {
+  if (updateInstalling) return { ok: false, error: "Install already in progress" };
   if (!updateInfo?.downloadedPath || !fs.existsSync(updateInfo.downloadedPath)) {
+    sendUpdateStatus({ state: "available", version: updateInfo?.version, error: "Update file missing" });
     return { ok: false, error: "Update file missing" };
   }
   const filePath = updateInfo.downloadedPath;
   if (process.platform === "darwin" && filePath.endsWith(".zip") && app.isPackaged) {
+    updateInstalling = true;
+    sendUpdateStatus({ state: "installing", version: updateInfo.version });
+    let stageDir = null;
     try {
       const { execFileSync, spawn } = require("child_process");
-      const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "splicer-upd-"));
+      const curApp = path.resolve(process.execPath, "..", "..", "..");
+      if (!curApp.endsWith(".app")) throw new Error("Not running from an .app bundle");
+      const parentDir = path.dirname(curApp);
+      try {
+        fs.accessSync(parentDir, fs.constants.W_OK);
+      } catch {
+        // Folder not writable (e.g. non-admin): reveal update zip cleanly without quitting
+        updateInstalling = false;
+        sendUpdateStatus({ state: "ready", version: updateInfo.version, error: "Applications folder is read-only" });
+        shell.showItemInFolder(filePath);
+        return { ok: false, error: "Applications folder is read-only" };
+      }
+      // Stage inside parentDir when possible so mv is an instant atomic rename on the same volume
+      stageDir = fs.mkdtempSync(path.join(parentDir, ".splicer-upd-"));
       execFileSync("/usr/bin/ditto", ["-xk", filePath, stageDir]);
       const extracted = fs.readdirSync(stageDir).find((f) => f.endsWith(".app"));
       if (!extracted) throw new Error("No .app bundle inside update zip");
       const newApp = path.join(stageDir, extracted);
-      // Resolve running .app path (…/Splicer Lab.app/Contents/MacOS/Splicer Lab)
-      const curApp = path.resolve(process.execPath, "..", "..", "..");
-      if (!curApp.endsWith(".app")) throw new Error("Not running from an .app bundle");
-      const pid = process.pid;
+      const plist = path.join(newApp, "Contents", "Info.plist");
+      const extractedVer = execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", plist], { encoding: "utf8" }).trim();
+      if (!extractedVer || cmpSemver(extractedVer, app.getVersion()) <= 0) {
+        throw new Error(`Extracted version ${extractedVer || "unknown"} is not newer than ${app.getVersion()}`);
+      }
+      const logDir = path.join(app.getPath("userData"), "logs");
+      await fsp.mkdir(logDir, { recursive: true });
+      const updaterLog = path.join(logDir, "updater.log");
       const bakApp = `${curApp}.bak`;
-      const script = [
-        'pid="$1"; cur="$2"; next="$3"; bak="$4"; stage="$5"',
-        'while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done',
-        'rm -rf "$bak"',
-        'if [ -d "$cur" ]; then mv "$cur" "$bak" || exit 1; fi',
-        'if mv "$next" "$cur"; then',
-        '  rm -rf "$bak" "$stage"',
-        '  open "$cur"',
-        'else',
-        '  if [ -d "$bak" ]; then mv "$bak" "$cur"; fi',
-        '  rm -rf "$stage"',
-        '  open "$cur"',
-        '  exit 1',
-        'fi',
-      ].join("; ");
-      const child = spawn("/bin/sh", ["-c", script, "sh", String(pid), curApp, newApp, bakApp, stageDir], { detached: true, stdio: "ignore" });
+      const script = buildMacSwapScript();
+      const child = spawn(
+        "/bin/sh",
+        ["-c", script, "sh", String(process.pid), curApp, newApp, bakApp, stageDir, filePath, updaterLog],
+        { detached: true, stdio: "ignore" }
+      );
+      if (!child.pid) throw new Error("Failed to spawn updater helper");
       child.unref();
+      appendLog(`[main] macOS OTA swap scheduled: ${app.getVersion()} -> ${extractedVer} (helper pid=${child.pid}, log=${updaterLog})`);
       app.quit();
       return { ok: true };
     } catch (err) {
+      updateInstalling = false;
+      if (stageDir) { try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {} }
+      const msg = String(err?.message || err);
       appendLog(`[main] macOS OTA install failed: ${err?.stack || err}`);
-      await shell.openPath(filePath);
-      return { ok: false, error: String(err?.message || err) };
+      if (/ditto|zip|No \.app|not newer/i.test(msg)) {
+        try { await fsp.rm(filePath, { force: true }); } catch {}
+        updateInfo.downloadedPath = null;
+        sendUpdateStatus({ state: "error", version: updateInfo.version, error: msg });
+      } else {
+        sendUpdateStatus({ state: "ready", version: updateInfo.version, error: msg });
+      }
+      return { ok: false, error: msg };
     }
   }
   await shell.openPath(filePath);
