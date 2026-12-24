@@ -12,7 +12,11 @@ import {
   fillsInProgress, inpaint,
 } from "../../electron/removeTool.mjs";
 import { isEmptyRedEye, applyRedEyeToRGBBuffer, mapRedEye } from "../../electron/redEyeTool.mjs";
-import { NATIVE, getCachedImage, loadImage, setDrainFillJobs } from "../utils/photoUtils.js";
+import {
+  isDefaultMaskAdjust, compileMaskAdjust, maskNeedsGuides, maskGeomKey,
+  rasterizeMaskAlpha, packMaskRGBA, maskTexSize,
+} from "../../electron/maskTool.mjs";
+import { NATIVE, getCachedImage, loadImage, setDrainFillJobs, downsampleSmooth } from "../utils/photoUtils.js";
 
 /* ============================================================
    GLImage — WebGL-backed drop-in replacement for a plain <img>.
@@ -306,6 +310,134 @@ void main() {
   gl_FragColor = finishEffects(c, gd, lumIn, useGuide);
 }`;
 
+/* Local Adjustment Mask fragment shader (ping-pong FBO pass per mask).
+   KEEP IN SYNC WITH applyLocalAdjustPixel in electron/maskTool.mjs. */
+const MASK_FRAG = `
+precision highp float;
+uniform sampler2D u_tex;
+uniform sampler2D u_mask;
+uniform sampler2D u_guide;
+uniform float u_useGuide;
+uniform vec4 u_texRect;
+uniform float u_expGain;
+uniform float u_shoulderKnee;
+uniform vec3 u_wb;
+uniform float u_satGain;
+uniform float u_contrastS;
+uniform float u_hiAmt;
+uniform float u_shAmt;
+uniform float u_whitesAmt;
+uniform float u_blacksAmt;
+uniform float u_clarityAmt;
+uniform float u_dehazeAmt;
+uniform float u_overlayAlpha;
+uniform float u_showClip;
+varying vec2 v_uv;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+float smoothstepClamp(float e0, float e1, float x) {
+  float t = clamp((x - e0) / max(1e-6, e1 - e0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+vec3 srgbToLinear(vec3 c) {
+  vec3 lo = c / 12.92;
+  vec3 hi = pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4));
+  return mix(lo, hi, step(0.04045, c));
+}
+vec3 linearToSrgb(vec3 c) {
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(0.0031308, c));
+}
+float srgbToLinear1(float c) { return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4); }
+
+void main() {
+  vec3 src = texture2D(u_tex, v_uv).rgb;
+  vec2 imgUv = u_texRect.xy + vec2(v_uv.x, 1.0 - v_uv.y) * u_texRect.zw;
+  vec2 maskUv = vec2(imgUv.x, 1.0 - imgUv.y);
+  float m = texture2D(u_mask, maskUv).r;
+  vec3 c = src;
+
+  if (m > 0.002) {
+    vec3 lin = max(srgbToLinear(src) * u_wb, 0.0);
+    if (u_useGuide > 0.5 && u_dehazeAmt != 0.0) {
+      float darkLin = srgbToLinear1(texture2D(u_guide, v_uv).a);
+      float midLum = dot(lin, LUMA);
+      if (u_dehazeAmt > 0.0) {
+        float k = 1.0 + u_dehazeAmt * 0.85 * min(1.0, darkLin * 1.4);
+        float lift = u_dehazeAmt * 0.04 * (1.0 - smoothstepClamp(0.0, 0.2, midLum));
+        lin = max(vec3(0.0), lin * k - lift * 0.4);
+      } else {
+        float haze = -u_dehazeAmt * 0.35;
+        lin += (0.85 - lin) * haze;
+      }
+    }
+    lin *= u_expGain;
+    if (u_shoulderKnee < 1.0) {
+      float y = dot(lin, LUMA);
+      if (y > u_shoulderKnee) {
+        lin *= (u_shoulderKnee + (1.0 - u_shoulderKnee) * (1.0 - exp(-(y - u_shoulderKnee) / (1.0 - u_shoulderKnee)))) / y;
+      }
+    }
+    if (u_satGain != 1.0) {
+      float gray = dot(lin, LUMA);
+      lin = max(vec3(0.0), gray + (lin - gray) * u_satGain);
+    }
+    c = clamp(linearToSrgb(lin), 0.0, 1.0);
+    if (u_contrastS != 0.0) {
+      c = clamp(c - u_contrastS * sin(6.283185307 * c), 0.0, 1.0);
+    }
+    if (u_hiAmt != 0.0 || u_shAmt != 0.0) {
+      float lum = dot(c, LUMA);
+      float hMask = smoothstepClamp(0.32, 1.0, lum);
+      float sMask = 1.0 - smoothstepClamp(0.0, 0.55, lum);
+      float d = u_hiAmt * hMask + u_shAmt * sMask;
+      c += d >= 0.0 ? d * (1.0 - c) : d * c;
+    }
+    if (u_useGuide > 0.5 && u_clarityAmt != 0.0) {
+      float lumC = clamp(dot(c, LUMA), 0.0, 1.0);
+      float mid = 1.0 - (2.0 * lumC - 1.0) * (2.0 * lumC - 1.0);
+      float gdMid = texture2D(u_guide, v_uv).g;
+      c += u_clarityAmt * (lumC - gdMid) * (0.3 + 0.7 * mid);
+    }
+    if (u_whitesAmt != 0.0 || u_blacksAmt != 0.0) {
+      float lum = dot(c, LUMA);
+      c += u_whitesAmt * smoothstepClamp(0.45, 1.0, lum) + u_blacksAmt * (1.0 - smoothstepClamp(0.0, 0.55, lum));
+    }
+    c = clamp(mix(src, clamp(c, 0.0, 1.0), m), 0.0, 1.0);
+  }
+
+  if (u_overlayAlpha > 0.0 && m > 0.002) {
+    c = mix(c, vec3(0.92, 0.22, 0.22), clamp(m * u_overlayAlpha, 0.0, 0.72));
+  }
+
+  if (u_showClip > 0.5) {
+    if (max(c.r, max(c.g, c.b)) >= 0.996) { gl_FragColor = vec4(1.0, 0.18, 0.12, 1.0); return; }
+    if (min(c.r, min(c.g, c.b)) <= 0.004) { gl_FragColor = vec4(0.12, 0.45, 1.0, 1.0); return; }
+  }
+  gl_FragColor = vec4(c, 1.0);
+}`;
+
+const MASK_CACHE_MAX = 24;
+const maskAlphaCache = new Map();
+function getCachedMaskRGBA(mask, iw, ih, maxDim = 512) {
+  const { mw, mh } = maskTexSize(iw, ih, maxDim);
+  const key = `${mw}x${mh}|${maskGeomKey(mask, iw, ih)}`;
+  let hit = maskAlphaCache.get(key);
+  if (hit) {
+    maskAlphaCache.delete(key);
+    maskAlphaCache.set(key, hit);
+    return hit;
+  }
+  const rgba = packMaskRGBA(rasterizeMaskAlpha(mask, mw, mh, iw, ih));
+  hit = { mw, mh, rgba };
+  maskAlphaCache.set(key, hit);
+  if (maskAlphaCache.size > MASK_CACHE_MAX) {
+    maskAlphaCache.delete(maskAlphaCache.keys().next().value);
+  }
+  return hit;
+}
+
 /* compileAdjust()'s white balance as the shader's mat3 (GLSL matrices are
    column-major): pv 2's matrix transposed, or pv 1's gains on the diagonal. */
 function wbMatColumnMajor(c) {
@@ -568,18 +700,26 @@ function getPristineData(p) {
   return p.data;
 }
 
-const GLImage = memo(function GLImage({ className, style, src, draggable, adjust, stamp, redeye, texRegion, origDiag, showClipping = false, vigCrop = null, texRect = null, smoothLoad = false, captureRef = null }) {
+const GLImage = memo(function GLImage({ className, style, src, draggable, adjust, stamp, redeye, masks = null, maskOverlayId = null, origSize = null, texRegion, origDiag, showClipping = false, vigCrop = null, texRect = null, smoothLoad = false, captureRef = null }) {
   const coldLoadStartRef = useRef(0);
   const lastUploadRef = useRef(null);
   const canvasRef = useRef(null);
   const glRef = useRef(null);
   const texRef = useRef(null);
   const curveTexRef = useRef(null);
+  const maskTexRef = useRef(null);
+  const fboRef = useRef(null); // { w, h, fbo: [f0, f1], tex: [t0, t1] }
   const lastCurveRef = useRef(null);
   const compiledRef = useRef({ adjust: null, c: null });
   const rafRef = useRef(0);
   const adjustRef = useRef(adjust);
   adjustRef.current = adjust;
+  const masksRef = useRef(masks);
+  masksRef.current = masks;
+  const maskOverlayIdRef = useRef(maskOverlayId);
+  maskOverlayIdRef.current = maskOverlayId;
+  const origSizeRef = useRef(origSize);
+  origSizeRef.current = origSize;
   const showClipRef = useRef(showClipping);
   showClipRef.current = showClipping;
   const vigCropRef = useRef(vigCrop);
@@ -654,8 +794,20 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     const c = compiledRef.current.c;
     // guides: usable if they belong to this image (possibly one composite
     // behind — see GUIDE_RECOMPUTE_DELAY); (re)computed on demand
+    const curMasks = Array.isArray(masksRef.current) ? masksRef.current : [];
+    const ovId = maskOverlayIdRef.current;
+    const renderPasses = [];
+    for (const m of curMasks) {
+      if (!m) continue;
+      const isOv = !!(ovId && m.id === ovId);
+      const hasAdj = m.enabled !== false && !isDefaultMaskAdjust(m.adjust);
+      if (hasAdj || isOv) renderPasses.push({ mask: m, hasAdj, isOv });
+    }
+    const useMaskPipeline = renderPasses.length > 0 && !!g.maskProg && !!maskTexRef.current;
+    const maskWantsGuides = renderPasses.some((rp) => rp.hasAdj && maskNeedsGuides(compileMaskAdjust(rp.mask.adjust)));
+
     let gr = guideRef.current;
-    const wantGuides = needsGuides(c);
+    const wantGuides = needsGuides(c) || maskWantsGuides;
     let useGuide = wantGuides && gr && comp && gr.src === comp.src;
     if (wantGuides && comp && !useGuide) {
       // First frame for this photo with guide-dependent edits (Shadows/Highlights/
@@ -679,8 +831,41 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
         scheduleGuides(GUIDE_RECOMPUTE_DELAY);
       }
     }
-    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+
+    // Lazily allocate ping-pong FBO pair only when masks are actually used
+    const bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+    let fboState = fboRef.current;
+    if (useMaskPipeline && (!fboState || fboState.w !== bw || fboState.h !== bh)) {
+      if (fboState) {
+        gl.deleteFramebuffer(fboState.fbo[0]); gl.deleteFramebuffer(fboState.fbo[1]);
+        gl.deleteTexture(fboState.tex[0]); gl.deleteTexture(fboState.tex[1]);
+      }
+      const mk = () => {
+        const t = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        const f = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+        return { t, f };
+      };
+      const a = mk(), b = mk();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texRef.current);
+      fboState = fboRef.current = { w: bw, h: bh, fbo: [a.f, b.f], tex: [a.t, b.t] };
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, useMaskPipeline ? fboState.fbo[0] : null);
+    gl.viewport(0, 0, bw, bh);
     gl.useProgram(g.prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, g.quadBuf);
+    gl.enableVertexAttribArray(g.posLoc);
+    gl.vertexAttribPointer(g.posLoc, 2, gl.FLOAT, false, 0, 0);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
     gl.uniform1i(g.uGuide, 1);
@@ -749,8 +934,62 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     const tr = texRectRef.current;
     if (tr) gl.uniform4f(g.uTexRect, tr[0], tr[1], tr[2], tr[3]);
     else gl.uniform4f(g.uTexRect, 0, 0, 1, 1);
-    gl.uniform1f(g.uShowClip, showClipRef.current ? 1 : 0);
+    gl.uniform1f(g.uShowClip, !useMaskPipeline && showClipRef.current ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    if (useMaskPipeline) {
+      const os = origSizeRef.current;
+      const miw = os?.w || comp.width;
+      const mih = os?.h || comp.height;
+      const mp = g.maskProg;
+      gl.useProgram(mp.prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, g.quadBuf);
+      gl.enableVertexAttribArray(mp.posLoc);
+      gl.vertexAttribPointer(mp.posLoc, 2, gl.FLOAT, false, 0, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
+      gl.uniform1i(mp.uGuide, 1);
+      gl.uniform1f(mp.uUseGuide, useGuide ? 1 : 0);
+      if (tr) gl.uniform4f(mp.uTexRect, tr[0], tr[1], tr[2], tr[3]);
+      else gl.uniform4f(mp.uTexRect, 0, 0, 1, 1);
+
+      let readIdx = 0;
+      for (let i = 0; i < renderPasses.length; i++) {
+        const rp = renderPasses[i];
+        const isLast = i === renderPasses.length - 1;
+        const { mw, mh, rgba } = getCachedMaskRGBA(rp.mask, miw, mih, 512);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, maskTexRef.current);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, mw, mh, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        gl.uniform1i(mp.uMask, 3);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, fboState.tex[readIdx]);
+        gl.uniform1i(mp.uTex, 0);
+
+        const mc = rp.hasAdj ? compileMaskAdjust(rp.mask.adjust) : compileMaskAdjust(null);
+        gl.uniform1f(mp.uExpGain, mc.expGain);
+        gl.uniform1f(mp.uShoulderKnee, mc.shoulderKnee);
+        gl.uniform3f(mp.uWb, mc.wbR, mc.wbG, mc.wbB);
+        gl.uniform1f(mp.uSatGain, mc.satGain);
+        gl.uniform1f(mp.uContrastS, mc.contrastS);
+        gl.uniform1f(mp.uHiAmt, mc.hiAmt);
+        gl.uniform1f(mp.uShAmt, mc.shAmt);
+        gl.uniform1f(mp.uWhitesAmt, mc.whitesAmt);
+        gl.uniform1f(mp.uBlacksAmt, mc.blacksAmt);
+        gl.uniform1f(mp.uClarityAmt, mc.clarityAmt);
+        gl.uniform1f(mp.uDehazeAmt, mc.dehazeAmt);
+        gl.uniform1f(mp.uOverlayAlpha, rp.isOv ? 0.42 : 0.0);
+        gl.uniform1f(mp.uShowClip, isLast && showClipRef.current ? 1 : 0);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, isLast ? null : fboState.fbo[1 - readIdx]);
+        gl.viewport(0, 0, bw, bh);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        readIdx = 1 - readIdx;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
     if (smoothLoad) {
       if (coldLoadStartRef.current > 0) {
         const elapsed = performance.now() - coldLoadStartRef.current;
@@ -790,10 +1029,15 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     if (unfinishedRef.current && unfinishedRef.current.src === targetSrc) return null;
     const prevAdj = adjustRef.current;
     const prevClip = showClipRef.current;
+    const prevMasks = masksRef.current;
+    const prevOv = maskOverlayIdRef.current;
     const wantAdj = edits?.adjust || null;
-    const needTempDraw = prevClip || prevAdj !== wantAdj;
+    const wantMasks = edits?.masks || null;
+    const needTempDraw = prevClip || prevOv != null || prevAdj !== wantAdj || prevMasks !== wantMasks;
     if (needTempDraw) {
       adjustRef.current = wantAdj;
+      masksRef.current = wantMasks;
+      maskOverlayIdRef.current = null;
       showClipRef.current = false;
     }
     draw();
@@ -810,18 +1054,25 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       const out = document.createElement("canvas");
       out.width = outW; out.height = outH;
       const ctx = out.getContext("2d");
+      ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, outW, outH);
+      const srcW = canvas.width, srcH = canvas.height;
+      const preScale = Math.min(1, (s * 1.25) / s0);
+      const pre = downsampleSmooth(canvas, srcW, srcH, Math.max(1, Math.round(srcW * preScale)), Math.max(1, Math.round(srcH * preScale)));
       ctx.translate(outW / 2, outH / 2);
       ctx.scale(s / s0, s / s0);
       ctx.rotate(((e.theta || 0) * Math.PI) / 180);
       ctx.translate(-(e.qcx || 0) * s0, -(e.qcy || 0) * s0);
-      ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+      ctx.drawImage(pre, 0, 0, pre.width, pre.height, -srcW / 2, -srcH / 2, srcW, srcH);
+      if (pre !== canvas) { pre.width = 0; pre.height = 0; }
       dataUrl = out.toDataURL("image/jpeg", 0.82);
     } catch {}
     if (needTempDraw) {
       adjustRef.current = prevAdj;
+      masksRef.current = prevMasks;
+      maskOverlayIdRef.current = prevOv;
       showClipRef.current = prevClip;
       draw();
     }
@@ -897,8 +1148,54 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     gl.activeTexture(gl.TEXTURE0);
     curveTexRef.current = curveTex;
 
+    // Mask alpha texture (unit 3)
+    const maskTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, maskTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    gl.activeTexture(gl.TEXTURE0);
+    maskTexRef.current = maskTex;
+
+    // Compile Local Adjustment Mask shader program
+    const mFs = compileGLShader(gl, gl.FRAGMENT_SHADER, MASK_FRAG);
+    const mProg = gl.createProgram();
+    gl.attachShader(mProg, vs);
+    gl.attachShader(mProg, mFs);
+    gl.linkProgram(mProg);
+    if (!gl.getProgramParameter(mProg, gl.LINK_STATUS)) {
+      const msg = `GLImage mask program link error: ${gl.getProgramInfoLog(mProg)}`;
+      console.error(msg);
+      if (typeof window !== "undefined" && window.meridian?.logError) window.meridian.logError(msg);
+    }
+    const maskProg = {
+      prog: mProg,
+      posLoc: gl.getAttribLocation(mProg, "a_pos"),
+      uTex: gl.getUniformLocation(mProg, "u_tex"),
+      uMask: gl.getUniformLocation(mProg, "u_mask"),
+      uGuide: gl.getUniformLocation(mProg, "u_guide"),
+      uUseGuide: gl.getUniformLocation(mProg, "u_useGuide"),
+      uTexRect: gl.getUniformLocation(mProg, "u_texRect"),
+      uExpGain: gl.getUniformLocation(mProg, "u_expGain"),
+      uShoulderKnee: gl.getUniformLocation(mProg, "u_shoulderKnee"),
+      uWb: gl.getUniformLocation(mProg, "u_wb"),
+      uSatGain: gl.getUniformLocation(mProg, "u_satGain"),
+      uContrastS: gl.getUniformLocation(mProg, "u_contrastS"),
+      uHiAmt: gl.getUniformLocation(mProg, "u_hiAmt"),
+      uShAmt: gl.getUniformLocation(mProg, "u_shAmt"),
+      uWhitesAmt: gl.getUniformLocation(mProg, "u_whitesAmt"),
+      uBlacksAmt: gl.getUniformLocation(mProg, "u_blacksAmt"),
+      uClarityAmt: gl.getUniformLocation(mProg, "u_clarityAmt"),
+      uDehazeAmt: gl.getUniformLocation(mProg, "u_dehazeAmt"),
+      uOverlayAlpha: gl.getUniformLocation(mProg, "u_overlayAlpha"),
+      uShowClip: gl.getUniformLocation(mProg, "u_showClip"),
+    };
+
     glRef.current = {
-      gl, prog,
+      gl, prog, maskProg, quadBuf: buf, posLoc,
       uTex: gl.getUniformLocation(prog, "u_tex"),
       uGuide: gl.getUniformLocation(prog, "u_guide"),
       uUseGuide: gl.getUniformLocation(prog, "u_useGuide"),
@@ -946,6 +1243,8 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       texRef.current = null;
       guideTexRef.current = null;
       curveTexRef.current = null;
+      maskTexRef.current = null;
+      fboRef.current = null;
       clearTimeout(guideTimerRef.current);
     };
   }, []);
@@ -1170,8 +1469,8 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     scheduleUpload();
   }, [stamp, redeye, texRegion, scheduleUpload]);
 
-  /* redraw (GPU-cheap: uniform update + one quad) on every adjust/clipping/crop change */
-  useEffect(() => { scheduleDraw(); }, [adjust, showClipping, vigCrop, texRect, scheduleDraw]);
+  /* redraw (GPU-cheap: uniform update + one quad) on every adjust/mask/clipping/crop change */
+  useEffect(() => { scheduleDraw(); }, [adjust, masks, maskOverlayId, origSize, showClipping, vigCrop, texRect, scheduleDraw]);
 
   useEffect(() => () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);

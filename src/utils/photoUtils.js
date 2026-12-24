@@ -1,4 +1,5 @@
 import { isDefaultAdjust, applyAdjustToRGBBuffer } from "../../electron/colorAdjust.mjs";
+import { hasActiveMasks, applyMasksToRGBBuffer } from "../../electron/maskTool.mjs";
 import { isEmptyStamp, applyStampToRGBBuffer, normalizeStamp } from "../../electron/stampTool.mjs";
 import { isEmptyRedEye, applyRedEyeToRGBBuffer, mapRedEye } from "../../electron/redEyeTool.mjs";
 import { setAsyncFill, fillDeferred } from "../../electron/removeTool.mjs";
@@ -96,6 +97,34 @@ function mapRedEyeEdits(redeye, origW, origH, e, s, outW, outH) {
   }, t, s);
 }
 
+/* Progressive 2x halving downsampler: Chromium Canvas 2D ignores
+   imageSmoothingQuality on large WebGL->2D / 10x single-step draws,
+   aliasing fine 35mm film grain into harsh pixel noise. Halving keeps
+   every step <= 2x so every source pixel contributes smoothly. */
+function downsampleSmooth(src, srcW, srcH, targetW, targetH) {
+  if (!src || srcW <= 0 || srcH <= 0 || targetW <= 0 || targetH <= 0) return src;
+  if (srcW <= targetW * 1.8 && srcH <= targetH * 1.8) return src;
+  let cur = src;
+  let cw = srcW, ch = srcH;
+  while (cw > targetW * 1.8 || ch > targetH * 1.8) {
+    const nw = Math.max(targetW, Math.round(cw * 0.5));
+    const nh = Math.max(targetH, Math.round(ch * 0.5));
+    if (nw === cw && nh === ch) break;
+    const step = document.createElement("canvas");
+    step.width = nw;
+    step.height = nh;
+    const sctx = step.getContext("2d");
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = "high";
+    sctx.drawImage(cur, 0, 0, cw, ch, 0, 0, nw, nh);
+    if (cur !== src) { cur.width = 0; cur.height = 0; }
+    cur = step;
+    cw = nw;
+    ch = nh;
+  }
+  return cur;
+}
+
 /* bake a small edited preview from the PROXY (fast even for 200-MP files).
    bg: pass an object to leave Remove strokes that are still being filled
    out of this bake (background fills, no PatchMatch on the UI thread) —
@@ -117,15 +146,20 @@ async function bakePreview(srcUrl, origW, origH, edits, maxDim = 560, bg = null)
     const canvas = document.createElement("canvas");
     canvas.width = outW; canvas.height = outH;
     const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, outW, outH);
+    const srcW = img.naturalWidth, srcH = img.naturalHeight;
+    const preScale = Math.min(1, (s * 1.25) / s0);
+    const pre = downsampleSmooth(img, srcW, srcH, Math.max(1, Math.round(srcW * preScale)), Math.max(1, Math.round(srcH * preScale)));
     ctx.translate(outW / 2, outH / 2);
     ctx.scale(s / s0, s / s0);
     ctx.rotate(rad(e.theta));
     ctx.translate(-e.qcx * s0, -e.qcy * s0);
-    ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+    ctx.drawImage(pre, 0, 0, pre.width, pre.height, -srcW / 2, -srcH / 2, srcW, srcH);
+    if (pre !== img) { pre.width = 0; pre.height = 0; }
     const stampData = e.stamp || e.heal;
-    if (!isEmptyStamp(stampData) || !isEmptyRedEye(e.redeye) || !isDefaultAdjust(e.adjust)) {
+    if (!isEmptyStamp(stampData) || !isEmptyRedEye(e.redeye) || !isDefaultAdjust(e.adjust) || hasActiveMasks(e.masks)) {
       const id = ctx.getImageData(0, 0, outW, outH);
       if (!isEmptyStamp(stampData)) {
         if (bg) setAsyncFill(true);
@@ -137,6 +171,11 @@ async function bakePreview(srcUrl, origW, origH, edits, maxDim = 560, bg = null)
       }
       if (!isDefaultAdjust(e.adjust)) {
         applyAdjustToRGBBuffer(id.data, outW, outH, 4, e.adjust, { scale: s, origDiag: Math.hypot(origW, origH) });
+      }
+      if (hasActiveMasks(e.masks)) {
+        applyMasksToRGBBuffer(id.data, outW, outH, 4, e.masks, {
+          iw: origW, ih: origH, theta: e.theta || 0, qcx: e.qcx || 0, qcy: e.qcy || 0, cw: e.cw || origW, ch: e.ch || origH,
+        }, { scale: s, origDiag: Math.hypot(origW, origH) });
       }
       ctx.putImageData(id, 0, 0);
     }
@@ -364,7 +403,7 @@ async function bakeCanvas(photo, edits, scalePct = 100, maxDim = Infinity) {
   ctx.translate(-e.qcx, -e.qcy);
   ctx.drawImage(img, -iw / 2, -ih / 2);
   const stampData = e.stamp || e.heal;
-  if (!isEmptyStamp(stampData) || !isEmptyRedEye(e.redeye) || !isDefaultAdjust(e.adjust)) {
+  if (!isEmptyStamp(stampData) || !isEmptyRedEye(e.redeye) || !isDefaultAdjust(e.adjust) || hasActiveMasks(e.masks)) {
     const id = ctx.getImageData(0, 0, outW, outH);
     if (!isEmptyStamp(stampData)) {
       applyStampToRGBBuffer(id.data, outW, outH, 4, mapStampStrokes(stampData, iw, ih, e, s, outW, outH));
@@ -374,6 +413,11 @@ async function bakeCanvas(photo, edits, scalePct = 100, maxDim = Infinity) {
     }
     if (!isDefaultAdjust(e.adjust)) {
       applyAdjustToRGBBuffer(id.data, outW, outH, 4, e.adjust, { scale: s, origDiag: Math.hypot(iw, ih) });
+    }
+    if (hasActiveMasks(e.masks)) {
+      applyMasksToRGBBuffer(id.data, outW, outH, 4, e.masks, {
+        iw, ih, theta: e.theta || 0, qcx: e.qcx || 0, qcy: e.qcy || 0, cw: e.cw || iw, ch: e.ch || ih,
+      }, { scale: s, origDiag: Math.hypot(iw, ih) });
     }
     ctx.putImageData(id, 0, 0);
   }
@@ -432,7 +476,7 @@ const swapLabel = (label) => {
 const PAD = 20;
 const MIN_CROP = 64;
 
-const FILMSTRIP_MIN_H = 64;
+const FILMSTRIP_MIN_H = 76;
 const FILMSTRIP_MAX_H = 184;
 const SIDEBAR_MIN_W = 208;
 const SIDEBAR_MAX_W = 416;
@@ -442,7 +486,7 @@ const META_MAX_W = 420;
 export {
   NATIVE, photoURL, thumbURL, proxyURL, PROXY_LONG, FLIP_MAX_JUMP, EMPTY_STAMP,
   FULL_RES_SIZE_LIMIT, isFullResEligible, editSrcURL,
-  mapStampStrokes, mapRedEyeEdits, bakePreview, cachePreviewToDisk, setDrainFillJobs,
+  mapStampStrokes, mapRedEyeEdits, downsampleSmooth, bakePreview, cachePreviewToDisk, setDrainFillJobs,
   uid, clamp, rad, rot, irot, fmtMB, fmtSize, fmtPresetSub, baseName, isUnder, deriveRoot,
   imgCache, exifCache, getCachedImage, loadImage, toBlobAsync, makeSizeSolver, bakeCanvas,
   isImageFile, walkEntry, filesFromDataTransfer,

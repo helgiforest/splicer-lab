@@ -115,6 +115,57 @@ async function applyAdjustParallel(rawBuf, width, height, channels, adjust, opts
   }
 }
 
+let maskToolP = null;
+function getMaskTool() {
+  if (!maskToolP) maskToolP = import(pathToFileURL(path.join(__dirname, "maskTool.mjs")).href);
+  return maskToolP;
+}
+
+async function applyMasksParallel(rawBuf, width, height, channels, masks, crop, opts = {}) {
+  const mMod = await getMaskTool();
+  if (!mMod.hasActiveMasks(masks)) return rawBuf;
+  const prepared = mMod.prepareMasks(masks, crop?.iw || width, crop?.ih || height, 512);
+  if (!prepared.length) return rawBuf;
+  const pixels = width * height;
+  const numWorkers = pixels < 400_000 ? 1 : Math.min(COLOR_POOL_MAX, Math.max(1, Math.floor(height / 64)));
+  const pool = ensureColorPool(numWorkers);
+  const sab = new SharedArrayBuffer(rawBuf.byteLength);
+  new Uint8Array(sab).set(rawBuf);
+  const sharedPrepared = prepared.map((pm) => {
+    let alphaSab = null;
+    if (pm.alpha) {
+      alphaSab = new SharedArrayBuffer(pm.alpha.byteLength);
+      new Float32Array(alphaSab).set(pm.alpha);
+    }
+    return { mask: pm.mask, c: pm.c, needGuides: pm.needGuides, alphaSab, mw: pm.mw, mh: pm.mh };
+  });
+  try {
+    let guides = null;
+    if (prepared.some((pm) => pm.needGuides)) {
+      const res = await runColorWorker(pool[0], {
+        op: "guides", sab, byteLength: rawBuf.byteLength, width, height, channels, opts,
+      });
+      guides = res.guides;
+    }
+    const strip = Math.ceil(height / numWorkers);
+    const tasks = [];
+    for (let i = 0; i < numWorkers; i++) {
+      const yStart = i * strip;
+      const yEnd = Math.min(height, yStart + strip);
+      if (yStart >= yEnd) break;
+      tasks.push(runColorWorker(pool[i], {
+        op: "maskRows", sab, byteLength: rawBuf.byteLength, width, height, channels,
+        prepared: sharedPrepared, crop, guides, yStart, yEnd,
+      }));
+    }
+    await Promise.all(tasks);
+    rawBuf.set(new Uint8Array(sab));
+    return rawBuf;
+  } finally {
+    scheduleColorPoolCleanup();
+  }
+}
+
 /* redEyeTool.mjs — same ESM/dynamic-import rationale as colorAdjust.mjs */
 let redEyeToolP = null;
 function getRedEyeTool() {
@@ -519,7 +570,7 @@ async function thumbFor(p) {
    instead of every edited-but-not-yet-reopened photo falling back to its
    plain unedited thumbnail until the user reopens it. */
 function previewCacheKey(p, st) {
-  return crypto.createHash("md5").update(`pv|${p}|${st.size}|${st.mtimeMs}`).digest("hex");
+  return crypto.createHash("md5").update(`pv2|${p}|${st.size}|${st.mtimeMs}`).digest("hex");
 }
 
 /* ---------------- TIFF / RAW / HEIC → displayable JPEG/PNG ----------------
@@ -1112,7 +1163,8 @@ async function bakeRaw(item, scalePct, longEdge = 0) {
     .rotate()
     .raw()
     .toBuffer({ resolveWithObject: true });
-  const origDiag = Math.hypot(oriented.info.width, oriented.info.height);
+  const origW = oriented.info.width, origH = oriented.info.height;
+  const origDiag = Math.hypot(origW, origH);
   const e = item.edits;
   const stampData = e && (e.stamp || e.heal);
   if (stampData && stampData.length) {
@@ -1171,6 +1223,20 @@ async function bakeRaw(item, scalePct, longEdge = 0) {
   oriented = null;
   if (e && e.adjust) {
     await applyAdjustParallel(rawObj.data, rawObj.info.width, rawObj.info.height, rawObj.info.channels, e.adjust, {
+      scale: rawObj.info.width / cw,
+      origDiag,
+    });
+  }
+  if (e && e.masks && e.masks.length) {
+    const maskCrop = {
+      iw: origW, ih: origH,
+      theta: e.theta || 0,
+      qcx: e.qcx || 0,
+      qcy: e.qcy || 0,
+      cw: e.cw || origW,
+      ch: e.ch || origH,
+    };
+    await applyMasksParallel(rawObj.data, rawObj.info.width, rawObj.info.height, rawObj.info.channels, e.masks, maskCrop, {
       scale: rawObj.info.width / cw,
       origDiag,
     });

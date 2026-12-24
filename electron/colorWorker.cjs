@@ -12,6 +12,11 @@ function getColorMod() {
   if (!colorModP) colorModP = import(pathToFileURL(path.join(__dirname, "colorAdjust.mjs")).href);
   return colorModP;
 }
+let maskModP = null;
+function getMaskMod() {
+  if (!maskModP) maskModP = import(pathToFileURL(path.join(__dirname, "maskTool.mjs")).href);
+  return maskModP;
+}
 
 parentPort.on("message", async (msg) => {
   try {
@@ -33,6 +38,19 @@ parentPort.on("message", async (msg) => {
         ? { width: msg.guides.width, height: msg.guides.height, data: new Uint8Array(msg.guides.sab), airlight: msg.guides.airlight }
         : null;
       mod.applyAdjustRows(buf, msg.width, msg.height, msg.channels, msg.compiled, guides, msg.yStart, msg.yEnd);
+      parentPort.postMessage({ id: msg.id, ok: true });
+      return;
+    }
+    if (msg.op === "maskRows") {
+      const mMod = await getMaskMod();
+      const guides = msg.guides
+        ? { width: msg.guides.width, height: msg.guides.height, data: new Uint8Array(msg.guides.sab), airlight: msg.guides.airlight }
+        : null;
+      const prepared = msg.prepared.map((pm) => ({
+        ...pm,
+        alpha: pm.alphaSab ? new Float32Array(pm.alphaSab) : null,
+      }));
+      mMod.applyMasksRows(buf, msg.width, msg.height, msg.channels, prepared, msg.crop, msg.yStart, msg.yEnd, guides);
       parentPort.postMessage({ id: msg.id, ok: true });
       return;
     }

@@ -12,7 +12,8 @@ import {
   rad, clamp, loadImage, getCachedImage, fmtSize, thumbURL, editSrcURL, mapStampStrokes, mapRedEyeEdits,
   FILMSTRIP_MIN_H, FILMSTRIP_MAX_H,
 } from "../utils/photoUtils.js";
-import { I, Tip, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, Thumb } from "./ui.jsx";
+import { formatHistoryTime } from "../utils/historyUtils.js";
+import { I, Tip, RatingStars, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, Thumb } from "./ui.jsx";
 import { fillRedraws } from "../editor/GLImage.jsx";
 
 /* ---------- live RGB histogram ----------
@@ -470,7 +471,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
     const sample = await sampleCroppedRGBBuffer(editSrcURL(photo), iw, ih, crop, 480);
     if (!sample) return;
     const val = computeAutoWhiteBlack(sample.data, sample.w, sample.h, 4, adjust, key);
-    onSliderStart();
+    onSliderStart(key === "whitePoint" ? "Auto Whites" : "Auto Blacks");
     onAdjustChange({ ...adjust, [key]: val });
   };
 
@@ -499,7 +500,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
           <span>Older processing</span>
           <button
             className="chip"
-            onClick={() => { onSliderStart(); onAdjustChange({ ...adjust, pv: CURRENT_PV }); }}
+            onClick={() => { onSliderStart("Update Processing"); onAdjustChange({ ...adjust, pv: CURRENT_PV }); }}
           >
             Update
           </button>
@@ -521,7 +522,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
                   <button
                     className="ib"
                     onClick={() => {
-                      onSliderStart();
+                      onSliderStart(`Reset ${group.title}`);
                       onAdjustChange({ ...adjust, ...Object.fromEntries(group.fields.map((f) => [f.key, f.def ?? 0])) });
                     }}
                     aria-label={`Reset ${group.title}`}
@@ -585,6 +586,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
                           if (e.shiftKey && (f.key === "whitePoint" || f.key === "blackPoint")) {
                             runAutoWhiteBlack(f.key);
                           } else {
+                            onSliderStart();
                             setField(f.key, defVal);
                           }
                         }}
@@ -619,7 +621,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
             <Tip text="Reset Tone Curve">
               <button
                 className="ib"
-                onClick={() => { onSliderStart(); onAdjustChange({ ...adjust, curve: null }); }}
+                onClick={() => { onSliderStart("Reset Tone Curve"); onAdjustChange({ ...adjust, curve: null }); }}
                 aria-label="Reset Tone Curve"
               >
                 {I.reset}
@@ -652,7 +654,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
             <Tip text="Reset Selective Color">
               <button
                 className="ib"
-                onClick={() => { onSliderStart(); onAdjustChange({ ...adjust, hsl: null }); }}
+                onClick={() => { onSliderStart("Reset Selective Color"); onAdjustChange({ ...adjust, hsl: null }); }}
                 aria-label="Reset Selective Color"
               >
                 {I.reset}
@@ -885,18 +887,91 @@ const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selected
                     <Thumb src={p.previewUrl || thumbURL(p)} />
                     {isSel && <div className="scheck">{I.check}</div>}
                     {p.edits && <span className="strip-edited" aria-label="Edited" />}
-                    {p.rating > 0 && <div className="strip-rating" aria-label={`${p.rating} stars`}>{"★".repeat(p.rating)}</div>}
+                    {p.rating > 0 && (() => {
+                      const availW = Math.max(16, thumbW - 6);
+                      const gap = thumbW < 52 ? 0.5 : 1;
+                      const baseSz = clamp(thumbH * 0.135, 6.5, 11.5);
+                      const maxSz = (availW - (p.rating - 1) * gap) / p.rating;
+                      const starSz = Math.round(clamp(Math.min(baseSz, maxSz), 4.5, 11.5) * 10) / 10;
+                      return <RatingStars count={p.rating} size={starSz} gap={gap} className="strip-rating" />;
+                    })()}
                   </div>
                 </div>
               </Tip>
             );
           })}
         </div>
-        <div className="strip-sep" />
-        <div className="strip-counter">{curIdx >= 0 ? curIdx + 1 : 1} / {items.length}</div>
       </div>
     </div>
   );
 });
 
-export { Histogram, DevelopPanel, MetaPanel, Filmstrip, sampleCroppedRGBBuffer };
+/* ---------- Lightroom-style History Panel (newest on top, Import at bottom) ---------- */
+const HistoryPanel = memo(function HistoryPanel({
+  entries, cursor, onJump, onHover, onContextMenu,
+}) {
+  const listRef = useRef(null);
+  useEffect(() => {
+    const el = listRef.current?.querySelector(".hist-row.active");
+    if (el) el.scrollIntoView({ block: "nearest" });
+  }, [cursor, entries.length]);
+
+  const hasFuture = cursor < entries.length - 1;
+  const countLabel = entries.length === 1
+    ? "Original"
+    : hasFuture
+      ? `${cursor + 1} / ${entries.length}`
+      : `${entries.length - 1} ${entries.length - 1 === 1 ? "step" : "steps"}`;
+
+  return (
+    <div className="hist-panel">
+      <div className="hist-head">
+        <div className="hist-title-wrap">
+          <span className="hist-title">History</span>
+          <span className="hist-count">{countLabel}</span>
+        </div>
+      </div>
+
+      {hasFuture && (
+        <div className="hist-note">
+          Viewing earlier step · new edits replace steps above
+        </div>
+      )}
+
+      <div
+        className="hist-list"
+        ref={listRef}
+        onMouseLeave={() => onHover && onHover(null)}
+      >
+        {entries.map((entry, idx) => {
+          const rev = entries.length - 1 - idx;
+          const item = entries[rev];
+          const isActive = rev === cursor;
+          const isFuture = rev > cursor;
+          const isBase = rev === 0;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`hist-row ${isActive ? "active" : ""} ${isFuture ? "future" : ""} ${isBase ? "base" : ""}`}
+              onClick={() => onJump(rev)}
+              onMouseEnter={() => onHover && onHover(item)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onContextMenu && onContextMenu(rev, item, e.clientX, e.clientY);
+              }}
+              aria-current={isActive ? "step" : undefined}
+            >
+              <span className="hist-dot" aria-hidden="true" />
+              <span className="hist-label">{item.label}</span>
+              <span className="hist-time">{formatHistoryTime(item.ts)}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
+export { Histogram, DevelopPanel, HistoryPanel, MetaPanel, Filmstrip, sampleCroppedRGBBuffer };

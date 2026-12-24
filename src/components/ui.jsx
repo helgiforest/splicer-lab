@@ -162,6 +162,7 @@ const TOOL_ICON = {
   // auto straighten: a spirit level — the bubble centered between its marks
   level: svgTool(<><rect x="2.5" y="8" width="19" height="8" rx="4"/><path d="M9.2 9.6v4.8M14.8 9.6v4.8"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/></>),
   redeye: svgTool(<><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3" fill="currentColor"/></>),
+  mask: svgTool(<><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><circle cx="12" cy="12" r="4" fill="currentColor" fillOpacity=".35"/></>),
   wb: svgTool(<><path d="M14.5 4.5l5 5"/><path d="M17 7l2.6-2.6a1.9 1.9 0 0 0-2.7-2.7L14.3 4.3"/><path d="M15.5 8.5L6 18l-3 1 1-3 9.5-9.5"/></>),
 };
 
@@ -213,7 +214,21 @@ const Thumb = memo(function Thumb({ src, alt }) {
   );
 });
 
+const STAR_PATH = "M6 1.1l1.48 3.06 3.37.47-2.45 2.36.59 3.35L6 8.74l-2.99 1.6.59-3.35L1.15 4.63l3.37-.47z";
+function RatingStars({ count, size = 10, gap = 1.5, className }) {
+  if (!count || count <= 0) return null;
+  return (
+    <div className={className} style={{ gap }} aria-label={`${count} stars`}>
+      {Array.from({ length: count }, (_, i) => (
+        <svg key={i} width={size} height={size} viewBox="0 0 12 12" aria-hidden="true">
+          <path d={STAR_PATH} fill="currentColor" />
+        </svg>
+      ))}
+    </div>
+  );
+}
+
 export {
-  I, Tip, Stars, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, SPARKLE, TOOL_ICON,
+  I, Tip, Stars, RatingStars, RangeTrack, fmtSigned, CHEVRON, EYEDROPPER, SPARKLE, TOOL_ICON,
   CtxMenu, Thumb,
 };

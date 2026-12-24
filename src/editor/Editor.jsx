@@ -4,26 +4,44 @@ import {
 } from "../../electron/colorAdjust.mjs";
 import { normalizeStamp } from "../../electron/stampTool.mjs";
 import { normalizeRedEye, REDEYE_DEFAULT_SIZE, REDEYE_DEFAULT_DARKEN } from "../../electron/redEyeTool.mjs";
+import {
+  normalizeMasks, defaultMaskAdjust, MASK_BRUSH_DEFAULTS,
+} from "../../electron/maskTool.mjs";
 import { fillsInProgress } from "../../electron/removeTool.mjs";
 import {
   NATIVE, PROXY_LONG, FLIP_MAX_JUMP, EMPTY_STAMP, isFullResEligible, editSrcURL, proxyURL,
-  bakePreview, cachePreviewToDisk,
+  bakePreview, cachePreviewToDisk, uid,
   clamp, rad, rot, irot, imgCache, getCachedImage, loadImage, exifCache, ASPECTS, swapLabel, PAD, MIN_CROP, META_MIN_W, META_MAX_W,
 } from "../utils/photoUtils.js";
-import { I, Tip, Stars, RangeTrack, TOOL_ICON } from "../components/ui.jsx";
-import { DevelopPanel, MetaPanel, Filmstrip } from "../components/EditorPanels.jsx";
+import {
+  cloneEdits, cropEqual, editsEqual, describeEditChange,
+  initHistoryForPhoto, compactHistory, pushHistoryEntry,
+} from "../utils/historyUtils.js";
+import { I, Tip, Stars, RangeTrack, TOOL_ICON, CtxMenu } from "../components/ui.jsx";
+import { DevelopPanel, HistoryPanel, MetaPanel, Filmstrip } from "../components/EditorPanels.jsx";
 import { GLImage, fillRedraws, AI_MODES, useFillsBusy, autoStraightenPhoto } from "./GLImage.jsx";
 import {
   STAMP_MODES, STAMP_MODE_LABEL, StampOverlay, WBPickOverlay, RedEyeOverlay,
 } from "./RetouchOverlays.jsx";
+import { MaskOverlay, MaskPanel, makeNewMask, MASK_TYPE_LABEL } from "./MaskOverlay.jsx";
 
-function computeFitLayout(stageW, stageH, iw, ih, edits) {
-  const availW = stageW - 2 * PAD, availH = stageH - 2 * PAD;
+function getSafeBox(stageW, stageH, ins) {
+  const left = (ins?.left || 0) + PAD;
+  const right = (ins?.right || 0) + PAD;
+  const top = (ins?.top || 0) + PAD;
+  const bottom = (ins?.bottom || 0) + PAD;
+  const availW = stageW - left - right;
+  const availH = stageH - top - bottom;
+  return { left, top, availW, availH, cx: left + availW / 2, cy: top + availH / 2 };
+}
+
+function computeFitLayout(stageW, stageH, iw, ih, edits, ins) {
+  const { availW, availH, cx, cy } = getSafeBox(stageW, stageH, ins);
   if (availW <= 0 || availH <= 0 || !iw || !ih) return null;
   const cw = edits ? edits.cw : iw, ch = edits ? edits.ch : ih, theta = edits ? edits.theta : 0;
   const k = Math.min(availW / cw, availH / ch);
   const rw = cw * k, rh = ch * k;
-  const r = { x: (stageW - rw) / 2, y: (stageH - rh) / 2, w: rw, h: rh };
+  const r = { x: cx - rw / 2, y: cy - rh / 2, w: rw, h: rh };
   const c = { x: r.x + rw / 2, y: r.y + rh / 2 };
   let icx = c.x, icy = c.y;
   if (edits) {
@@ -33,7 +51,31 @@ function computeFitLayout(stageW, stageH, iw, ih, edits) {
   return { r, v: { icx, icy, k, theta }, k };
 }
 
-function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onClearSel, onContextExport, suppressKeys, toast, busyExport, filmstripHeight, onFilmstripResize, metaWidth, onMetaResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
+function computeEditsFrom({ rect, view, iw, ih, adjust, stamp, redeye, masks }) {
+  if (!rect || !view || !iw || !ih) return null;
+  const c = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
+  const [qx, qy] = irot(c.x - view.icx, c.y - view.icy, rad(view.theta));
+  const e = {
+    theta: view.theta,
+    qcx: qx / view.k,
+    qcy: qy / view.k,
+    cw: Math.min(iw, rect.w / view.k),
+    ch: Math.min(ih, rect.h / view.k),
+  };
+  const isFull =
+    Math.abs(e.theta) < 0.05 &&
+    Math.abs(e.qcx) < 1 && Math.abs(e.qcy) < 1 &&
+    e.cw > iw - 2 && e.ch > ih - 2;
+  const hasMasks = Array.isArray(masks) && masks.length > 0;
+  if (isFull && isDefaultAdjust(adjust) && stamp.length === 0 && redeye.length === 0 && !hasMasks) return null;
+  if (!isDefaultAdjust(adjust)) e.adjust = { ...adjust };
+  if (stamp.length > 0) e.stamp = stamp;
+  if (redeye.length > 0) e.redeye = redeye;
+  if (hasMasks) e.masks = masks;
+  return e;
+}
+
+function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, onPreviewReady, onExport, onExportSelected, onRate, selected, onToggleSel, onRangeSel, onClearSel, onContextExport, suppressKeys, toast, busyExport, filmstripHeight, onFilmstripResize, metaWidth, onMetaResize, aiMode, aiInfo, lamaDl, onAiMode, copiedAdjust, onCopyAdjust }) {
   const stageRef = useRef(null);
   const glCaptureRef = useRef(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
@@ -54,6 +96,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   const [mode, setMode] = useState("view"); // 'view' = clean cropped photo, 'crop' = editing UI, 'stamp' = clone stamp / heal, 'redeye' = red-eye
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const hasFilmstrip = !!(siblings && siblings.length >= 2);
+  const hasHud = mode === "crop" || mode === "stamp" || mode === "redeye";
+  const safeRight = (metaWidth || 268) + 10;
+  const viewBottom = hasFilmstrip ? (filmstripHeight || 78) + 12 : 0;
+  const safeInsets = { left: 54, right: safeRight, top: 0, bottom: viewBottom + (hasHud ? 58 : 0) };
+  const safeInsetsRef = useRef(safeInsets);
+  safeInsetsRef.current = safeInsets;
+  const prevSafeRef = useRef(null);
   // normalizeAdjust, not a bare spread over defaultAdjust(): an adjust saved
   // before process versions must keep pv 1 (see colorAdjust.mjs)
   const [adjust, setAdjust] = useState(() => normalizeAdjust(photo.edits?.adjust));
@@ -62,6 +112,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   // red-eye corrections (electron/redEyeTool.mjs), original-image px
   const [redeye, setRedEye] = useState(() => normalizeRedEye(photo.edits?.redeye));
   const [selectedEye, setSelectedEye] = useState(null); // index into redeye, local-only
+  // Lightroom-style local adjustment masks (electron/maskTool.mjs)
+  const [masks, setMasks] = useState(() => normalizeMasks(photo.edits?.masks));
+  const [activeMaskId, setActiveMaskId] = useState(null);
+  const [maskTool, setMaskTool] = useState("linear"); // 'linear' | 'radial' | 'brush'
+  const [showMaskOverlay, setShowMaskOverlay] = useState(false);
+  const [maskTempOverlayId, setMaskTempOverlayId] = useState(null);
+  const [maskDraft, setMaskDraft] = useState(null);
+  const [maskBrush, setMaskBrush] = useState(() => ({ mode: "add", ...MASK_BRUSH_DEFAULTS }));
   // new stamp strokes are Clone (raw copy), Heal (automatic source, re-
   // toned) or Remove (content-aware fill, no source) — session-local brush
   // setting like radius/feather; each stroke keeps its own mode
@@ -77,8 +135,19 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   const [newEyeSize, setNewEyeSize] = useState(REDEYE_DEFAULT_SIZE);
   // White Balance Selector (W): picking a neutral point on the photo
   const [wbPicking, setWbPicking] = useState(false);
-  // right panel: Develop sliders or file Info
+  // right panel: Develop sliders, Lightroom-style History, or file Info
   const [sideTab, setSideTab] = useState("develop");
+  const [historyState, setHistoryState] = useState(() => initHistoryForPhoto(photo));
+  const historyRef = useRef(historyState);
+  historyRef.current = historyState;
+  const pendingHistRef = useRef(null);
+  const histCommitTimerRef = useRef(null);
+  const [hoverHistEntry, setHoverHistEntry] = useState(null);
+  const [histCtx, setHistCtx] = useState(null);
+  // Undo/Redo stack for non-History editor actions (stars & Clear steps above)
+  const metaUndoRef = useRef([]);
+  const metaRedoRef = useRef([]);
+  const latestHistStateRef = useRef(null);
   const [newEyeDarken, setNewEyeDarken] = useState(REDEYE_DEFAULT_DARKEN);
   // The clone-stamp stroke currently being drawn/extended, while a drag is
   // still down — lifted up here (not local to StampOverlay) so GLImage can
@@ -202,73 +271,257 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     }
   }, []);
 
-  /* --- crop history (Ctrl+Z / Ctrl+Shift+Z) --- */
-  const hist = useRef({ undo: [], redo: [] });
-  const snapshot = useCallback(() => {
-    if (!rect || !view) return;
-    hist.current.undo.push({ rect: { ...rect }, view: { ...view }, aspect, flipped, adjust: { ...adjust }, stamp: [...stamp], redeye: [...redeye] });
-    if (hist.current.undo.length > 50) hist.current.undo.shift();
-    hist.current.redo = [];
-  }, [rect, view, aspect, flipped, adjust, stamp, redeye]);
+  /* --- Lightroom-style unified History (History panel + Ctrl+Z / Ctrl+Shift+Z) --- */
+  const iw = photo.w, ih = photo.h;
+  latestHistStateRef.current = { rect, view, iw, ih, adjust, stamp, redeye, masks, aspect, flipped, photo };
 
-  const restoreSnap = useCallback((s) => {
+  const commitPendingHistory = useCallback(() => {
+    clearTimeout(histCommitTimerRef.current);
+    histCommitTimerRef.current = null;
+    const pending = pendingHistRef.current;
+    const st = latestHistStateRef.current;
+    if (!pending || !st || pending.photoId !== st.photo.id) return historyRef.current;
+    pendingHistRef.current = null;
+    const postEdits = computeEditsFrom(st);
+    if (editsEqual(pending.preEdits, postEdits, st.iw, st.ih)) return historyRef.current;
+    const desc = describeEditChange(pending.preEdits, postEdits, {
+      hint: pending.hint,
+      preAspect: pending.preAspect,
+      postAspect: st.aspect,
+      preFlipped: pending.preFlipped,
+      postFlipped: st.flipped,
+      iw: st.iw,
+      ih: st.ih,
+    });
+    const next = pushHistoryEntry(historyRef.current, postEdits, desc, st.aspect, st.flipped, st.iw, st.ih);
+    historyRef.current = next;
+    metaRedoRef.current = [];
+    setHistoryState(next);
+    onHistoryChange?.(st.photo.id, compactHistory(next));
+    return next;
+  }, [onHistoryChange]);
+
+  const scheduleHistoryCommit = useCallback((delay = 240) => {
+    if (!pendingHistRef.current) return;
+    clearTimeout(histCommitTimerRef.current);
+    histCommitTimerRef.current = setTimeout(() => {
+      if (drag.current || draft || maskDraft) {
+        scheduleHistoryCommit(180);
+        return;
+      }
+      commitPendingHistory();
+    }, delay);
+  }, [commitPendingHistory, draft, maskDraft]);
+
+  const snapshot = useCallback((hint = null) => {
+    const cleanHint = typeof hint === "string" ? hint : null;
+    if (pendingHistRef.current) {
+      commitPendingHistory();
+    }
+    const st = latestHistStateRef.current;
+    if (!st?.rect || !st?.view) return;
+    pendingHistRef.current = {
+      preEdits: cloneEdits(computeEditsFrom(st)),
+      hint: cleanHint,
+      preAspect: st.aspect,
+      preFlipped: st.flipped,
+      photoId: st.photo.id,
+    };
+  }, [commitPendingHistory]);
+
+  const applyHistoryEntry = useCallback((entry) => {
+    if (!entry) return;
+    const st = latestHistStateRef.current;
+    if (!st) return;
     cancelFlip();
-    zoomBase.current = s.view.k;
-    setRect(s.rect);
-    setView(s.view);
-    setAspect(s.aspect);
-    setFlipped(s.flipped);
-    if (s.adjust) setAdjust(s.adjust);
-    if (s.stamp) setStamp(s.stamp);
-    if (s.redeye) setRedEye(s.redeye);
+    setHoverHistEntry(null);
+    const e = entry.edits || null;
+    const curE = computeEditsFrom(st);
+    setAdjust(normalizeAdjust(e?.adjust));
+    setStamp(normalizeStamp(e?.stamp ?? e?.heal));
+    setRedEye(normalizeRedEye(e?.redeye));
+    const nextMasks = normalizeMasks(e?.masks);
+    setMasks(nextMasks);
+    setActiveMaskId((cur) => (cur && nextMasks.some((m) => m.id === cur) ? cur : nextMasks[0]?.id || null));
+    setAspect(entry.aspect || "free");
+    setFlipped(!!entry.flipped);
     setSelectedStroke(null);
     setSelectedEye(null);
-  }, [cancelFlip]);
+    setDraft(null);
+    setMaskDraft(null);
+    setMaskTempOverlayId(null);
+    if (!cropEqual(curE, e, st.iw, st.ih) && stage.w > 0 && stage.h > 0) {
+      const ins = modeRef.current === "crop"
+        ? safeInsetsRef.current
+        : { left: 54, right: safeRight, top: 0, bottom: viewBottom };
+      const fit = computeFitLayout(stage.w, stage.h, st.iw, st.ih, e, ins);
+      if (fit) {
+        fadeOutTile();
+        zoomBase.current = fit.k;
+        rectRef.current = fit.r;
+        viewRef.current = fit.v;
+        setRect(fit.r);
+        setView(fit.v);
+      }
+    }
+  }, [cancelFlip, fadeOutTile, stage.w, stage.h, safeRight, viewBottom]);
+
+  const jumpToHistory = useCallback((idx, skipCommit = false) => {
+    const h = skipCommit ? historyRef.current : commitPendingHistory();
+    if (!h?.entries?.length) return;
+    const clamped = Math.min(h.entries.length - 1, Math.max(0, idx));
+    const next = { ...h, cursor: clamped };
+    historyRef.current = next;
+    setHistoryState(next);
+    onHistoryChange?.(photo.id, compactHistory(next));
+    applyHistoryEntry(next.entries[clamped]);
+  }, [commitPendingHistory, applyHistoryEntry, onHistoryChange, photo.id]);
+
+  const rateWithUndo = useCallback((nextRating) => {
+    const prevRating = photo.rating || 0;
+    if (prevRating === nextRating) return;
+    const curTs = historyRef.current?.entries?.[historyRef.current.cursor]?.ts || 0;
+    metaUndoRef.current.push({
+      kind: "rating",
+      prevRating,
+      nextRating,
+      ts: Math.max(Date.now(), curTs + 1),
+    });
+    metaRedoRef.current = [];
+    onRate(photo.id, nextRating);
+  }, [onRate, photo.id, photo.rating]);
 
   const undo = useCallback(() => {
-    const s = hist.current.undo.pop();
-    if (!s || !rect || !view) return;
-    hist.current.redo.push({ rect: { ...rect }, view: { ...view }, aspect, flipped, adjust: { ...adjust }, stamp: [...stamp], redeye: [...redeye] });
-    restoreSnap(s);
-  }, [rect, view, aspect, flipped, adjust, stamp, redeye, restoreSnap]);
+    const h = commitPendingHistory();
+    const curEntryTs = h?.entries?.[h.cursor]?.ts || 0;
+    const metaTop = metaUndoRef.current[metaUndoRef.current.length - 1];
+    const canUndoMeta = metaTop && (
+      metaTop.kind === "clearStepsAbove"
+        ? h.cursor === metaTop.baseCursor && h.entries.length === metaTop.slicedLen
+        : true
+    );
+    if (canUndoMeta && (metaTop.ts > curEntryTs || !h || h.cursor <= 0)) {
+      metaUndoRef.current.pop();
+      metaRedoRef.current.push(metaTop);
+      if (metaTop.kind === "rating") {
+        onRate(photo.id, metaTop.prevRating);
+        toast(metaTop.prevRating ? `Undid rating → ${"★".repeat(metaTop.prevRating)}` : "Undid rating");
+      } else if (metaTop.kind === "clearStepsAbove") {
+        historyRef.current = metaTop.prev;
+        setHistoryState(metaTop.prev);
+        onHistoryChange?.(photo.id, compactHistory(metaTop.prev));
+        toast("Restored cleared history steps");
+      }
+      return;
+    }
+    if (!h || h.cursor <= 0) return;
+    jumpToHistory(h.cursor - 1, true);
+  }, [commitPendingHistory, jumpToHistory, onRate, onHistoryChange, photo.id, toast]);
 
   const redo = useCallback(() => {
-    const s = hist.current.redo.pop();
-    if (!s || !rect || !view) return;
-    hist.current.undo.push({ rect: { ...rect }, view: { ...view }, aspect, flipped, adjust: { ...adjust }, stamp: [...stamp], redeye: [...redeye] });
-    restoreSnap(s);
-  }, [rect, view, aspect, flipped, adjust, stamp, redeye, restoreSnap]);
+    const h = commitPendingHistory();
+    const nextEntryTs = h && h.cursor < h.entries.length - 1 ? (h.entries[h.cursor + 1]?.ts || Infinity) : Infinity;
+    const metaTop = metaRedoRef.current[metaRedoRef.current.length - 1];
+    const canRedoMeta = metaTop && (
+      metaTop.kind === "clearStepsAbove"
+        ? h.cursor === metaTop.baseCursor && h.entries.length === metaTop.prev.entries.length
+        : true
+    );
+    if (canRedoMeta && (metaTop.ts <= nextEntryTs || !h || h.cursor >= h.entries.length - 1)) {
+      metaRedoRef.current.pop();
+      metaUndoRef.current.push(metaTop);
+      if (metaTop.kind === "rating") {
+        onRate(photo.id, metaTop.nextRating);
+        toast(metaTop.nextRating ? `Redid rating → ${"★".repeat(metaTop.nextRating)}` : "Cleared rating");
+      } else if (metaTop.kind === "clearStepsAbove") {
+        historyRef.current = metaTop.next;
+        setHistoryState(metaTop.next);
+        setHoverHistEntry(null);
+        onHistoryChange?.(photo.id, compactHistory(metaTop.next));
+        toast("Cleared steps above");
+      }
+      return;
+    }
+    if (!h || h.cursor >= h.entries.length - 1) return;
+    jumpToHistory(h.cursor + 1, true);
+  }, [commitPendingHistory, jumpToHistory, onRate, onHistoryChange, photo.id, toast]);
+
+  const clearStepsAbove = useCallback(() => {
+    const h = commitPendingHistory();
+    if (h.cursor >= h.entries.length - 1) return;
+    const next = { entries: h.entries.slice(0, h.cursor + 1), cursor: h.cursor };
+    const curTs = next.entries[next.cursor]?.ts || 0;
+    metaUndoRef.current.push({
+      kind: "clearStepsAbove",
+      prev: h,
+      next,
+      baseCursor: h.cursor,
+      slicedLen: next.entries.length,
+      ts: Math.max(Date.now(), curTs + 1),
+    });
+    metaRedoRef.current = [];
+    historyRef.current = next;
+    setHistoryState(next);
+    setHoverHistEntry(null);
+    onHistoryChange?.(photo.id, compactHistory(next));
+    toast("Cleared steps above (Cmd+Z to undo)");
+  }, [commitPendingHistory, onHistoryChange, photo.id, toast]);
+
+  useEffect(() => {
+    if (!pendingHistRef.current || drag.current || draft || maskDraft) return;
+    scheduleHistoryCommit(pendingHistRef.current.hint ? 40 : 240);
+  }, [adjust, stamp, redeye, masks, rect, view, aspect, flipped, draft, maskDraft, scheduleHistoryCommit]);
+
+  useEffect(() => {
+    if (sideTab !== "history" || mode !== "view") setHoverHistEntry(null);
+  }, [sideTab, mode]);
+
+  useEffect(() => {
+    if (!histCtx) return;
+    const close = () => setHistCtx(null);
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("click", close); window.removeEventListener("keydown", onKey); };
+  }, [histCtx]);
+
   const zoomBase = useRef(1);
   const drag = useRef(null);
   const refitTimer = useRef(null);
-  const iw = photo.w, ih = photo.h;
 
   /* Space bar = temporary hand tool (Photoshop/Lightroom convention), read
-     by StampOverlay's own pointer handlers AND by the crop-frame/handle
-     drag starters below (dragOrPan) so holding it pans the whole workspace
-     instead of painting/dragging-the-photo-under-a-fixed-frame/resizing —
-     needs to live here, not inside StampOverlay, since crop mode has no
-     StampOverlay mounted at all. A ref, not state: changes on every keydown/
-     keyup and doesn't need a re-render, only imperative reads. */
+     by StampOverlay/MaskOverlay's pointer handlers AND crop-frame drags so
+     holding Space switches to the grab/grabbing hand cursor and pans the
+     workspace from anywhere (even directly over pins or handles). */
   const spaceRef = useRef(false);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [panDragging, setPanDragging] = useState(false);
   useEffect(() => {
+    const isText = (t) => (t?.tagName === "INPUT" && t.type !== "range") || t?.tagName === "TEXTAREA";
     const down = (ev) => {
-      if (ev.code !== "Space" || ev.repeat || suppressKeys) return;
-      const tag = ev.target?.tagName;
-      if ((tag === "INPUT" && ev.target.type !== "range") || tag === "TEXTAREA") return;
+      if (ev.code !== "Space" || suppressKeys) return;
+      if (isText(ev.target)) return;
+      ev.preventDefault();
+      if (ev.repeat) return;
       spaceRef.current = true;
+      setSpaceHeld(true);
     };
     const up = (ev) => {
       if (ev.code !== "Space") return;
+      if (!isText(ev.target)) ev.preventDefault();
       spaceRef.current = false;
+      setSpaceHeld(false);
     };
-    const onBlur = () => { spaceRef.current = false; };
-    window.addEventListener("keydown", down);
-    window.addEventListener("keyup", up);
+    const onBlur = () => {
+      spaceRef.current = false;
+      setSpaceHeld(false);
+    };
+    window.addEventListener("keydown", down, true);
+    window.addEventListener("keyup", up, true);
     window.addEventListener("blur", onBlur);
     return () => {
-      window.removeEventListener("keydown", down);
-      window.removeEventListener("keyup", up);
+      window.removeEventListener("keydown", down, true);
+      window.removeEventListener("keyup", up, true);
       window.removeEventListener("blur", onBlur);
     };
   }, [suppressKeys]);
@@ -322,17 +575,24 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   const [prevPhotoId, setPrevPhotoId] = useState(photo.id);
   if (photo.id !== prevPhotoId) {
     setPrevPhotoId(photo.id);
-    const fit = stage.w > 0 && stage.h > 0 ? computeFitLayout(stage.w, stage.h, photo.w, photo.h, photo.edits) : null;
+    const viewIns = { left: 54, right: safeRight, top: 0, bottom: viewBottom };
+    const fit = stage.w > 0 && stage.h > 0 ? computeFitLayout(stage.w, stage.h, photo.w, photo.h, photo.edits, viewIns) : null;
     setRect(fit ? fit.r : null);
     setView(fit ? fit.v : null);
     setAspect("free");
     setFlipped(false);
     setMode("view");
+    setSideTab((t) => (t === "masking" ? "develop" : t));
     setAdjust(normalizeAdjust(photo.edits?.adjust));
     setStamp(normalizeStamp(photo.edits?.stamp ?? photo.edits?.heal));
     setSelectedStroke(null);
     setRedEye(normalizeRedEye(photo.edits?.redeye));
     setSelectedEye(null);
+    setMasks(normalizeMasks(photo.edits?.masks));
+    setActiveMaskId(null);
+    setShowMaskOverlay(false);
+    setMaskTempOverlayId(null);
+    setMaskDraft(null);
     setWbPicking(false);
     setDraft(null);
     setCompareBefore(false);
@@ -342,6 +602,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     setFlipReq(null);
     setStraightening(false);
     setBrushRadius(Math.round(Math.min(photo.w, photo.h) * 0.03));
+    const nextHist = initHistoryForPhoto(photo);
+    historyRef.current = nextHist;
+    setHistoryState(nextHist);
+    metaUndoRef.current = [];
+    metaRedoRef.current = [];
+    pendingHistRef.current = null;
+    setHoverHistEntry(null);
+    setHistCtx(null);
   }
 
   /* Read-only proxy-resolution pixel buffer for StampOverlay's own use —
@@ -408,7 +676,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
 
   useLayoutEffect(() => {
     if (!stage.w || !stage.h || rect) return;
-    const fit = computeFitLayout(stage.w, stage.h, iw, ih, photo.edits);
+    const fit = computeFitLayout(stage.w, stage.h, iw, ih, photo.edits, safeInsetsRef.current);
     if (!fit) return;
     zoomBase.current = fit.k;
     setRect(fit.r);
@@ -490,14 +758,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
      layout, and ONE GPU transform on the .world wrapper animates from the
      old geometry to identity. Zero layout work per frame, and the huge
      dim shadow is rasterized once and just composited — no more judder. */
-  const refit = useCallback((r, v, animate = true) => {
+  const refit = useCallback((r, v, animate = true, insetsOverride = null) => {
     if (animate && performance.now() < flipBusyUntil.current) return;
     cancelFlip();
-    const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+    const { availW, availH, cx, cy } = getSafeBox(stage.w, stage.h, insetsOverride || safeInsetsRef.current);
     if (availW <= 0 || availH <= 0) return;
     const f = Math.min(availW / r.w, availH / r.h);
     const nw = r.w * f, nh = r.h * f;
-    const nr = { x: (stage.w - nw) / 2, y: (stage.h - nh) / 2, w: nw, h: nh };
+    const nr = { x: cx - nw / 2, y: cy - nh / 2, w: nw, h: nh };
     const oc = { x: r.x + r.w / 2, y: r.y + r.h / 2 };
     const nc = { x: nr.x + nw / 2, y: nr.y + nh / 2 };
     const nv = {
@@ -556,10 +824,10 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     const [qx, qy] = irot(c.x - view.icx, c.y - view.icy, t);
     const qcx = qx / view.k, qcy = qy / view.k;
     const cw = rect.w / view.k, ch = rect.h / view.k;
-    const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+    const { availW, availH, cx, cy } = getSafeBox(stage.w, stage.h, safeInsetsRef.current);
     if (availW <= 0 || availH <= 0) return;
     const k = Math.min(availW / iw, availH / ih);
-    const nv = { icx: stage.w / 2, icy: stage.h / 2, k, theta: view.theta };
+    const nv = { icx: cx, icy: cy, k, theta: view.theta };
     const [ox, oy] = rot(qcx * k, qcy * k, t);
     const nr = { x: nv.icx + ox - (cw * k) / 2, y: nv.icy + oy - (ch * k) / 2, w: cw * k, h: ch * k };
     zoomBase.current = k;
@@ -620,6 +888,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     clearTimeout(floatHistTimerRef.current);
     clearTimeout(refitTimer.current);
     clearTimeout(tileTimer.current);
+    clearTimeout(histCommitTimerRef.current);
+    histCommitTimerRef.current = null;
+    pendingHistRef.current = null;
     tileToken.current++;
     if (tileUrl.current) {
       imgCache.delete(tileUrl.current);
@@ -630,27 +901,34 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     if (wheelRafRef.current) { cancelAnimationFrame(wheelRafRef.current); wheelRafRef.current = 0; }
     drag.current = null;
     rebakeArmed.current = false;
-    hist.current = { undo: [], redo: [] };
     const st = stageRefSize.current;
     if (st.w > 0 && st.h > 0) {
-      const fit = computeFitLayout(st.w, st.h, photo.w, photo.h, photo.edits);
+      const viewIns = { left: 54, right: safeRight, top: 0, bottom: viewBottom };
+      const fit = computeFitLayout(st.w, st.h, photo.w, photo.h, photo.edits, viewIns);
       if (fit) zoomBase.current = fit.k;
     }
-  }, [photo.id, photo.w, photo.h, photo.edits, cancelFlip]);
+  }, [photo.id, photo.w, photo.h, photo.edits, safeRight, viewBottom, cancelFlip]);
 
   useEffect(() => {
+    const curBox = getSafeBox(stage.w, stage.h, safeInsetsRef.current);
+    const prev = prevSafeRef.current;
+    prevSafeRef.current = curBox.availW > 0 && curBox.availH > 0
+      ? { availW: curBox.availW, availH: curBox.availH }
+      : prev;
     if (suppressRefitRef.current) {
       suppressRefitRef.current = false;
       return;
     }
-    if (rect && view && stage.w && stage.h) {
-      const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
-      if (rect.w > availW || rect.h > availH || (rect.w < availW - 1 && rect.h < availH - 1)) {
+    if (rect && view && curBox.availW > 0 && curBox.availH > 0) {
+      const wasAtFit = prev
+        ? Math.abs(Math.max(rect.w / prev.availW, rect.h / prev.availH) - 1) < 0.025
+        : true;
+      if (wasAtFit || mode === "crop") {
         refit(rect, view, false);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stage.w, stage.h]);
+  }, [stage.w, stage.h, safeInsets.left, safeInsets.right, safeInsets.bottom]);
 
   const startDrag = (mode) => (e) => {
     if (e.button !== undefined && e.button !== 0) return; // left button only
@@ -663,6 +941,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       rect: { ...rect }, view: { ...view },
     };
     if (mode !== "pan") snapshot();
+    else setPanDragging(true);
     clearTimeout(refitTimer.current);
     setGesturing(true);
     window.addEventListener("pointermove", onMove);
@@ -824,14 +1103,18 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     window.removeEventListener("pointermove", onMove);
     const wasResize = drag.current && drag.current.mode !== "image" && drag.current.mode !== "pan";
     drag.current = null;
+    setPanDragging(false);
     setGesturing(false);
     if (wasResize) {
       refitTimer.current = setTimeout(() => {
         const r = rectRef.current, v = viewRef.current;
         if (r && v) refit(r, v, false);
+        scheduleHistoryCommit(0);
       }, 180);
+    } else if (pendingHistRef.current) {
+      scheduleHistoryCommit(0);
     }
-  }, [onMove, refit]);
+  }, [onMove, refit, scheduleHistoryCommit]);
 
   useEffect(() => () => {
     window.removeEventListener("pointermove", onMove);
@@ -840,6 +1123,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     clearTimeout(refitTimer.current);
     clearTimeout(gestTimer.current);
     clearTimeout(tileTimer.current);
+    clearTimeout(histCommitTimerRef.current);
   }, [onMove, onUp]);
 
   /* --- exact largest rect of a given aspect ratio `v = w/h` that fits
@@ -864,7 +1148,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
          wrapped to -180..180). --- */
   const rotate90 = useCallback((dir = 1) => {
     if (!rect || !view) return;
-    snapshot();
+    snapshot(dir > 0 ? "Rotate 90° CW" : "Rotate 90° CCW");
     cancelFlip();
     const cx = rect.x + rect.w / 2, cy = rect.y + rect.h / 2;
     const nr = { x: cx - rect.h / 2, y: cy - rect.w / 2, w: rect.h, h: rect.w };
@@ -881,13 +1165,13 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   /* --- aspect selection: expand to the largest crop the whole image
          allows, then synchronously refit both rect and view together --- */
   const pickAspect = (key) => {
-    snapshot();
+    const def = ASPECTS.find((x) => x.key === key);
+    snapshot(def?.label ? `Crop ${def.label}` : null);
     cancelFlip();
     setAspect(key);
     const noFlip = key === "free" || key === "orig" || key === "1:1";
     if (noFlip && flipped) setFlipped(false);
     if (!rect || !view) return;
-    const def = ASPECTS.find((x) => x.key === key);
     let v = def?.key === "orig" ? origAspect(view.theta) : def?.v || null;
     if (v && flipped && !noFlip) v = 1 / v;
     if (!v) return;
@@ -929,29 +1213,31 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       const m = { x: e.clientX - b.left, y: e.clientY - b.top };
       // Snappy macOS trackpad pinch (ctrlKey) and scroll-wheel zoom multipliers
       const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.018 : 0.0055));
-      const availW = st.w - 2 * PAD, availH = st.h - 2 * PAD;
+      const { availW, availH, cx, cy } = getSafeBox(st.w, st.h, safeInsetsRef.current);
       const kFit = v.k * Math.min(availW / r.w, availH / r.h);
-      const kLow = Math.min(v.k, kFit);
+      const isMask = modeRef.current === "mask";
+      const kLow = isMask ? Math.min(v.k, kFit * 0.5) : Math.min(v.k, kFit);
       const kHigh = Math.max(v.k, kFit * 20);
       const k2 = clamp(v.k * factor, kLow, kHigh);
       const f = k2 / v.k;
       if (Math.abs(f - 1) < 1e-6) return;
       cancelFlip();
       gestureOn();
-      if (v.k > kFit && k2 <= kFit + 1e-9) {
+      if (!isMask && v.k > kFit && k2 <= kFit + 1e-9) {
         if (wheelRafRef.current) { cancelAnimationFrame(wheelRafRef.current); wheelRafRef.current = 0; }
         refit(r, v, false);
         return;
       }
+      const pivot = (isMask && k2 < kFit && f < 1) ? { x: cx, y: cy } : m;
       const nr = {
-        x: m.x + (r.x - m.x) * f,
-        y: m.y + (r.y - m.y) * f,
+        x: pivot.x + (r.x - pivot.x) * f,
+        y: pivot.y + (r.y - pivot.y) * f,
         w: r.w * f,
         h: r.h * f,
       };
       const nv = {
-        icx: m.x + (v.icx - m.x) * f,
-        icy: m.y + (v.icy - m.y) * f,
+        icx: pivot.x + (v.icx - pivot.x) * f,
+        icy: pivot.y + (v.icy - pivot.y) * f,
         k: k2,
         theta: v.theta,
       };
@@ -1039,18 +1325,11 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       Math.abs(view.theta) < 0.05 &&
       Math.abs(qx / view.k) < 1 && Math.abs(qy / view.k) < 1 &&
       Math.min(iw, rect.w / view.k) > iw - 2 && Math.min(ih, rect.h / view.k) > ih - 2;
-    return !isFull || !isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0;
-  }, [rect, view, iw, ih, adjust, stamp, redeye, photo.edits]);
+    return !isFull || !isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0 || masks.length > 0;
+  }, [rect, view, iw, ih, adjust, stamp, redeye, masks, photo.edits]);
 
   const reset = () => {
-    const prevRect = rect ? { ...rect } : null;
-    const prevView = view ? { ...view } : null;
-    const prevAspect = aspect;
-    const prevFlipped = flipped;
-    const prevAdjust = { ...adjust };
-    const prevStamp = [...stamp];
-    const prevRedEye = [...redeye];
-    snapshot();
+    snapshot("Reset All");
     cancelFlip();
     setAspect("free"); setFlipped(false);
     setAdjust(defaultAdjust());
@@ -1058,45 +1337,30 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     setSelectedStroke(null);
     setRedEye([]);
     setSelectedEye(null);
+    setMasks([]);
+    setActiveMaskId(null);
+    setMaskDraft(null);
+    setMaskTempOverlayId(null);
     setDraft(null);
-    const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+    const { availW, availH, cx, cy } = getSafeBox(stage.w, stage.h, safeInsetsRef.current);
     const k = Math.min(availW / iw, availH / ih);
     const rw = iw * k, rh = ih * k;
-    const r = { x: (stage.w - rw) / 2, y: (stage.h - rh) / 2, w: rw, h: rh };
+    const r = { x: cx - rw / 2, y: cy - rh / 2, w: rw, h: rh };
     zoomBase.current = k;
     setRect(r);
-    setView({ icx: stage.w / 2, icy: stage.h / 2, k, theta: 0 });
+    setView({ icx: cx, icy: cy, k, theta: 0 });
     onApply(null, null, photo.id); // reverting is applied immediately
     cachePreviewToDisk(photo.path, null);
     toast("Restored to original", {
       label: "Undo",
-      fn: () => {
-        if (prevRect && prevView) restoreSnap({ rect: prevRect, view: prevView, aspect: prevAspect, flipped: prevFlipped, adjust: prevAdjust, stamp: prevStamp, redeye: prevRedEye });
-      },
+      fn: () => undo(),
     });
   };
 
-  const currentEdits = useCallback(() => {
-    if (!rect || !view) return null;
-    const c = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
-    const [qx, qy] = irot(c.x - view.icx, c.y - view.icy, rad(view.theta));
-    const e = {
-      theta: view.theta,
-      qcx: qx / view.k,
-      qcy: qy / view.k,
-      cw: Math.min(iw, rect.w / view.k),
-      ch: Math.min(ih, rect.h / view.k),
-    };
-    const isFull =
-      Math.abs(e.theta) < 0.05 &&
-      Math.abs(e.qcx) < 1 && Math.abs(e.qcy) < 1 &&
-      e.cw > iw - 2 && e.ch > ih - 2;
-    if (isFull && isDefaultAdjust(adjust) && stamp.length === 0 && redeye.length === 0) return null;
-    if (!isDefaultAdjust(adjust)) e.adjust = { ...adjust };
-    if (stamp.length > 0) e.stamp = stamp;
-    if (redeye.length > 0) e.redeye = redeye;
-    return e;
-  }, [rect, view, iw, ih, adjust, stamp, redeye]);
+  const currentEdits = useCallback(
+    () => computeEditsFrom({ rect, view, iw, ih, adjust, stamp, redeye, masks }),
+    [rect, view, iw, ih, adjust, stamp, redeye, masks]
+  );
 
   // Same crop/rotate math as currentEdits() above, kept as its own memo
   // (deliberately NOT folding `adjust` in, unlike currentEdits) so the
@@ -1162,7 +1426,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     clearTimeout(autoCommitTimer.current);
     autoCommitTimer.current = setTimeout(() => {
       const targetSrc = editSrcURL(targetPhoto);
-      if (fillsInProgress() > 0 || glCaptureRef.current?.isPending(targetSrc)) {
+      if (fillsInProgress() > 0 || glCaptureRef.current?.isPending(targetSrc) || maskDraft) {
         rebakeArmed.current = true;
         return;
       }
@@ -1187,10 +1451,12 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     }, 500);
     return () => clearTimeout(autoCommitTimer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [photo.id, adjust, stamp, redeye, rebakeTick]);
+  }, [photo.id, adjust, stamp, redeye, masks, maskDraft, historyState.cursor, rebakeTick]);
 
   /* Done / Enter: apply the crop, hide the crop UI, show the clean result */
   const apply = async () => {
+    const h = commitPendingHistory();
+    onHistoryChange?.(photo.id, compactHistory(h));
     const targetId = photo.id;
     const bg = {};
     const [e, preview] = await buildEdits(bg);
@@ -1207,9 +1473,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     // .world's transform on a half-finished frame, visually detaching
     // .cropframe's handles from where they really were (see
     // feedback_flip_animation_interruption.md for the full mechanism).
-    if (mode === "crop" && rect && view) refit(rect, view, false);
+    if (mode === "crop" && rect && view) {
+      refit(rect, view, false, { left: 54, right: safeRight, top: 0, bottom: viewBottom });
+    }
     setMode("view");
+    setSideTab((t) => (t === "masking" ? "develop" : t));
     setDraft(null);
+    setMaskDraft(null);
+    setMaskTempOverlayId(null);
     setSelectedStroke(null);
     setSelectedEye(null);
     if (!e) toast("Restored to original");
@@ -1218,6 +1489,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   /* Back / Escape: apply and return to the library — nothing is lost */
   const exit = async () => {
     clearTimeout(autoCommitTimer.current);
+    const h = commitPendingHistory();
+    onHistoryChange?.(photo.id, compactHistory(h));
     const e = currentEdits();
     const unchanged = JSON.stringify(e) === JSON.stringify(photo.edits ?? null);
     if (unchanged && (!e || photo.previewUrl)) {
@@ -1236,26 +1509,28 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   const switchTo = (nextId) => {
     if (nextId === photo.id) return;
     clearTimeout(autoCommitTimer.current);
+    const h = commitPendingHistory();
+    const leavingHist = compactHistory(h);
     const e = currentEdits();
     const leaving = photo;
     const unchanged = JSON.stringify(e) === JSON.stringify(leaving.edits ?? null);
     if (unchanged && (!e || leaving.previewUrl)) {
-      onSwitch(leaving.id, e, leaving.previewUrl, nextId);
+      onSwitch(leaving.id, e, leaving.previewUrl, nextId, leavingHist);
       return;
     }
     if (!e) {
-      onSwitch(leaving.id, null, null, nextId);
+      onSwitch(leaving.id, null, null, nextId, leavingHist);
       cachePreviewToDisk(leaving.path, null);
       return;
     }
     const leavingSrc = editSrcURL(leaving);
     const fastPv = glCaptureRef.current?.capturePreview(leavingSrc, leaving.w, leaving.h, e, 560) || null;
     if (fastPv) {
-      onSwitch(leaving.id, e, fastPv, nextId);
+      onSwitch(leaving.id, e, fastPv, nextId, leavingHist);
       cachePreviewToDisk(leaving.path, fastPv);
       return;
     }
-    onSwitch(leaving.id, e, undefined, nextId);
+    onSwitch(leaving.id, e, undefined, nextId, leavingHist);
     bakePreview(leavingSrc, leaving.w, leaving.h, e, 560, {}).then((preview) => {
       cachePreviewToDisk(leaving.path, preview);
       if (preview && onPreviewReady) onPreviewReady(leaving.id, preview);
@@ -1299,7 +1574,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
   const toggleZoomFit = useCallback(() => {
     if (!rect || !view || !stage.w || !stage.h) return;
     if (modeRef.current === "crop") return;
-    const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+    const { availW, availH, cx, cy } = getSafeBox(stage.w, stage.h, safeInsetsRef.current);
     const kFit = view.k * Math.min(availW / rect.w, availH / rect.h);
     const isAtFit = Math.abs(view.k - kFit) < 0.02 * Math.max(0.01, kFit);
     if (!isAtFit) {
@@ -1310,7 +1585,6 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
     const f = targetK / view.k;
     if (Math.abs(f - 1) < 0.02) return;
     cancelFlip();
-    const cx = stage.w / 2, cy = stage.h / 2;
     const nr = { x: cx + (rect.x - cx) * f, y: cy + (rect.y - cy) * f, w: rect.w * f, h: rect.h * f };
     const nv = { icx: cx + (view.icx - cx) * f, icy: cy + (view.icy - cy) * f, k: targetK, theta: view.theta };
     zoomBase.current = targetK;
@@ -1364,6 +1638,37 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
         const max = Math.round(Math.min(iw, ih) * 0.15);
         setBrushRadius((r) => Math.round(Math.min(max, Math.max(min, r * (ev.code === "BracketRight" ? 1.15 : 1 / 1.15)))));
       }
+      else if ((ev.code === "BracketLeft" || ev.code === "BracketRight") && mode === "mask" && maskTool === "brush") {
+        ev.preventDefault();
+        const grow = ev.code === "BracketRight";
+        if (ev.shiftKey) {
+          // { / } adjusts brush feather (Lightroom convention)
+          setMaskBrush((b) => ({
+            ...b,
+            feather: clamp(Math.round((b.feather + (grow ? 0.05 : -0.05)) * 100) / 100, 0, 1),
+          }));
+        } else {
+          // [ / ] adjusts brush size (guaranteed visible step even at small sizes)
+          setMaskBrush((b) => {
+            const pct = Math.round(b.size * 100);
+            const nextPct = grow
+              ? Math.min(35, Math.max(pct + 1, Math.round(pct * 1.15)))
+              : Math.max(1, Math.min(pct - 1, Math.round(pct / 1.15)));
+            return { ...b, size: nextPct / 100 };
+          });
+        }
+      }
+      else if ((ev.code === "Equal" || ev.code === "Minus") && mode === "mask" && maskTool === "brush") {
+        ev.preventDefault();
+        const grow = ev.code === "Equal";
+        setMaskBrush((b) => {
+          const pct = Math.round(b.size * 100);
+          const nextPct = grow
+            ? Math.min(35, Math.max(pct + 1, Math.round(pct * 1.15)))
+            : Math.max(1, Math.min(pct - 1, Math.round(pct / 1.15)));
+          return { ...b, size: nextPct / 100 };
+        });
+      }
       else if ((ev.code === "Equal" || ev.code === "Minus") && mode === "stamp") {
         ev.preventDefault();
         const min = Math.max(2, Math.round(Math.min(iw, ih) * 0.0012));
@@ -1384,7 +1689,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       else if ((ev.code === "KeyC" || ev.code === "KeyR") && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
         if (mode === "crop") apply();
-        else { setDraft(null); setSelectedStroke(null); setSelectedEye(null); setMode("crop"); }
+        else { setDraft(null); setMaskDraft(null); setSelectedStroke(null); setSelectedEye(null); setSideTab((t) => (t === "masking" ? "develop" : t)); setMode("crop"); }
       }
       else if (ev.code === "KeyZ" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
@@ -1393,7 +1698,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       else if (ev.code === "KeyS" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
         if (mode === "stamp") apply();
-        else { setDraft(null); setSelectedEye(null); setMode("stamp"); }
+        else { setDraft(null); setMaskDraft(null); setSelectedEye(null); setSideTab((t) => (t === "masking" ? "develop" : t)); setMode("stamp"); }
       }
       else if (ev.code === "KeyW" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         // White Balance Selector — over the finished view, like Lightroom's
@@ -1413,14 +1718,42 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       else if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.code === "KeyV") {
         if (!copiedAdjust) return;
         ev.preventDefault();
-        snapshot();
+        snapshot("Paste Develop Settings");
         setAdjust(normalizeAdjust(JSON.parse(JSON.stringify(copiedAdjust))));
         toast("Develop settings pasted");
       }
       else if (ev.code === "KeyE" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
         if (mode === "redeye") apply();
-        else { setDraft(null); setSelectedStroke(null); setMode("redeye"); }
+        else { setDraft(null); setMaskDraft(null); setSelectedStroke(null); setSideTab((t) => (t === "masking" ? "develop" : t)); setMode("redeye"); }
+      }
+      else if (ev.code === "KeyM" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        if (mode === "mask") apply();
+        else {
+          setDraft(null); setMaskDraft(null); setSelectedStroke(null); setSelectedEye(null);
+          setActiveMaskId((cur) => cur || masks[0]?.id || null);
+          setMode("mask");
+          setSideTab("masking");
+        }
+      }
+      else if (ev.code === "KeyO" && mode === "mask" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        setShowMaskOverlay((o) => !o);
+      }
+      else if (ev.code === "KeyI" && mode === "mask" && activeMaskId && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        snapshot("Invert Mask");
+        setMasks((prev) => prev.map((m) => (m.id === activeMaskId ? { ...m, invert: !m.invert } : m)));
+      }
+      else if ((ev.key === "Delete" || ev.key === "Backspace") && mode === "mask" && activeMaskId) {
+        ev.preventDefault();
+        snapshot("Delete Mask");
+        setMasks((prev) => {
+          const next = prev.filter((m) => m.id !== activeMaskId);
+          setActiveMaskId(next[0]?.id || null);
+          return next;
+        });
       }
       else if (ev.code === "KeyH" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "stamp") {
         ev.preventDefault();
@@ -1441,37 +1774,66 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       }
       else if (/^Digit[0-5]$/.test(ev.code)) {
         const n = parseInt(ev.code.slice(5), 10);
-        onRate(photo.id, n);
+        rateWithUndo(n);
         toast(n ? `Rated ${"★".repeat(n)}` : "Rating cleared");
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onRate, photo.id, suppressKeys, toast, rect, view, mode, siblings, undo, redo, selectedStroke, selectedEye, snapshot, stampMode, stamp, wbPicking, adjust, copiedAdjust, onCopyAdjust, toggleZoomFit]);
+  }, [rateWithUndo, onRate, photo.id, suppressKeys, toast, rect, view, mode, siblings, undo, redo, selectedStroke, selectedEye, snapshot, stampMode, stamp, wbPicking, adjust, copiedAdjust, onCopyAdjust, toggleZoomFit, masks, activeMaskId, maskTool]);
 
   useEffect(() => { if (mode !== "view") setWbPicking(false); }, [mode]);
 
+  // Leaving Masking mode while zoomed out past FIT (< 100%): snap back to FIT
+  const prevModeRef = useRef(mode);
+  useEffect(() => {
+    const prev = prevModeRef.current;
+    prevModeRef.current = mode;
+    if (prev === "mask" && mode !== "mask" && rectRef.current && viewRef.current && stageRefSize.current.w > 0) {
+      const r = rectRef.current, v = viewRef.current;
+      const { availW, availH } = getSafeBox(stageRefSize.current.w, stageRefSize.current.h, safeInsetsRef.current);
+      const kFit = v.k * Math.min(availW / r.w, availH / r.h);
+      if (v.k < kFit * 0.99) refit(r, v, false);
+    }
+  }, [mode, refit]);
+
   const pickWhiteBalance = (rgb) => {
     const wb = neutralizeWhiteBalance(rgb, adjust.pv);
-    snapshot();
+    snapshot("White Balance (Picker)");
     setAdjust({ ...adjust, temp: Math.round(wb.temp), tint: Math.round(wb.tint) });
     setWbPicking(false);
     toast(`White balance: Temperature ${Math.round(wb.temp) > 0 ? "+" : ""}${Math.round(wb.temp)}, Tint ${Math.round(wb.tint) > 0 ? "+" : ""}${Math.round(wb.tint)}`);
   };
 
   const theta = view ? view.theta : 0;
-  // Before/After: what GLImage actually renders — untouched adjust/stamp
-  // while comparing, the real ones otherwise. Crop/rotation (rect/view)
-  // stay exactly as-is either way, so this compares color+retouch work
-  // against the original within the SAME framing, not the literal
-  // as-shot file. `adjust`/`stamp` unchanged (new object/array only
-  // allocated while actually comparing) so this never affects anything
-  // else that reads Editor's own `adjust`/`stamp` state directly (undo,
-  // currentEdits, the DevelopPanel sliders, …).
-  const displayAdjust = compareBefore ? defaultAdjust() : adjust;
-  const displayStamp = compareBefore ? EMPTY_STAMP : stamp;
-  const displayRedEye = compareBefore ? EMPTY_STAMP : redeye;
+  // Before/After & History hover preview: display-only override so neither
+  // mutates real state, triggers auto-commit, or pollutes History.
+  const activeHoverHist = mode === "view" && !compareBefore && !drag.current && !draft ? hoverHistEntry : null;
+  const displayAdjust = compareBefore
+    ? defaultAdjust()
+    : activeHoverHist
+      ? (activeHoverHist.edits?.adjust ? normalizeAdjust(activeHoverHist.edits.adjust) : defaultAdjust())
+      : adjust;
+  const displayStamp = compareBefore
+    ? EMPTY_STAMP
+    : activeHoverHist
+      ? (activeHoverHist.edits?.stamp ? normalizeStamp(activeHoverHist.edits.stamp) : EMPTY_STAMP)
+      : stamp;
+  const displayRedEye = compareBefore
+    ? EMPTY_STAMP
+    : activeHoverHist
+      ? (activeHoverHist.edits?.redeye ? normalizeRedEye(activeHoverHist.edits.redeye) : EMPTY_STAMP)
+      : redeye;
+  const displayMasks = compareBefore
+    ? EMPTY_STAMP
+    : activeHoverHist
+      ? (activeHoverHist.edits?.masks ? normalizeMasks(activeHoverHist.edits.masks) : EMPTY_STAMP)
+      : masks;
+  const activeMaskOverlayId = mode === "mask" && !compareBefore
+    ? (maskTempOverlayId || (showMaskOverlay ? activeMaskId : null))
+    : null;
+  const origSizeObj = useMemo(() => ({ w: iw, h: ih }), [iw, ih]);
   const vigCrop = useMemo(() => {
     if (!histCrop || !iw || !ih) return null;
     const maxDim = Math.max(iw, ih);
@@ -1506,7 +1868,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
         toast("Photo is already level");
         return;
       }
-      snapshot();
+      snapshot("Auto Straighten");
       applyRotation(rot90Steps * 90 + fine);
     } catch {
       toast("Couldn't analyze the photo");
@@ -1569,11 +1931,21 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       else apply();
       return;
     }
-    if (mode === "crop" && rect && view) refit(rect, view, false);
+    if (mode === "crop" && rect && view) {
+      refit(rect, view, false, { left: 54, right: safeRight, top: 0, bottom: viewBottom });
+    }
     setDraft(null);
+    setMaskDraft(null);
+    setMaskTempOverlayId(null);
     setSelectedStroke(null);
     setSelectedEye(null);
     if (stampM) setStampMode(stampM);
+    if (m === "mask") {
+      setActiveMaskId((cur) => cur || masks[0]?.id || null);
+      setSideTab("masking");
+    } else {
+      setSideTab((t) => (t === "masking" ? "develop" : t));
+    }
     setMode(m);
   };
   const railBtn = (key, tip, pressed, onClick) => (
@@ -1594,6 +1966,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
         </div>
         <div className="rail-sep" />
         {railBtn("redeye", "Red eye (E)", mode === "redeye", () => railTool("redeye"))}
+        <div className="rail-sep" />
+        {railBtn("mask", "Masking (M) — Linear gradient, Radial gradient & Brush", mode === "mask", () => railTool("mask"))}
       </div>
     </div>
   );
@@ -1901,10 +2275,10 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
           </div>
         )}
         <div className="topbar-stars">
-          <Stars value={photo.rating || 0} onChange={(r) => onRate(photo.id, r)} />
+          <Stars value={photo.rating || 0} onChange={rateWithUndo} />
         </div>
         {rect && view && stage.w > 0 && mode !== "crop" && (() => {
-          const availW = stage.w - 2 * PAD, availH = stage.h - 2 * PAD;
+          const { availW, availH } = getSafeBox(stage.w, stage.h, safeInsets);
           const kFit = view.k * Math.min(availW / rect.w, availH / rect.h);
           const atFit = Math.abs(view.k - kFit) < 0.02 * Math.max(0.01, kFit);
           return (
@@ -1915,7 +2289,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
             </Tip>
           );
         })()}
-        {(!isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0) && (
+        {(!isDefaultAdjust(adjust) || stamp.length > 0 || redeye.length > 0 || masks.length > 0) && (
           <Tip text="Hold to compare with the original (\)">
             <button
               className={`btn ghost icon ${compareBefore ? "active" : ""}`}
@@ -1957,10 +2331,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
       </div>
 
       <div className="ed-body">
-      {railUI}
-      <div className="workspace">
       <div
-        className="stage"
+        className={`stage ${panDragging ? "panning" : spaceHeld ? "space-pan" : ""}`}
         ref={stageRef}
         onPointerDown={mode === "crop" ? startDrag("image") : startDrag("pan")}
         onDoubleClick={() => {
@@ -2003,6 +2375,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
                 adjust={displayAdjust}
                 stamp={displayStamp}
                 redeye={displayRedEye}
+                masks={displayMasks}
+                maskOverlayId={activeMaskOverlayId}
+                origSize={origSizeObj}
                 texRegion={baseTexRegion}
                 origDiag={origDiag}
                 showClipping={showClipping && !compareBefore}
@@ -2016,6 +2391,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
                   adjust={displayAdjust}
                   stamp={displayStamp}
                   redeye={displayRedEye}
+                  masks={displayMasks}
+                  maskOverlayId={activeMaskOverlayId}
+                  origSize={origSizeObj}
                   texRegion={tileTexRegion}
                   origDiag={origDiag}
                   showClipping={showClipping && !compareBefore}
@@ -2087,6 +2465,29 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
             )}
           </div>
         )}
+        {rect && view && mode === "mask" && (
+          <MaskOverlay
+            masks={masks}
+            activeMaskId={activeMaskId}
+            maskTool={maskTool}
+            setMasks={setMasks}
+            setActiveMaskId={setActiveMaskId}
+            setMaskTool={setMaskTool}
+            setTempOverlay={setMaskTempOverlayId}
+            view={view}
+            stage={stage}
+            iw={iw}
+            ih={ih}
+            stageRef={stageRef}
+            spaceRef={spaceRef}
+            spaceHeld={spaceHeld}
+            brush={maskBrush}
+            snapshot={snapshot}
+            draft={maskDraft}
+            setDraft={setMaskDraft}
+            showOverlay={showMaskOverlay}
+          />
+        )}
         {rect && mode === "crop" && (
           <div
             className={`cropframe ${drag.current?.mode === "image" ? "grabbing" : ""}`}
@@ -2126,49 +2527,171 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onPreviewReady, o
         )}
         </div>
       </div>
-      {hudUI && <div className="hud-dock">{hudUI}</div>}
-      {siblings && siblings.length >= 2 && (
-        <Filmstrip
-          items={siblings}
-          currentId={photo.id}
-          onSelect={switchTo}
-          selectedIds={selected}
-          onToggleSel={onToggleSel}
-          onRangeSel={onRangeSel}
-          onContext={onContextExport}
-          height={filmstripHeight}
-          onResize={onFilmstripResize}
-        />
-      )}
-      {wbHud}
-      {aiPrompt}
-      {fillPill}
-      <div className={`float-hist ${floatHistShow ? "show" : ""}`} aria-hidden={!floatHistShow}>
-        <canvas ref={floatHistCanvasRef} className="float-hist-canvas" />
+      {railUI}
+      <div className="chrome-safe" style={{ left: 54, right: safeRight }}>
+        {hudUI && <div className="hud-dock">{hudUI}</div>}
+        {siblings && siblings.length >= 2 && (
+          <Filmstrip
+            items={siblings}
+            currentId={photo.id}
+            onSelect={switchTo}
+            selectedIds={selected}
+            onToggleSel={onToggleSel}
+            onRangeSel={onRangeSel}
+            onContext={onContextExport}
+            height={filmstripHeight}
+            onResize={onFilmstripResize}
+          />
+        )}
+        {wbHud}
+        {aiPrompt}
+        {fillPill}
+        <div className={`float-hist ${floatHistShow ? "show" : ""}`} aria-hidden={!floatHistShow}>
+          <canvas ref={floatHistCanvasRef} className="float-hist-canvas" />
+        </div>
       </div>
-      </div>
-      <div className="meta-resize" onPointerDown={startMetaResize} />
-      <div className="meta" style={metaWidth ? { width: metaWidth } : undefined}>
-        <div className="meta-scroll" onScroll={onMetaScroll}>
-          <div className="side-tabs" role="tablist">
-            <button role="tab" aria-selected={sideTab === "develop"} onClick={() => setSideTab("develop")}>Develop</button>
-            <button role="tab" aria-selected={sideTab === "info"} onClick={() => setSideTab("info")}>Info</button>
+      <div className="meta-wrap">
+        <div className="meta-resize" onPointerDown={startMetaResize} />
+        <div className="meta" style={metaWidth ? { width: metaWidth } : undefined}>
+          <div className="meta-scroll" onScroll={onMetaScroll}>
+            <div className="side-tabs" role="tablist">
+              <button
+                role="tab"
+                aria-selected={sideTab === "develop"}
+                onClick={() => {
+                  setSideTab("develop");
+                  if (mode === "mask") { setMaskDraft(null); setMaskTempOverlayId(null); setMode("view"); }
+                }}
+              >Develop</button>
+              <button
+                role="tab"
+                aria-selected={sideTab === "history"}
+                onClick={() => {
+                  setSideTab("history");
+                  if (mode === "mask") { setMaskDraft(null); setMaskTempOverlayId(null); setMode("view"); }
+                }}
+              >History</button>
+              <button
+                role="tab"
+                aria-selected={sideTab === "masking"}
+                onClick={() => {
+                  if (mode === "crop" && rect && view) {
+                    refit(rect, view, false, { left: 54, right: safeRight, top: 0, bottom: viewBottom });
+                  }
+                  setDraft(null);
+                  setMaskDraft(null);
+                  setSelectedStroke(null);
+                  setSelectedEye(null);
+                  setActiveMaskId((cur) => cur || masks[0]?.id || null);
+                  setMode("mask");
+                  setSideTab("masking");
+                }}
+              >Masking</button>
+              <button
+                role="tab"
+                aria-selected={sideTab === "info"}
+                onClick={() => {
+                  setSideTab("info");
+                  if (mode === "mask") { setMaskDraft(null); setMaskTempOverlayId(null); setMode("view"); }
+                }}
+              >Info</button>
+            </div>
+            {sideTab === "develop" ? (
+              <DevelopPanel
+                photo={photo} iw={iw} ih={ih} crop={histCrop} adjust={adjust} onAdjustChange={setAdjust} onSliderStart={snapshot}
+                wbPicking={wbPicking}
+                onToggleWBPick={toggleWB}
+                showClipping={showClipping}
+                onToggleClipping={toggleClipping}
+                mirrorCanvasRef={floatHistCanvasRef}
+              />
+            ) : sideTab === "history" ? (
+              <HistoryPanel
+                entries={historyState.entries}
+                cursor={historyState.cursor}
+                onJump={(idx) => jumpToHistory(idx)}
+                onHover={setHoverHistEntry}
+                onContextMenu={(idx, item, x, y) => setHistCtx({ idx, item, x, y })}
+              />
+            ) : sideTab === "masking" ? (
+              <MaskPanel
+                masks={masks}
+                activeMaskId={activeMaskId}
+                onSelectMask={(id) => {
+                  setActiveMaskId(id);
+                  const found = masks.find((m) => m.id === id);
+                  if (found) setMaskTool(found.type);
+                }}
+                maskTool={maskTool}
+                onPickTool={(t) => setMaskTool(t)}
+                onAddMask={(t) => {
+                  const fresh = makeNewMask(t, masks);
+                  snapshot(`Add ${MASK_TYPE_LABEL[t]}`);
+                  setMasks((prev) => [...prev, fresh]);
+                  setActiveMaskId(fresh.id);
+                  setMaskTool(t);
+                }}
+                onUpdateMask={(id, updater) => {
+                  setMasks((prev) => prev.map((m) => (m.id === id ? updater(m) : m)));
+                }}
+                onReorderMasks={(nextMasks) => {
+                  snapshot("Reorder Masks");
+                  setMasks(nextMasks);
+                }}
+                onDeleteMask={(id) => {
+                  snapshot("Delete Mask");
+                  setMasks((prev) => {
+                    const next = prev.filter((m) => m.id !== id);
+                    setActiveMaskId((cur) => (cur === id ? next[0]?.id || null : cur));
+                    return next;
+                  });
+                }}
+                onInvertMask={(id) => {
+                  snapshot("Invert Mask");
+                  setMasks((prev) => prev.map((m) => (m.id === id ? { ...m, invert: !m.invert } : m)));
+                }}
+                onToggleMask={(id) => {
+                  const m = masks.find((x) => x.id === id);
+                  snapshot(m?.enabled === false ? "Enable Mask" : "Disable Mask");
+                  setMasks((prev) => prev.map((x) => (x.id === id ? { ...x, enabled: x.enabled === false } : x)));
+                }}
+                onResetMaskAdjust={(id) => {
+                  snapshot("Reset Mask");
+                  setMasks((prev) => prev.map((m) => (m.id === id ? { ...m, adjust: defaultMaskAdjust() } : m)));
+                }}
+                showOverlay={showMaskOverlay}
+                onToggleOverlay={() => setShowMaskOverlay((o) => !o)}
+                brush={maskBrush}
+                setBrush={setMaskBrush}
+                onSliderStart={snapshot}
+                onDone={apply}
+              />
+            ) : (
+              <MetaPanel photo={photo} outW={outW} outH={outH} theta={theta} exif={exif} />
+            )}
           </div>
-          {sideTab === "develop" ? (
-            <DevelopPanel
-              photo={photo} iw={iw} ih={ih} crop={histCrop} adjust={adjust} onAdjustChange={setAdjust} onSliderStart={snapshot}
-              wbPicking={wbPicking}
-              onToggleWBPick={toggleWB}
-              showClipping={showClipping}
-              onToggleClipping={toggleClipping}
-              mirrorCanvasRef={floatHistCanvasRef}
-            />
-          ) : (
-            <MetaPanel photo={photo} outW={outW} outH={outH} theta={theta} exif={exif} />
-          )}
         </div>
       </div>
       </div>
+      {histCtx && (
+        <CtxMenu x={histCtx.x} y={histCtx.y}>
+          <div className="cm-title">{histCtx.item.label}</div>
+          <div
+            className="cm-item"
+            onClick={() => { const idx = histCtx.idx; setHistCtx(null); jumpToHistory(idx); }}
+          >
+            <div className="cm-main"><span className="cm-name">Go to this step</span></div>
+          </div>
+          {historyState.cursor < historyState.entries.length - 1 && (
+            <div
+              className="cm-item"
+              onClick={() => { setHistCtx(null); clearStepsAbove(); }}
+            >
+              <div className="cm-main"><span className="cm-name">Clear steps above</span></div>
+            </div>
+          )}
+        </CtxMenu>
+      )}
     </div>
   );
 }
