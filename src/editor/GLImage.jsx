@@ -476,6 +476,7 @@ function mapStampToTexSpace(stamp, texRegion, texW) {
     opacity: s.opacity,
     mode: s.mode,
     ...(s.aiMode ? { aiMode: s.aiMode } : null),
+    ...(s.variant > 0 ? { variant: Math.floor(s.variant) } : null),
     points: s.points.map((p) => ({
       x: (p.x - texRegion.sx) * s0, y: (p.y - texRegion.sy) * s0,
       // per-dab offset override (see stampTool.mjs header) — a relative
@@ -1304,7 +1305,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     // so opening an already-edited photo NEVER recomputes its fills.
     if (texStamp.length && NATIVE) {
       const allWarm = areStrokesCached(p.width, p.height, texStamp);
-      const restoreSig = `${p.src}|${texStamp.length}`;
+      const restoreSig = `${p.src}|${texStamp.map((s) => `${s.mode || "c"}:${s.aiMode || ""}:${s.variant || 0}`).join(",")}`;
       if (!allWarm && restoredRef.current?.sig !== restoreSig) {
         const r = restoredRef.current = { sig: restoreSig, done: false };
         restoreStrokeCache(p.width, p.height, texStamp, (key) => {
@@ -1358,7 +1359,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     // bumps on every upload so draw() knows the current guides are stale
     const tr = texRegionRef.current;
     const stampSig = texStamp.length
-      ? `${texStamp.map((s) => `${s.mode || "c"}:${s.aiMode || ""}:${Math.round(s.radius)}:${Math.round(s.dx)},${Math.round(s.dy)}:${s.points.length}:${Math.round(s.points[0]?.x || 0)},${Math.round(s.points[0]?.y || 0)}`).join(";")}:${unfinishedRef.current ? "p" : "d"}`
+      ? `${texStamp.map((s) => `${s.mode || "c"}:${s.aiMode || ""}:${s.variant || 0}:${Math.round(s.radius)}:${Math.round(s.dx)},${Math.round(s.dy)}:${s.points.length}:${Math.round(s.points[0]?.x || 0)},${Math.round(s.points[0]?.y || 0)}`).join(";")}:${unfinishedRef.current ? "p" : "d"}`
       : "0";
     const eyeSig = texRedEye.length
       ? texRedEye.map((e) => `${Math.round(e.x)},${Math.round(e.y)}:${Math.round((e.size || 1) * 100)}:${Math.round((e.darken || 0) * 100)}`).join(";")

@@ -72,6 +72,7 @@ function mapStampStrokes(stamp, origW, origH, e, s, outW, outH) {
       opacity: stroke.opacity,
       mode: stroke.mode,
       ...(stroke.aiMode ? { aiMode: stroke.aiMode } : null),
+      ...(stroke.variant > 0 ? { variant: Math.floor(stroke.variant) } : null),
       points: stroke.points.map((p) => {
         const [x, y] = project(p.x, p.y);
         if (p.dx === undefined) return { x, y };

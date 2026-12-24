@@ -606,7 +606,7 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke, precomputedKe
     const strokeKey = `${radius.toFixed(2)}|${feather}|${pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(";")}`;
     // Keep edge transition tight and strictly inside the painted outline
     const band = Math.max(2, Math.min(10, radius * REMOVE_EDGE_IN));
-    if (holeKeys.length) removed = removeFill(buf, width, height, channels, holeKeys, strokeKey, band, stroke.aiMode || null);
+    if (holeKeys.length) removed = removeFill(buf, width, height, channels, holeKeys, strokeKey, band, stroke.aiMode || null, stroke.variant || 0);
     // still being filled in the background (removeTool's setAsyncFill):
     // leave the area as it is until the result lands and re-renders
     if (!removed) { if (holeKeys.length) pendingStrokes++; return; }
@@ -721,6 +721,7 @@ export function strokeCanonicalKeys(stamp, width, height) {
     const stroke = list[i];
     const mode = stroke.mode || "clone";
     const ai = mode === "remove" ? (stroke.aiMode || "any") : "";
+    const vTag = mode === "remove" && stroke.variant > 0 ? `|v${Math.floor(stroke.variant)}` : "";
     const pts = stroke.points
       .map((p) => `${Math.round(p.x * 10)},${Math.round(p.y * 10)}${p.dx != null ? `,${Math.round(p.dx * 10)},${Math.round(p.dy * 10)}` : ""}`)
       .join(";");
@@ -732,7 +733,7 @@ export function strokeCanonicalKeys(stamp, width, height) {
         under = fnv1aStr(keys[j], under || 2166136261);
       }
     }
-    keys.push(`sp2|${mode}|${ai}|${Math.round(stroke.radius * 100)}|${Math.round((stroke.feather ?? DEFAULT_FEATHER) * 1000)}|${Math.round((stroke.opacity ?? DEFAULT_OPACITY) * 1000)}|${Math.round((stroke.dx || 0) * 100)},${Math.round((stroke.dy || 0) * 100)}|${pts}|${width}x${height}|u${under}`);
+    keys.push(`sp2|${mode}|${ai}${vTag}|${Math.round(stroke.radius * 100)}|${Math.round((stroke.feather ?? DEFAULT_FEATHER) * 1000)}|${Math.round((stroke.opacity ?? DEFAULT_OPACITY) * 1000)}|${Math.round((stroke.dx || 0) * 100)},${Math.round((stroke.dy || 0) * 100)}|${pts}|${width}x${height}|u${under}`);
   }
   return keys;
 }

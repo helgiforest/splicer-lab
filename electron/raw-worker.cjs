@@ -9,7 +9,16 @@ parentPort.on("message", ({ id, op, path }) => {
     const buf = fs.readFileSync(path);
     let out = null;
     if (op === "thumb") out = dcraw(buf, { extractThumbnail: true });
-    else if (op === "tiff") out = dcraw(buf, { exportAsTiff: true, useCameraWhiteBalance: true, highlightMode: 2 });
+    else if (op === "tiff") {
+      // Only pass boolean flags to dcraw.js — its dist/dcraw.js declares `const args = []`
+      // and throws TypeError on valued flags (H/o/q), while unknown `highlightMode` was
+      // parsed as `-h` (half-size 3 MP)!
+      out = dcraw(buf, {
+        exportAsTiff: true,
+        useCameraWhiteBalance: true,
+        useEmbeddedColorMatrix: true,
+      });
+    }
     parentPort.postMessage({ id, data: out ? Buffer.from(out) : null });
   } catch (e) {
     parentPort.postMessage({ id, error: String(e) });

@@ -357,10 +357,10 @@ export function neuralState(modeOverride = null) {
 /* bumped whenever a network result lands (or the mode changes): a stroke
    still waiting for one may look different after it */
 export function neuralVersion() { return neural.version; }
-function engineFor(holePx, bufferPx, modeOverride = null) {
+function engineFor(holePx, bufferPx, modeOverride = null, forceLama = false) {
   const m = modeOverride ?? neural.mode;
   if (m === "fast") return "migan";
-  if (m === "max") return neural.lama && holePx / bufferPx > LAMA_HOLE_FRACTION ? "lama" : "migan";
+  if (m === "max") return neural.lama && (forceLama || holePx / bufferPx > LAMA_HOLE_FRACTION) ? "lama" : "migan";
   return null;
 }
 export function takeNeuralJobs() {
@@ -611,7 +611,7 @@ function chamfer(w, h, isSeed) {
 
 /* returns { rgb: Float32Array n·3, alpha: Float32Array n } for holeKeys'
    order, or null when there's too little real photo around to copy from */
-function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, band, transfer = true) {
+function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, band, transfer = true, cohMode = "best", cohAltIdx = 0) {
   const n = holeKeys.length;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const k of holeKeys) { const x = k % width, y = (k - x) / width; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
@@ -934,12 +934,16 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
   // out-of-focus bokeh regions (macro DOF) that are softer than the rim.
   let cohDetail = null;
   const cbw = x1 - x0 + 1, cbh = y1 - y0 + 1;
-  {
+  if (cohMode !== "off") {
     const LBc = LB[2];
-    // Measure texture energy, coarse uniformity, and crisp 2px focus sharpness
-    // right around the hole rim (dOut 4..60px) so macro depth-of-field bokeh
-    // far above/below the subject doesn't drag down the target sharpness.
-    const ringTex = [], ringL = [], rimHF = [];
+    const hcx = (x0 + x1) * 0.5 - bx0;
+    const hcy = (y0 + y1) * 0.5 - by0;
+    const quadDistMax = Math.max(48, Math.max(cbw, cbh) * 1.5);
+    // Measure texture energy, coarse uniformity, 4-quadrant isotropy, and crisp
+    // 2px focus sharpness around the hole rim so a 1D high-contrast edge (like
+    // an eyeglass rim, eyebrow, or wire crossing one side of smooth skin/glass)
+    // is NEVER mistaken for uniform repeating texture (grass, gravel, asphalt).
+    const ringTex = [], ringL = [], rimHF = [], quadHF = [[], [], [], []];
     const rStep = Math.max(1, Math.floor(srcs.length / 4000));
     for (let k = 0; k < srcs.length; k += rStep) {
       const q = srcs[k];
@@ -950,15 +954,24 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
     const rimStep = Math.max(1, Math.floor(srcs.length / 12000));
     for (let k = 0; k < srcs.length; k += rimStep) {
       const q = srcs[k];
-      if (dOut[q] > 56) continue;
       const qx = q % bw, qy = (q - qx) / bw;
       if (qx + 2 >= bw || qy + 2 >= bh) continue;
       const hf = (Math.abs(P[0][q] - P[0][q + 2]) + Math.abs(P[1][q] - P[1][q + 2]) + Math.abs(P[2][q] - P[2][q + 2])
         + Math.abs(P[0][q] - P[0][q + 2 * bw]) + Math.abs(P[1][q] - P[1][q + 2 * bw]) + Math.abs(P[2][q] - P[2][q + 2 * bw])) / 6;
-      rimHF.push(hf);
+      if (dOut[q] <= 56) rimHF.push(hf);
+      if (dOut[q] <= quadDistMax) {
+        const qi = (qy < hcy ? 0 : 2) + (qx < hcx ? 0 : 1);
+        quadHF[qi].push(hf);
+      }
     }
-    const ringMedTex = ringTex.length > 32 ? kthSmallest(Float32Array.from(ringTex), ringTex.length >> 1) : 0;
+    const ringTexArr = Float32Array.from(ringTex);
+    const ringMedTex = ringTex.length > 32 ? kthSmallest(Float32Array.from(ringTexArr), ringTex.length >> 1) : 0;
+    const ringQ25Tex = ringTex.length > 32 ? kthSmallest(Float32Array.from(ringTexArr), ringTex.length >> 2) : 0;
     const rimTargetHF = rimHF.length > 32 ? (rimHF.reduce((a, b) => a + b, 0) / rimHF.length) : 0;
+    const qOk = quadHF.every((a) => a.length >= 16);
+    const qMeds = qOk ? quadHF.map((a) => kthSmallest(Float32Array.from(a), a.length >> 1)) : [0, 0, 0, 0];
+    const minQ = Math.min(...qMeds), maxQ = Math.max(...qMeds);
+    const isIsotropicTex = qOk && minQ >= 4.0 && maxQ <= minQ * 2.1 + 2.5;
     let ringCoarseStd = 999;
     if (ringL.length > 32) {
       let mean = 0;
@@ -968,7 +981,7 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
       for (const v of ringL) v2 += (v - mean) * (v - mean);
       ringCoarseStd = Math.sqrt(v2 / ringL.length);
     }
-    if (ringMedTex >= 5.5 && ringCoarseStd < 20.0) {
+    if (isIsotropicTex && ringMedTex >= 5.5 && ringQ25Tex >= 3.8 && ringCoarseStd < 16.0) {
       const inHoleBox = new Uint8Array(cbw * cbh);
       for (let k = 0; k < n; k++) {
         const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
@@ -991,7 +1004,7 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
           }
         }
       }
-      let bestC = Infinity, cohDx = 0, cohDy = 0, foundCoh = false, bestHF = 0;
+      const rankedCands = [];
       const stepS = Math.max(4, Math.floor(Math.sqrt(n) / 16));
       for (const [sdx, sdy] of candShifts) {
         if (x0 + sdx < 6 || x1 + sdx >= width - 6 || y0 + sdy < 6 || y1 + sdy >= height - 6) continue;
@@ -1021,23 +1034,34 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
           cnt++;
         }
         if (!valid || cnt < 12) continue;
-        // Reject shifts whose average or extreme peak texture wildly exceeds the ring (foreign object)
+        // Reject shifts whose average or peak local contrast exceeds surrounding texture
         const avgTex = texSum / cnt;
         const avgHF = hfSum / cnt;
-        if (avgTex > ringMedTex * 2.4 + 10 || maxLocal > ringMedTex * 8.0 + 55) continue;
+        if (avgTex > ringMedTex * 2.0 + 8 || maxLocal > ringMedTex * 4.5 + 35) continue;
         // Strongly penalize out-of-focus bokeh patches that are noticeably softer than the hole rim!
         const softPenalty = rimTargetHF > 2 && avgHF < rimTargetHF * 0.88 ? (rimTargetHF - avgHF) * 14 : 0;
         const hfDiff = rimTargetHF > 0 ? Math.abs(avgHF - rimTargetHF) * 3.5 : 0;
         const sc = err / cnt + hfDiff + softPenalty + Math.abs(sdy) * 0.04 + Math.abs(sdx) * 0.004;
-        if (sc < bestC) { bestC = sc; cohDx = sdx; cohDy = sdy; foundCoh = true; bestHF = avgHF; }
+        rankedCands.push({ sc, sdx, sdy });
       }
-      if (foundCoh) {
+      rankedCands.sort((a, b) => a.sc - b.sc);
+      const minSep = Math.max(8, Math.min(cbw, cbh) * 0.35);
+      const distinct = [];
+      for (const c of rankedCands) {
+        if (distinct.some((d) => Math.hypot(d.sdx - c.sdx, d.sdy - c.sdy) < minSep)) continue;
+        let okShift = true;
         for (let k = 0; k < n; k++) {
           const p = tgt[k], gx = (p % bw) + bx0, gy = Math.floor(p / bw) + by0;
-          if (isHoleAt(gx + cohDx, gy + cohDy)) { foundCoh = false; break; }
+          if (isHoleAt(gx + c.sdx, gy + c.sdy)) { okShift = false; break; }
         }
+        if (okShift) distinct.push(c);
+        if (distinct.length >= 8) break;
       }
-      if (foundCoh) {
+      if (distinct.length) {
+        const pickIdx = cohMode === "alt" && distinct.length > 1
+          ? 1 + (Math.max(0, cohAltIdx) % (distinct.length - 1))
+          : 0;
+        const { sdx: cohDx, sdy: cohDy } = distinct[pickIdx];
         const rawC = [0, 1, 2].map(() => new Float32Array(cbw * cbh));
         for (let y = 0; y < cbh; y++) {
           const sy = y0 + y + cohDy;
@@ -1051,12 +1075,20 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
         // LB[2] reproduces 100% of the source patch's true high & mid frequencies
         // without double-attenuating medium gravel/pebbles!
         const cohSig = Math.max(6, sigma * 6);
-        cohDetail = [0, 1, 2].map((c) => {
+        const detCand = [0, 1, 2].map((c) => {
           const low = gaussBlur(rawC[c], cbw, cbh, cohSig);
           const det = new Float32Array(cbw * cbh);
           for (let i = 0; i < det.length; i++) det[i] = rawC[c][i] - low[i];
           return det;
         });
+        // Outlier guard: never paste a dark rim/bar/wire inside the hole
+        const detCap = Math.max(28, ringMedTex * 3.8);
+        let maxDet = 0;
+        for (let i = 0; i < detCand[0].length; i++) {
+          const m = Math.max(Math.abs(detCand[0][i]), Math.abs(detCand[1][i]), Math.abs(detCand[2][i]));
+          if (m > maxDet) maxDet = m;
+        }
+        if (maxDet <= detCap) cohDetail = detCand;
       }
     }
   }
@@ -1193,7 +1225,9 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
   // hole's edge is spread into the hole (inverse-distance), so the fill
   // meets its surroundings in tone everywhere. Edge samples that differ a
   // lot are left out: that's the removed object's rim, not drift.
-  const sB = Math.max(6, sT * 2);
+  // Keep tone-drift averaging strictly local on small spots so nearby dark
+  // features (eyeglass rim, eyebrow, hairline) don't darken the whole fill.
+  const sB = Math.max(3, Math.min(Math.max(6, sT * 2), Math.round(Math.sqrt(n) * 0.2)));
   const realM = new Float32Array(N), fillM = new Float32Array(N);
   for (let i = 0; i < N; i++) { realM[i] = hole[i] < 0 && !outside[i] ? 1 : 0; fillM[i] = hole[i] >= 0 ? 1 : 0; }
   const nRealW = gaussBlur(realM, bw, bh, sB), nFillW = gaussBlur(fillM, bw, bh, sB);
@@ -1380,19 +1414,44 @@ function sanitizeNeuralFill(nn, pm, hole, w, h) {
   return clean;
 }
 
-export function removeFill(buf, width, height, channels, holeKeys, strokeKey, band = 0, modeOverride = null) {
+export function removeVariantInfo(variant = 0, modeOverride = null, lamaReady = false) {
+  const vNum = Number.isFinite(variant) && variant > 0 ? Math.floor(variant) : 0;
+  const m = modeOverride ?? neural.mode;
+  const isAi = m === "fast" || m === "max";
+  const phase = vNum === 0 ? 0 : (((vNum - 1) % 4) + 1);
+  if (phase === 0) {
+    return { vNum, phase, padScale: 1.0, padFloor: REMOVE_PAD_MIN, forcePatchMatch: false, forceLama: false, cohMode: "best", label: "Default" };
+  }
+  if (isAi) {
+    if (phase === 1) return { vNum, phase, padScale: 1.2, padFloor: REMOVE_PAD_MIN, forcePatchMatch: true, forceLama: false, cohMode: "alt", label: "Local texture" };
+    if (phase === 2) return { vNum, phase, padScale: 2.2, padFloor: 48, forcePatchMatch: false, forceLama: m === "max" && !!lamaReady, cohMode: "off", label: m === "max" && lamaReady ? "Wide LaMa" : "Wide AI" };
+    if (phase === 3) return { vNum, phase, padScale: 0.5, padFloor: 14, forcePatchMatch: false, forceLama: false, cohMode: "off", label: "Tight AI" };
+    return { vNum, phase, padScale: 0.5, padFloor: 14, forcePatchMatch: true, forceLama: false, cohMode: "alt", label: "Tight texture" };
+  }
+  if (phase === 1) return { vNum, phase, padScale: 2.0, padFloor: 48, forcePatchMatch: false, forceLama: false, cohMode: "off", label: "Wide context" };
+  if (phase === 2) return { vNum, phase, padScale: 0.5, padFloor: 14, forcePatchMatch: false, forceLama: false, cohMode: "off", label: "Tight context" };
+  if (phase === 3) return { vNum, phase, padScale: 1.5, padFloor: REMOVE_PAD_MIN, forcePatchMatch: false, forceLama: false, cohMode: "alt", label: "Alt sample" };
+  return { vNum, phase, padScale: 0.38, padFloor: 12, forcePatchMatch: false, forceLama: false, cohMode: "alt", label: "Micro local" };
+}
+
+export function removeFill(buf, width, height, channels, holeKeys, strokeKey, band = 0, modeOverride = null, variant = 0) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const key of holeKeys) {
     const x = key % width, y = (key - x) / width;
     if (x < x0) x0 = x; if (x > x1) x1 = x;
     if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
+  const plan = removeVariantInfo(variant, modeOverride, neural.lama);
+  const { vNum, padScale, padFloor, forcePatchMatch, forceLama, cohMode } = plan;
   const eff = Math.sqrt(holeKeys.length);
-  const padCap = Math.max(REMOVE_PAD_MAX, Math.round(Math.min(width, height) * 0.35));
-  const pad = Math.min(padCap, Math.max(REMOVE_PAD_MIN, Math.round(REMOVE_PAD_FACTOR * eff))) + PR + 2;
+  const padCap = Math.max(REMOVE_PAD_MAX, Math.round(Math.min(width, height) * 0.42));
+  const rawPad = Math.max(padFloor, Math.round(REMOVE_PAD_FACTOR * eff * padScale));
+  const pad = Math.min(padCap, Math.max(12, rawPad)) + PR + 2;
   const cx0 = Math.max(0, x0 - pad), cy0 = Math.max(0, y0 - pad);
   const cx1 = Math.min(width - 1, x1 + pad), cy1 = Math.min(height - 1, y1 + pad);
-  const key = `${strokeKey}|${width}x${height}|${cx0},${cy0},${cx1},${cy1}|${hashRegion(buf, width, channels, cx0, cy0, cx1, cy1)}`;
+  const vTag = vNum > 0 ? `|v${vNum}` : "";
+  const key = `${strokeKey}${vTag}|${width}x${height}|${cx0},${cy0},${cx1},${cy1}|${hashRegion(buf, width, channels, cx0, cy0, cx1, cy1)}`;
+  const seed = (seedOf(key) ^ Math.imul(vNum, 0x9e3779b1)) >>> 0;
   // work scale: shrink only a huge hole (speed cap)
   const s = Math.min(1, Math.sqrt(REMOVE_MAX_HOLE_PX / Math.max(1, holeKeys.length)));
   const fw = cx1 - cx0 + 1, fh = cy1 - cy0 + 1;
@@ -1408,18 +1467,18 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     const overlaps = fill.waiting.some((r) => cx0 <= r[2] && r[0] <= cx1 && cy0 <= r[3] && r[1] <= cy1);
     if (!overlaps && !fill.pending.has(key) && !fill.inflight.has(key)) {
       const job = fillCrop(buf, width, channels, holeKeys, cx0, cy0, cx1, cy1, s, w, h);
-      fill.pending.set(key, { key, w, h, img: job.img, hole: job.hole, seed: seedOf(key) });
+      fill.pending.set(key, { key, w, h, img: job.img, hole: job.hole, seed });
     }
     fill.waiting.push([cx0, cy0, cx1, cy1]);
     return null;
   }
   if (!entry) {
     const { img, hole } = fillCrop(buf, width, channels, holeKeys, cx0, cy0, cx1, cy1, s, w, h);
-    inpaint(img, w, h, hole, seedOf(key));
+    inpaint(img, w, h, hole, seed);
     entry = makeEntry(key, w, h, Uint8ClampedArray.from(img), hole);
   }
 
-  const engine = engineFor(holeKeys.length, width * height, modeOverride);
+  const engine = forcePatchMatch ? null : engineFor(holeKeys.length, width * height, modeOverride, forceLama);
   const nkey = engine && `${key}|${engine}${NET_LOOK[engine] || ""}`;
   const rawNn = engine ? neural.results.get(nkey) : null;
   if (engine && !rawNn && neural.enabled && !neural.failed.has(nkey)) {
@@ -1456,7 +1515,7 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
     // grid, downsampled PatchMatch) OR PatchMatch's 7×7 patch averaging on
     // fine grain/asphalt — always run texture restoration at σ ≥ 1.5.
     const sigma = nn ? netSigma(x1 - x0 + 1, y1 - y0 + 1, w, h, s) : s < 0.9 ? Math.min(4, Math.max(1.5, 1.1 / s)) : 1.5;
-    done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, true)
+    done = textureFill(buf, width, height, channels, holeKeys, base, key, sigma || 1.5, band, true, cohMode, Math.max(0, vNum - 1))
       // too little photo around to copy from: the old matched noise
       || { rgb: nn ? addMatchedGrain(buf, width, height, channels, holeKeys, base, key) : base, alpha: null };
     entry.nnOut[tag] = done;

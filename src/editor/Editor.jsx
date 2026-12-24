@@ -7,7 +7,7 @@ import { normalizeRedEye, REDEYE_DEFAULT_SIZE, REDEYE_DEFAULT_DARKEN } from "../
 import {
   normalizeMasks, defaultMaskAdjust, MASK_BRUSH_DEFAULTS,
 } from "../../electron/maskTool.mjs";
-import { fillsInProgress } from "../../electron/removeTool.mjs";
+import { fillsInProgress, removeVariantInfo } from "../../electron/removeTool.mjs";
 import {
   NATIVE, PROXY_LONG, FLIP_MAX_JUMP, EMPTY_STAMP, isFullResEligible, editSrcURL, proxyURL,
   bakePreview, cachePreviewToDisk, uid,
@@ -1331,6 +1331,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   const reset = () => {
     snapshot("Reset All");
     cancelFlip();
+    setHoverHistEntry(null);
     setAspect("free"); setFlipped(false);
     setAdjust(defaultAdjust());
     setStamp([]);
@@ -1760,6 +1761,15 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         // H cycles Clone ↔ Remove
         pickStampMode(STAMP_MODES[(STAMP_MODES.indexOf(stampMode) + 1) % STAMP_MODES.length]);
       }
+      else if (ev.code === "KeyG" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "stamp" && selectedStroke != null && stamp[selectedStroke]?.mode === "remove") {
+        ev.preventDefault();
+        const cur = stamp[selectedStroke];
+        const nextV = (cur.variant || 0) + 1;
+        const info = removeVariantInfo(nextV, cur.aiMode ?? aiMode, !!aiInfo?.lamaReady);
+        snapshot("Regenerate Remove");
+        setStamp((prev) => prev.map((s, i) => (i === selectedStroke ? { ...s, variant: nextV } : s)));
+        if (toast) toast(`Regenerate v${nextV + 1} · ${info.label}`);
+      }
       else if ((ev.key === "Delete" || ev.key === "Backspace") && mode === "stamp" && selectedStroke != null) {
         ev.preventDefault();
         snapshot();
@@ -2081,7 +2091,11 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
                           if (needsDl) { onAiMode(m.key); return; }
                           if (selRemove) {
                             snapshot();
-                            setStamp((prev) => prev.map((s, i) => (i === selectedStroke ? { ...s, aiMode: m.key } : s)));
+                            setStamp((prev) => prev.map((s, i) => {
+                              if (i !== selectedStroke) return s;
+                              const { variant: _v, ...rest } = s;
+                              return { ...rest, aiMode: m.key };
+                            }));
                           }
                           onAiMode(m.key);
                         }}
@@ -2108,6 +2122,26 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
                 <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/>
                 <circle cx="12" cy="12" r="2.8"/>
                 {hideOverlays && <path d="M4 4l16 16"/>}
+              </svg>
+            </button>
+          </Tip>
+        )}
+        {selStroke?.mode === "remove" && (
+          <Tip text="Regenerate fill — try a different engine / context (G)">
+            <button
+              className="ib"
+              onClick={() => {
+                const nextV = (selStroke.variant || 0) + 1;
+                const info = removeVariantInfo(nextV, selStroke.aiMode ?? aiMode, !!aiInfo?.lamaReady);
+                snapshot("Regenerate Remove");
+                setStamp((prev) => prev.map((s, i) => (i === selectedStroke ? { ...s, variant: nextV } : s)));
+                if (toast) toast(`Regenerate v${nextV + 1} · ${info.label}`);
+              }}
+              aria-label="Regenerate fill"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+                <path d="M21 3v6h-6"/>
               </svg>
             </button>
           </Tip>

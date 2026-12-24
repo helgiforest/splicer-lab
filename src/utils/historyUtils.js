@@ -399,6 +399,13 @@ function describeEditChange(preEdits, postEdits, meta = {}) {
             coalesce: false,
           };
         }
+        if ((preStamp[i]?.variant || 0) !== (ps?.variant || 0) && isRemove) {
+          return {
+            label: `Regenerate Remove (v${(ps.variant || 0) + 1})`,
+            actionKey: `stamp:regen:${i}:${ps.variant || 0}`,
+            coalesce: false,
+          };
+        }
         return {
           label: isRemove ? "Edit Remove Spot" : "Edit Clone Stroke",
           actionKey: `stamp:edit:${i}`,
