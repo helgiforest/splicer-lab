@@ -5,6 +5,9 @@ import {
 import { clamp, rad, rot, irot, uid } from "../utils/photoUtils.js";
 import { I, Tip, RangeTrack, fmtSigned } from "../components/ui.jsx";
 
+const IS_MAC = (typeof window !== "undefined" && window.meridian?.platform === "darwin")
+  || (typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent));
+
 const MASK_ICONS = {
   linear: (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
@@ -808,7 +811,7 @@ function MaskPanel({
               />
             </div>
           ))}
-          <div className="mask-hint">Hold Alt to toggle Erase · [ ] size · {"{ }"} feather</div>
+          <div className="mask-hint">{IS_MAC ? "Hold ⌥ Option" : "Hold Alt"} to toggle Erase · [ ] size · {"{ }"} feather</div>
         </div>
       )}
 

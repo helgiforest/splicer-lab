@@ -171,6 +171,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   const histScrolledOutRef = useRef(false);
   const floatHistTimerRef = useRef(null);
   const floatHistInitRef = useRef(true);
+  const [aiPromptDismissed, setAiPromptDismissed] = useState(false);
   const metaResizeCleanupRef = useRef(null);
   useEffect(() => () => { if (metaResizeCleanupRef.current) metaResizeCleanupRef.current(); }, []);
   const startMetaResize = (e) => {
@@ -202,9 +203,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   }, []);
   const floatHistPhotoRef = useRef(photo.id);
   useEffect(() => {
+    if (sideTab !== "develop") {
+      clearTimeout(floatHistTimerRef.current);
+      setFloatHistShow(false);
+      return;
+    }
     if (floatHistInitRef.current) { floatHistInitRef.current = false; floatHistPhotoRef.current = photo.id; return; }
     if (floatHistPhotoRef.current !== photo.id) { floatHistPhotoRef.current = photo.id; return; }
-    if (!histScrolledOutRef.current || sideTab !== "develop") return;
+    if (!histScrolledOutRef.current) return;
     setFloatHistShow(true);
     clearTimeout(floatHistTimerRef.current);
     floatHistTimerRef.current = setTimeout(() => setFloatHistShow(false), 1500);
@@ -873,17 +879,11 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
      suppression for that specific transition: let the resize-triggered
      refit below run immediately and correct it before the crop tools are
      even usable. */
-  const suppressRefitRef = useRef(false);
-  useLayoutEffect(() => {
-    suppressRefitRef.current = mode !== "crop";
-  }, [mode]);
-
   const prevLayoutPhotoIdRef = useRef(photo.id);
   useLayoutEffect(() => {
     if (prevLayoutPhotoIdRef.current === photo.id) return;
     prevLayoutPhotoIdRef.current = photo.id;
     cancelFlip();
-    suppressRefitRef.current = false;
     clearTimeout(autoCommitTimer.current);
     clearTimeout(floatHistTimerRef.current);
     clearTimeout(refitTimer.current);
@@ -915,10 +915,6 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     prevSafeRef.current = curBox.availW > 0 && curBox.availH > 0
       ? { availW: curBox.availW, availH: curBox.availH }
       : prev;
-    if (suppressRefitRef.current) {
-      suppressRefitRef.current = false;
-      return;
-    }
     if (rect && view && curBox.availW > 0 && curBox.availH > 0) {
       const wasAtFit = prev
         ? Math.abs(Math.max(rect.w / prev.availW, rect.h / prev.availH) - 1) < 0.025
@@ -1212,7 +1208,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       const b = el.getBoundingClientRect();
       const m = { x: e.clientX - b.left, y: e.clientY - b.top };
       // Snappy macOS trackpad pinch (ctrlKey) and scroll-wheel zoom multipliers
-      const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.018 : 0.0055));
+      const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.0135 : 0.003));
       const { availW, availH, cx, cy } = getSafeBox(st.w, st.h, safeInsetsRef.current);
       const kFit = v.k * Math.min(availW / r.w, availH / r.h);
       const isMask = modeRef.current === "mask";
@@ -1596,12 +1592,42 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   }, [rect, view, stage, refit, cancelFlip]);
 
   useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty("--editor-safe-right", `${safeRight}px`);
+    return () => {
+      root.style.removeProperty("--editor-safe-right");
+    };
+  }, [safeRight]);
+
+  useEffect(() => {
+    setHideOverlays(false);
+    if (mode !== "stamp" || stampMode !== "remove") setAiPromptDismissed(false);
+  }, [mode, stampMode]);
+
+  const toggleWB = useCallback(() => {
+    if (mode === "crop" && rect && view) {
+      refit(rect, view, false, { left: 54, right: safeRight, top: 0, bottom: viewBottom });
+    }
+    if (mode !== "view") {
+      setDraft(null);
+      setMaskDraft(null);
+      setMaskTempOverlayId(null);
+      setSelectedStroke(null);
+      setSelectedEye(null);
+      setSideTab((t) => (t === "masking" ? "develop" : t));
+      setMode("view");
+    }
+    setWbPicking((p) => !p);
+  }, [mode, rect, view, refit, safeRight, viewBottom]);
+
+  useEffect(() => {
     const onKey = (ev) => {
       if (suppressKeys) return;
       const tag = ev.target?.tagName;
       // a slider keeps keyboard focus after a drag — Enter/Escape must still
       // act as confirm/cancel then, so only text-entry fields block them
       const inTextField = (tag === "INPUT" && ev.target.type !== "range") || tag === "TEXTAREA";
+      if (ev.key === "Escape" && histCtx) { ev.preventDefault(); setHistCtx(null); return; }
       // Esc while picking white balance only cancels the picker
       if (ev.key === "Escape" && wbPicking) { ev.preventDefault(); setWbPicking(false); return; }
       if (ev.key === "Enter" && !inTextField) { ev.preventDefault(); apply(); return; }
@@ -1703,10 +1729,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       }
       else if (ev.code === "KeyW" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         // White Balance Selector — over the finished view, like Lightroom's
-        // Develop W; from a retouch/crop mode it switches to view first
+        // Develop W; cleanly leaves Crop/Masking/Retouch first
         ev.preventDefault();
-        if (mode !== "view") setMode("view");
-        setWbPicking((p) => !p);
+        toggleWB();
       }
       else if (ev.code === "KeyJ" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
@@ -1791,7 +1816,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rateWithUndo, onRate, photo.id, suppressKeys, toast, rect, view, mode, siblings, undo, redo, selectedStroke, selectedEye, snapshot, stampMode, stamp, wbPicking, adjust, copiedAdjust, onCopyAdjust, toggleZoomFit, masks, activeMaskId, maskTool]);
+  }, [rateWithUndo, onRate, photo.id, suppressKeys, toast, rect, view, mode, siblings, undo, redo, selectedStroke, selectedEye, snapshot, stampMode, stamp, wbPicking, histCtx, toggleWB, adjust, copiedAdjust, onCopyAdjust, toggleZoomFit, masks, activeMaskId, maskTool]);
 
   useEffect(() => { if (mode !== "view") setWbPicking(false); }, [mode]);
 
@@ -1899,26 +1924,35 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   const aiRecommend = aiInfo && aiInfo.cpus >= 8 && aiInfo.memGB >= 7.5 ? "max" : "fast";
   const lamaMB = Math.round((aiInfo?.lamaBytes || 208e6) / 1e6);
   // first time in Remove: ask before any network runs (null = never asked)
-  const aiPrompt = NATIVE && aiInfo && aiMode == null && mode === "stamp" && stampMode === "remove" && (
-    <div className="ai-card glass" role="dialog" aria-label="Use AI for Remove?">
-      <div className="ai-title">Use AI for Remove?</div>
-      <p className="ai-text">
-        A neural network rebuilds what was behind the removed area — shapes, edges, light — far better than the plain fill.
-        It runs on this computer (nothing is uploaded) and works in the background, a few seconds per stroke.
-      </p>
-      <div className="ai-opts">
-        {[
-          { key: "max", name: "Max quality", sub: aiInfo.lamaReady ? "MI-GAN + LaMa for big objects" : `MI-GAN + LaMa for big objects · one-time ${lamaMB} MB download` },
-          { key: "fast", name: "Fast", sub: "MI-GAN · included, quick on any computer" },
-          { key: "off", name: "No AI", sub: "Plain content-aware fill only" },
-        ].map((o) => (
-          <button key={o.key} className={`ai-opt ${o.key === aiRecommend ? "rec" : ""}`} onClick={() => onAiMode(o.key)}>
-            <span className="ai-opt-name">{o.name}{o.key === aiRecommend && <em>Recommended</em>}</span>
-            <span className="ai-opt-sub">{o.sub}</span>
+  const aiPrompt = NATIVE && aiInfo && aiMode == null && !aiPromptDismissed && mode === "stamp" && stampMode === "remove" && (
+    <div className="ai-card-veil" onClick={() => setAiPromptDismissed(true)}>
+      <div className="ai-card" role="dialog" aria-label="Use AI for Remove?" onClick={(e) => e.stopPropagation()}>
+        <div className="ai-card-head">
+          <div className="ai-title">Use AI for Remove?</div>
+          <button type="button" className="ob-close ai-close" aria-label="Close" onClick={() => setAiPromptDismissed(true)}>
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
           </button>
-        ))}
+        </div>
+        <p className="ai-text">
+          A neural network rebuilds what was behind the removed area — shapes, edges, light — far better than the plain fill.
+          It runs on this computer (nothing is uploaded) and works in the background, a few seconds per stroke.
+        </p>
+        <div className="ai-opts">
+          {[
+            { key: "max", name: "Max quality", sub: aiInfo.lamaReady ? "MI-GAN + LaMa for big objects" : `MI-GAN + LaMa for big objects · one-time ${lamaMB} MB download` },
+            { key: "fast", name: "Fast", sub: "MI-GAN · included, quick on any computer" },
+            { key: "off", name: "No AI", sub: "Plain content-aware fill only" },
+          ].map((o) => (
+            <button key={o.key} className={`ai-opt ${o.key === aiRecommend ? "rec" : ""}`} onClick={() => onAiMode(o.key)}>
+              <span className="ai-opt-name">{o.name}{o.key === aiRecommend && <em>Recommended</em>}</span>
+              <span className="ai-opt-sub">{o.sub}</span>
+            </button>
+          ))}
+        </div>
+        <div className="ai-foot">You can change this anytime in the Remove toolbar.</div>
       </div>
-      <div className="ai-foot">You can change this anytime in the Remove toolbar.</div>
     </div>
   );
   const fillPill = fillsBusy > 0 && stamp.some((s) => s.mode === "remove") && (
@@ -1934,7 +1968,6 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
      it (= Done / Enter), Clone/Heal/Remove inside stamp mode switch the
      brush mode exactly like the old chips (pickStampMode). Tools of
      another mode are disabled until the current one is applied. */
-  const toggleWB = () => { if (mode !== "view") setMode("view"); setWbPicking((p) => !p); };
   const railTool = (m, stampM) => {
     if (mode === m) {
       if (stampM && stampM !== stampMode) pickStampMode(stampM);
@@ -1999,8 +2032,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   const hudField = (label, value, unit, sel, track, wide) => (
     <div className={`hfield ${wide ? "wide" : ""}`}>
       <div className="hf-head">
-        <span className="lab">{sel && <i className="sdot" />}{label}</span>
-        <span className="val">{value}{unit && <em>{unit}</em>}</span>
+        <span className="lab">{label}</span>
+        <span className={`val ${sel ? "sel" : ""}`}>{value}{unit && <em>{unit}</em>}</span>
       </div>
       {track}
     </div>
@@ -2034,6 +2067,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         {/* Remove picks its own edge automatically — no Feather/Opacity needed */}
         {!(selStroke ? selStroke.mode === "remove" : stampMode === "remove") && (
           <>
+          <div className="hsep" />
           {hudField("Feather", Math.round(curFeather * 100), "%", !!selStroke,
             <RangeTrack
               min={0} max={80} step={1} value={Math.round(curFeather * 100)}
@@ -2058,6 +2092,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
               </button>
             </Tip>
           )}
+          <div className="hsep" />
           {hudField("Opacity", Math.round(curOpacity * 100), "%", !!selStroke,
             <RangeTrack
               min={10} max={100} step={1} value={Math.round(curOpacity * 100)}
@@ -2139,7 +2174,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
               }}
               aria-label="Regenerate fill"
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
                 <path d="M21 3v6h-6"/>
               </svg>
@@ -2237,10 +2272,11 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         {[
           { key: "size", label: "Pupil size", min: 50, max: 200, value: newEyeSize, set: setNewEyeSize },
           { key: "darken", label: "Darken", min: 0, max: 100, value: newEyeDarken, set: setNewEyeDarken },
-        ].map((f) => {
+        ].map((f, idx) => {
           const v = sel ? sel[f.key] : f.value;
           return (
             <div key={f.key} style={{ display: "contents" }}>
+              {idx > 0 && <div className="hsep" />}
               {hudField(f.label, Math.round(v * 100), "%", !!sel,
                 <RangeTrack
                   min={f.min} max={f.max} step={1} value={Math.round(v * 100)}
@@ -2255,6 +2291,22 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
           );
         })}
         <div className="hsep" />
+        {redeye.length > 0 && (
+          <Tip text={hideOverlays ? "Show eye outlines" : "Hide eye outlines"}>
+            <button
+              className={`ib ${hideOverlays ? "on" : ""}`}
+              onClick={() => setHideOverlays((h) => !h)}
+              aria-pressed={hideOverlays}
+              aria-label="Toggle eye outlines"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/>
+                <circle cx="12" cy="12" r="2.8"/>
+                {hideOverlays && <path d="M4 4l16 16"/>}
+              </svg>
+            </button>
+          </Tip>
+        )}
         {sel && (
           <Tip text="Delete selected eye (Delete)">
             <button
@@ -2278,7 +2330,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   // over the canvas instead of docking, so the stage never resizes (a
   // resize there would re-fit the zoom the user is picking at)
   const wbHud = mode === "view" && wbPicking && (
-    <div className="hud glass hud-float">
+    <div className="hud glass hud-float" style={{ bottom: viewBottom + 12 }}>
       <div className="hud-chip">
         <span className="chip-ico">{TOOL_ICON.wb}</span>
         <span className="chip-name">White balance</span>
@@ -2339,13 +2391,13 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         <div className="topbar-stars">
           <Stars value={photo.rating || 0} onChange={rateWithUndo} />
         </div>
-        {rect && view && stage.w > 0 && mode !== "crop" && (() => {
+        {rect && view && stage.w > 0 && (() => {
           const { availW, availH } = getSafeBox(stage.w, stage.h, safeInsets);
           const kFit = view.k * Math.min(availW / rect.w, availH / rect.h);
-          const atFit = Math.abs(view.k - kFit) < 0.02 * Math.max(0.01, kFit);
+          const atFit = mode === "crop" || Math.abs(view.k - kFit) < 0.02 * Math.max(0.01, kFit);
           return (
-            <Tip text={atFit ? "Zoom in (Z)" : "Fit to screen (Z)"}>
-              <button className="zoom-pill" onClick={toggleZoomFit}>
+            <Tip text={mode === "crop" ? "Fit during crop" : atFit ? "Zoom in (Z)" : "Fit to screen (Z)"}>
+              <button className="zoom-pill" onClick={toggleZoomFit} disabled={mode === "crop"}>
                 {atFit ? "FIT" : `${Math.round(view.k * 100)}%`}
               </button>
             </Tip>
@@ -2615,7 +2667,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       <div className="meta-wrap">
         <div className="meta-resize" onPointerDown={startMetaResize} />
         <div className="meta" style={metaWidth ? { width: metaWidth } : undefined}>
-          <div className="meta-scroll" onScroll={onMetaScroll}>
+          <div className="meta-head">
             <div className="side-tabs" role="tablist">
               <button
                 role="tab"
@@ -2658,6 +2710,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
                 }}
               >Info</button>
             </div>
+          </div>
+          <div className="meta-scroll" onScroll={onMetaScroll}>
             {sideTab === "develop" ? (
               <DevelopPanel
                 photo={photo} iw={iw} ih={ih} crop={histCrop} adjust={adjust} onAdjustChange={setAdjust} onSliderStart={snapshot}
@@ -2673,7 +2727,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
                 cursor={historyState.cursor}
                 onJump={(idx) => jumpToHistory(idx)}
                 onHover={setHoverHistEntry}
-                onContextMenu={(idx, item, x, y) => setHistCtx({ idx, item, x, y })}
+                onContextMenu={(idx, item, x, y, anchorTop) => setHistCtx({ idx, item, x, y, anchorTop })}
               />
             ) : sideTab === "masking" ? (
               <MaskPanel
@@ -2736,7 +2790,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       </div>
       </div>
       {histCtx && (
-        <CtxMenu x={histCtx.x} y={histCtx.y}>
+        <CtxMenu x={histCtx.x} y={histCtx.y} anchorTop={histCtx.anchorTop}>
           <div className="cm-title">{histCtx.item.label}</div>
           <div
             className="cm-item"

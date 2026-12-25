@@ -367,7 +367,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     const d = dragRef.current;
     if (d && d.ev) d.onMove(d.ev);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, rect]);
+  }, [view, rect, stamp]);
   const showCursor = () => { if (cursorRef.current && !spaceRef.current && !gesturing) cursorRef.current.style.opacity = "1"; };
   const hideCursor = () => { pointerRef.current = null; if (cursorRef.current) cursorRef.current.style.opacity = "0"; };
 
@@ -706,7 +706,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
           // a plain white outline all but vanishes against a bright sky —
           // a light cyan reads clearly against both light and dark content;
           // Heal strokes get green instead, so Clone vs Heal is visible at a glance
-          const dstColor = isSel ? "#f3c34f" : outlineFor(stroke.mode);
+          const dstColor = isSel ? "#CBB898" : outlineFor(stroke.mode);
           const anchorLocal = imageToLocal(stroke.points[0].x, stroke.points[0].y);
           const srcAnchorLocal = isSel ? imageToLocal(stroke.points[0].x + stroke.dx, stroke.points[0].y + stroke.dy) : null;
           return (
@@ -714,11 +714,11 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
               {strokeRing(`stamp-dst-${i}`, stroke, 0, 0, rPx, ringW, dstColor)}
               {isSel && stroke.mode !== "heal" && stroke.mode !== "remove" && (
                 <>
-                  {strokeRing(`stamp-src-${i}`, stroke, stroke.dx, stroke.dy, rPx, ringW, "#f3c34f")}
+                  {strokeRing(`stamp-src-${i}`, stroke, stroke.dx, stroke.dy, rPx, ringW, "#CBB898")}
                   <line
                     x1={anchorLocal.left} y1={anchorLocal.top}
                     x2={srcAnchorLocal.left} y2={srcAnchorLocal.top}
-                    stroke="rgba(243,195,79,.85)" strokeWidth={1.5}
+                    stroke="rgba(203,184,152,.85)" strokeWidth={1.5}
                   />
                 </>
               )}
@@ -754,7 +754,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
             )}
             <div
               className="stamp-handle"
-              style={{ left: anchorLocal.left + rPx * Math.SQRT1_2 - 5, top: anchorLocal.top - rPx * Math.SQRT1_2 - 5 }}
+              style={{ left: anchorLocal.left + rPx * Math.SQRT1_2 - 5.5, top: anchorLocal.top - rPx * Math.SQRT1_2 - 5.5 }}
               onPointerDown={(e) => onHandleDown(e, i, "resize")}
             />
           </div>

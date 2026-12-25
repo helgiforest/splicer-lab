@@ -292,11 +292,13 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
 
   useEffect(() => {
     const el = canvasRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    const mirror = mirrorCanvasRef?.current;
+    if ((!el && !mirror) || typeof ResizeObserver === "undefined") return undefined;
     const ro = new ResizeObserver(() => draw());
-    ro.observe(el);
+    if (el) ro.observe(el);
+    if (mirror) ro.observe(mirror);
     return () => ro.disconnect();
-  }, [draw]);
+  }, [draw, mirrorCanvasRef]);
 
   return (
     <div className={`hist ${showClipping ? "clip-on" : ""}`}>
@@ -603,9 +605,9 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
       {/* ---- Tone Curve ---- */}
       <div className={`sec ${closed["Tone Curve"] ? "closed" : ""}`}>
         <div className="sec-head">
-          <button className="sec-toggle" onClick={() => toggle("Tone Curve")} aria-expanded={!closed["Tone Curve"]}>
+          <button className="sec-toggle" onClick={() => toggle("Tone Curve")} aria-expanded={!closed["Tone Curve"]} aria-label="Tone Curve">
             {CHEVRON}
-            <span>Tone Curve</span>
+            <span>Curve</span>
             {curveChanged && <span className="sec-dot" />}
           </button>
           {!closed["Tone Curve"] && (
@@ -680,7 +682,7 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
 const MetaPanel = memo(function MetaPanel({ photo, outW, outH, theta, exif }) {
   const ext = (photo.name.split(".").pop() || "").toUpperCase();
   const mp = ((photo.w * photo.h) / 1e6).toFixed(1);
-  const fmtShutter = (v) => (v >= 1 ? `${v}s` : `1/${Math.round(1 / v)}s`);
+  const fmtShutter = (v) => (v >= 1 ? `${v} s` : `1/${Math.round(1 / v)} s`);
   const hasExif = exif && (exif.model || exif.iso || exif.exposure || exif.fnumber);
   return (
     <div className="meta-cards">
@@ -704,7 +706,7 @@ const MetaPanel = memo(function MetaPanel({ photo, outW, outH, theta, exif }) {
         <div className="meta-card">
           <div className="meta-card-title">Camera</div>
           {(exif.make || exif.model) && (
-            <div className="mrow"><span className="k">Camera</span><span className="v">{[exif.make, exif.model].filter(Boolean).join(" ")}</span></div>
+            <div className="mrow"><span className="k">Model</span><span className="v">{[exif.make, exif.model].filter(Boolean).join(" ")}</span></div>
           )}
           {exif.lens && <div className="mrow"><span className="k">Lens</span><span className="v">{exif.lens}</span></div>}
           {exif.iso && <div className="mrow"><span className="k">ISO</span><span className="v">{exif.iso}</span></div>}
@@ -934,7 +936,7 @@ const HistoryPanel = memo(function HistoryPanel({
 
       {hasFuture && (
         <div className="hist-note">
-          Viewing earlier step · new edits replace steps above
+          Earlier step · new edits replace above
         </div>
       )}
 
@@ -959,7 +961,11 @@ const HistoryPanel = memo(function HistoryPanel({
               onContextMenu={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                onContextMenu && onContextMenu(rev, item, e.clientX, e.clientY);
+                const r = e.currentTarget.getBoundingClientRect();
+                const panelR = e.currentTarget.closest(".meta")?.getBoundingClientRect();
+                const x = panelR ? Math.round(panelR.left + 10) : e.clientX;
+                const y = Math.round(r.bottom + 4);
+                onContextMenu && onContextMenu(rev, item, x, y, Math.round(r.top));
               }}
               aria-current={isActive ? "step" : undefined}
             >

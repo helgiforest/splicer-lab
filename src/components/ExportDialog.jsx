@@ -98,7 +98,10 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
   const specEcho = hasLimit ? `≤${targetMBn}M` : `Q${activeQuality}`;
   const sizeParts = estimate ? fmtSizeParts(estimate.size) : null;
   const aspectLabel = single
-    ? fmtAspect(estimate?.w || items[0]?.photo?.width, estimate?.h || items[0]?.photo?.height)
+    ? fmtAspect(
+        estimate?.w || items[0]?.edits?.cw || items[0]?.photo?.w,
+        estimate?.h || items[0]?.edits?.ch || items[0]?.photo?.h,
+      )
     : null;
   const srcExt = (items[0]?.photo?.name?.match(/\.([^.]+)$/)?.[1] || "IMG").toUpperCase();
 
@@ -338,7 +341,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
             disabled={exporting}
             aria-label="Close"
           >
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M6 6l12 12M18 6L6 18" />
             </svg>
           </button>
@@ -350,7 +353,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                   {calculating && !sizeParts && <span className="ob-spin" />}
                   {sizeParts ? (
                     <span style={calculating ? { opacity: 0.45 } : undefined}>
-                      {estimate.maxed ? <span className="ob-max-prefix">MAX </span> : null}
+                      {estimate.maxed ? <span className="ob-max-prefix">MAX</span> : null}
                       {sizeParts.num}
                       <small>{sizeParts.unit}</small>
                     </span>
@@ -400,7 +403,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
 
           {/* PRESETS */}
           {(NATIVE || (presets && presets.length > 0)) && (
-            <div className="ob-prs">
+            <div className={`ob-prs ${!presets || presets.length === 0 ? "is-empty" : ""}`}>
               <div className="ob-pr-head">
                 <span className="ob-lbl">Presets</span>
                 {onSavePreset && (
@@ -409,7 +412,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                     className={`ob-btn-save ${showPresetForm ? "on" : ""}`}
                     onClick={() => setShowPresetForm((s) => !s)}
                   >
-                    <svg width="8.5" height="8.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                    <svg width="8.5" height="8.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                       {showPresetForm
                         ? <path d="M3.5 8h9" />
                         : <path d="M8 3v10M3 8h10" />}
@@ -464,7 +467,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                               )}
                             </span>
                             <span className="ob-pr-go">
-                              <svg width="10.5" height="10.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                              <svg width="10.5" height="10.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                                 <path d="M3 8h10M9 4l4 4-4 4" />
                               </svg>
                             </span>
@@ -645,7 +648,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                     </button>
                   ) : (
                     <span className="ob-tc-chev">
-                      <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M4 6l4 4 4-4" />
                       </svg>
                     </span>
@@ -678,10 +681,12 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                     <span className="ob-val-group ob-val-ellipsis">
                       {cleanSuffix ? (
                         <span className="ob-val-active">{cleanSuffix}</span>
+                      ) : items[0]?.edits ? (
+                        <span className="ob-val-sub">-edited</span>
                       ) : (
                         <>
                           <span className="ob-val-sym ob-dash">—</span>
-                          <span className="ob-val-sub">{items[0]?.edits ? "-edited" : "None"}</span>
+                          <span className="ob-val-sub">None</span>
                         </>
                       )}
                     </span>
@@ -696,7 +701,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                       </button>
                     ) : (
                       <span className="ob-tc-chev">
-                        <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                           <path d="M4 6l4 4 4-4" />
                         </svg>
                       </span>
@@ -713,7 +718,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                 <div className="ob-tc-val">
                   <Tip text={dir || "Ask every time"}>
                     <button type="button" className="ob-folder-trigger" onClick={pickExportFolder}>
-                      <svg className="ob-folder-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                      <svg className="ob-folder-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M2 4.5a1 1 0 0 1 1-1h3.1l1.4 1.6H13a1 1 0 0 1 1 1v5.9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.5Z" />
                       </svg>
                       <span className="ob-folder-name">{dir ? baseName(dir) : "Ask"}</span>
@@ -730,7 +735,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                     </button>
                   ) : (
                     <span className="ob-tc-chev bright" onClick={pickExportFolder}>
-                      <svg width="9.5" height="9.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <svg width="9.5" height="9.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M4 6l4 4 4-4" />
                       </svg>
                     </span>

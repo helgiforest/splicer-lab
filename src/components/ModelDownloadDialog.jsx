@@ -43,7 +43,7 @@ function ModelDownloadDialog({ modelKey, onConfirm, onCancel }) {
             <div className="ex-stat">{info.subtitle}</div>
           </div>
           <button className="ex-close" onClick={onCancel} aria-label="Close">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
           </button>
         </div>
 

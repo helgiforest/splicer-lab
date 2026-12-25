@@ -35,7 +35,7 @@ const GridCell = memo(function GridCell({
   return (
     <div
       style={{ position: "absolute", left, top, width: size, height: size }}
-      className={`cell ${isSel ? "selected" : ""} ${selectActive ? "selectmode" : ""}`}
+      className={`cell ${photo.rating > 0 ? "has-rating" : ""} ${isSel ? "selected" : ""} ${selectActive ? "selectmode" : ""}`}
       onMouseEnter={() => warmFull(false)}
       onPointerDown={() => warmFull(true)}
       onClick={(e) => onClick(photo, idx, e)}
@@ -56,6 +56,34 @@ const GridCell = memo(function GridCell({
 });
 
 /* Fanned mini-print cover stack for sidebar folders (Option 3) */
+function diskPathForFolder(label, items) {
+  if (!label || label === "__imported__") return null;
+  const p = items.find((x) => x.path && (x.folder === label || x.folder?.startsWith(label + "/")));
+  if (!p) return null;
+  const extra = p.folder === label ? 0 : p.folder.slice(label.length + 1).split("/").length;
+  let cur = p.path.replace(/[\\/]+$/, "");
+  for (let i = 0; i <= extra; i++) {
+    const sep = Math.max(cur.lastIndexOf("/"), cur.lastIndexOf("\\"));
+    if (sep <= 0) return null;
+    cur = cur.slice(0, sep);
+  }
+  return cur;
+}
+
+function pickFolderPreviews(list) {
+  const n = list.length;
+  if (n === 0) return [];
+  if (n === 1) return [list[0]];
+  if (n === 2) return [list[1], list[0]];
+  if (n === 3) return [list[1], list[2]];
+  const lo = n >= 8 ? 2 : 1;
+  const hi = n >= 8 ? n - 2 : n - 1;
+  const i1 = lo + Math.floor((hi - lo) * 0.28);
+  let i2 = lo + Math.floor((hi - lo) * 0.68);
+  if (i2 === i1) i2 = Math.min(hi, i1 + 1);
+  return [list[i1], list[i2]];
+}
+
 function FolderStack({ previews }) {
   if (!previews || !previews.length) return I.folder;
   const front = previews[0].previewUrl || thumbURL(previews[0]);
@@ -108,7 +136,6 @@ export default function App() {
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_MIN_W);         // persisted the same way — see the settings load/save effects below
   const [metaWidth, setMetaWidth] = useState(268);
   const [ctxMenu, setCtxMenu] = useState(null);    // {x, y, ids}
-  const [folderHover, setFolderHover] = useState(null);
   const [collapsedFolders, setCollapsedFolders] = useState(() => {
     try { return new Set(JSON.parse(localStorage.getItem("splicer.folders.collapsed") || "[]")); }
     catch { return new Set(); }
@@ -121,19 +148,6 @@ export default function App() {
       try { localStorage.setItem("splicer.folders.collapsed", JSON.stringify([...next])); } catch {}
       return next;
     });
-  }, []);
-  const folderHoverTimer = useRef(null);
-  const showFolderHover = useCallback((node, el) => {
-    clearTimeout(folderHoverTimer.current);
-    folderHoverTimer.current = setTimeout(() => {
-      const r = el.getBoundingClientRect();
-      const top = clamp(r.top - 12, 52, window.innerHeight - 190);
-      setFolderHover({ node, left: r.right + 10, top });
-    }, 320);
-  }, []);
-  const hideFolderHover = useCallback(() => {
-    clearTimeout(folderHoverTimer.current);
-    setFolderHover(null);
   }, []);
   const [minRating, setMinRating] = useState(0);   // sidebar rating filter
   const [busyExport, setBusyExport] = useState(null);
@@ -531,16 +545,7 @@ export default function App() {
     }
     return sorted.map((label) => {
       const list = buckets.get(label) || [];
-      // Pick up to 4 evenly spaced photos across the folder for the cover + hover contact sheet
-      const previews = [];
-      if (list.length <= 4) {
-        for (const p of list) previews.push(p);
-      } else {
-        for (let i = 0; i < 4; i++) {
-          const idx = Math.floor((i * (list.length - 1)) / 3);
-          previews.push(list[idx]);
-        }
-      }
+      const previews = pickFolderPreviews(list);
       return {
         label,
         depth: label.split("/").length - 1,
@@ -557,12 +562,7 @@ export default function App() {
   const looseNode = useMemo(() => {
     const list = photos.filter((p) => !p.folder);
     if (!list.length) return null;
-    const previews = [];
-    if (list.length <= 4) {
-      for (const p of list) previews.push(p);
-    } else {
-      for (let i = 0; i < 4; i++) previews.push(list[Math.floor((i * (list.length - 1)) / 3)]);
-    }
+    const previews = pickFolderPreviews(list);
     return {
       label: "__imported__",
       depth: 0,
@@ -1333,7 +1333,7 @@ export default function App() {
             {minRating > 0 && (
               <Tip text="Clear filter">
                 <button className="clear" onClick={() => setMinRating(0)} aria-label="Clear filter">
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
                 </button>
               </Tip>
             )}
@@ -1344,12 +1344,9 @@ export default function App() {
               key="__imported__"
               className={`side-item side-folder ${activeFolder === "__imported__" ? "active" : ""}`}
               style={{ paddingLeft: 6 }}
-              onClick={() => { hideFolderHover(); setActiveFolder("__imported__"); }}
-              onMouseEnter={(e) => showFolderHover(looseNode, e.currentTarget)}
-              onMouseLeave={hideFolderHover}
+              onClick={() => setActiveFolder("__imported__")}
               onContextMenu={(e) => {
                 e.preventDefault();
-                hideFolderHover();
                 setCtxMenu({ x: e.clientX, y: e.clientY, type: "folder", label: "__imported__", name: "Imported" });
               }}
             >
@@ -1376,12 +1373,9 @@ export default function App() {
                 key={f}
                 className={`side-item side-folder ${activeFolder === f ? "active" : ""}`}
                 style={{ paddingLeft: 6 + depth * 12 }}
-                onClick={() => { hideFolderHover(); setActiveFolder(f); }}
-                onMouseEnter={(e) => showFolderHover(node, e.currentTarget)}
-                onMouseLeave={hideFolderHover}
+                onClick={() => setActiveFolder(f)}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  hideFolderHover();
                   setCtxMenu({ x: e.clientX, y: e.clientY, type: "folder", label: f, name });
                 }}
               >
@@ -1390,7 +1384,7 @@ export default function App() {
                     className={`side-chev ${isCollapsed ? "closed" : ""}`}
                     role="button"
                     aria-label={isCollapsed ? `Expand ${name}` : `Collapse ${name}`}
-                    onClick={(e) => { e.stopPropagation(); hideFolderHover(); toggleFolderCollapse(f); }}
+                    onClick={(e) => { e.stopPropagation(); toggleFolderCollapse(f); }}
                   >
                     <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
                   </span>
@@ -1404,22 +1398,24 @@ export default function App() {
             );
           })}
           </div>
-          <div className="sidebar-foot">
-            {!NATIVE && (
-              <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPickFiles} />
-            )}
-            <button
-              type="button"
-              className={`import-drop ${dragOver ? "drag" : ""}`}
-              onClick={importPhotosOrFolder}
-            >
-              <span className="import-drop-ico">{I.import}</span>
-              <span className="import-drop-txt">
-                <strong>Import</strong>
-                <span>Drop photos or folders</span>
-              </span>
-            </button>
-          </div>
+          {!NATIVE && (
+            <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPickFiles} />
+          )}
+          {photos.length > 0 && (
+            <div className="sidebar-foot">
+              <button
+                type="button"
+                className={`import-drop ${dragOver ? "drag" : ""}`}
+                onClick={importPhotosOrFolder}
+              >
+                <span className="import-drop-ico">{I.import}</span>
+                <span className="import-drop-txt">
+                  <strong>Import</strong>
+                  <span>Drop photos or folders</span>
+                </span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div
@@ -1444,16 +1440,20 @@ export default function App() {
         <div className="main">
           {photos.length === 0 ? (
             <div className="empty">
-              <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="var(--faint)" strokeWidth="1.4"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15l-5-5-9 9"/></svg>
-              <h2>{libLoaded ? "Your library is empty" : "Loading library…"}</h2>
-              {libLoaded && (
-                <>
-                  <p>Drop photos or folders anywhere in this window, or use the import button. Originals on disk are never modified — every edit can be reverted.</p>
-                  <div className="row">
-                    <button className="btn primary" onClick={importPhotosOrFolder}>{I.import} Import photos or a folder</button>
-                  </div>
-                </>
-              )}
+              <div className="empty-card">
+                <div className="empty-ico" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 15l-5-5-9 9"/></svg>
+                </div>
+                <h2>{libLoaded ? "Your library is empty" : "Loading library…"}</h2>
+                {libLoaded && (
+                  <>
+                    <p>Drop photos or folders anywhere in this window, or use the import button. Originals on disk are never modified — every edit can be reverted.</p>
+                    <div className="row">
+                      <button className="btn primary" onClick={importPhotosOrFolder}>{I.import} Import photos or a folder</button>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           ) : visible.length === 0 ? (
             <div className="empty-filter">
@@ -1476,8 +1476,10 @@ export default function App() {
           ) : (
             <div className="gridwrap" ref={gridRef} onScroll={onGridScroll} style={{ padding: 0 }}>
               <div className="gal-head" ref={galHeadRef}>
-                <h1 className="gal-title">{galTitle}</h1>
-                <div className="gal-sub">{galSub}</div>
+                <div className="gal-head-text">
+                  <h1 className="gal-title">{galTitle}</h1>
+                  <div className="gal-sub">{galSub}</div>
+                </div>
               </div>
               <div style={{ position: "relative", height: totalH }}>
                 {visible.slice(winStart, winEnd).map((p, i) => {
@@ -1520,7 +1522,7 @@ export default function App() {
                 className="sel-dock-btn"
                 onClick={resetSelected}
               >
-                Reset
+                Reset Edits
               </button>
               <button
                 type="button"
@@ -1548,7 +1550,7 @@ export default function App() {
         <Editor
           photo={editingPhoto}
           siblings={editorSiblings}
-          suppressKeys={!!exportItems || !!pendingModelDl}
+          suppressKeys={!!exportItems || !!pendingModelDl || !!ctxMenu}
           busyExport={busyExport}
           appUpdate={appUpdate}
           onClose={() => setEditingId(null)}
@@ -1603,20 +1605,36 @@ export default function App() {
         />
       )}
 
-      {ctxMenu && ctxMenu.type === "folder" && (
-        <CtxMenu x={ctxMenu.x} y={ctxMenu.y}>
-          <div className="cm-title">{ctxMenu.name}</div>
-          <div
-            className="cm-item"
-            onClick={() => { const f = ctxMenu.label; setCtxMenu(null); removeFolder(f); }}
-          >
-            <div className="cm-main">
-              <span className="cm-name" style={{ color: "var(--danger)" }}>Remove folder from library</span>
-              <span className="cm-sub">files stay on disk</span>
+      {ctxMenu && ctxMenu.type === "folder" && (() => {
+        const folderDiskPath = NATIVE ? diskPathForFolder(ctxMenu.label, photosRef.current) : null;
+        return (
+          <CtxMenu x={ctxMenu.x} y={ctxMenu.y}>
+            <div className="cm-title">{ctxMenu.name}</div>
+            {folderDiskPath && (
+              <>
+                <div
+                  className="cm-item"
+                  onClick={() => { setCtxMenu(null); window.meridian.showInFolder?.(folderDiskPath); }}
+                >
+                  <div className="cm-main">
+                    <span className="cm-name">{IS_MAC ? "Reveal in Finder" : "Show in folder"}</span>
+                  </div>
+                </div>
+                <div className="cm-sep" />
+              </>
+            )}
+            <div
+              className="cm-item"
+              onClick={() => { const f = ctxMenu.label; setCtxMenu(null); removeFolder(f); }}
+            >
+              <div className="cm-main">
+                <span className="cm-name" style={{ color: "var(--danger)" }}>Remove folder from library</span>
+                <span className="cm-sub">files stay on disk</span>
+              </div>
             </div>
-          </div>
-        </CtxMenu>
-      )}
+          </CtxMenu>
+        );
+      })()}
 
       {ctxMenu && ctxMenu.type === "export" && (
         <CtxMenu x={ctxMenu.x} y={ctxMenu.y}>
@@ -1670,29 +1688,30 @@ export default function App() {
               </div>
             ) : null;
           })()}
-          <div className="cm-sep" />
-          <div className="cm-title">Export {ctxMenu.ids.length > 1 ? `${ctxMenu.ids.length} photos` : "photo"}</div>
-          {presets.map((pr) => (
-            <Tip key={pr.id} text={`Export → ${baseName(pr.dir)}`}>
-              <div className="cm-item" onClick={() => runPreset(pr, ctxMenu.ids)}>
-                <div className="cm-main cm-inline">
-                  <span className="cm-name">{pr.name}</span>
-                  <span className="cm-sub">{fmtPresetSub(pr)}</span>
-                </div>
-                <Tip text="Delete preset">
-                  <button
-                    className="cm-del"
-                    onClick={(e) => { e.stopPropagation(); deletePreset(pr.id); }}
-                    aria-label="Delete preset"
-                  >
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-                  </button>
+          {presets.length > 0 && (
+            <>
+              <div className="cm-sep" />
+              <div className="cm-title">Export {ctxMenu.ids.length > 1 ? `${ctxMenu.ids.length} photos` : "photo"}</div>
+              {presets.map((pr) => (
+                <Tip key={pr.id} text={`Export → ${baseName(pr.dir)}`}>
+                  <div className="cm-item" onClick={() => runPreset(pr, ctxMenu.ids)}>
+                    <div className="cm-main cm-inline">
+                      <span className="cm-name">{pr.name}</span>
+                      <span className="cm-sub">{fmtPresetSub(pr)}</span>
+                    </div>
+                    <Tip text="Delete preset">
+                      <button
+                        className="cm-del"
+                        onClick={(e) => { e.stopPropagation(); deletePreset(pr.id); }}
+                        aria-label="Delete preset"
+                      >
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                      </button>
+                    </Tip>
+                  </div>
                 </Tip>
-              </div>
-            </Tip>
-          ))}
-          {presets.length === 0 && (
-            <div className="cm-empty">No presets yet — create one in the export dialog</div>
+              ))}
+            </>
           )}
           <div className="cm-sep" />
           <div
@@ -1720,27 +1739,8 @@ export default function App() {
         </CtxMenu>
       )}
 
-      {folderHover && !editingPhoto && !ctxMenu && (
-        <div
-          className="folder-pop"
-          style={{ left: folderHover.left, top: folderHover.top }}
-        >
-          <div className="fp-head">
-            <span className="fp-name">{folderHover.node.name}</span>
-            <span className="fp-count">{folderHover.node.count}</span>
-          </div>
-          <div className={`fp-grid n${Math.min(4, folderHover.node.previews.length)}`}>
-            {folderHover.node.previews.map((p) => (
-              <div className="fp-cell" key={p.id}>
-                <img src={p.previewUrl || thumbURL(p)} alt="" decoding="async" />
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {toastMsg && (
-        <div className="toast">
+        <div className={`toast ${(exportItems || pendingModelDl) ? "over-modal" : editingPhoto ? "in-editor" : selected.size > 0 ? "above-dock" : ""}`}>
           {toastMsg.text}
           {toastMsg.action && (
             <button

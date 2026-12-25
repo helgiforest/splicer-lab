@@ -151,7 +151,7 @@ export default function SelectiveColor({ hsl, onChange, onStart, hueBins }) {
             className="adj"
             onPointerDown={onStart}
             onChange={(e) => setVal(row.key, parseFloat(e.target.value))}
-            onDoubleClick={() => setVal(row.key, 0)}
+            onDoubleClick={() => { if (row.val !== 0) { onStart && onStart(); setVal(row.key, 0); } }}
           />
         </div>
       ))}
