@@ -72,6 +72,21 @@ function Tip({ text, children, side }) {
     // no room below (the filmstrip at the window's bottom edge): above it
     const top = pos.y + r.height > window.innerHeight - margin ? pos.topEdge - 8 - r.height : pos.y;
     setBox({ left, top: clampY(top) });
+  }, [pos, text]);
+
+  const childDisabled = !Array.isArray(children) && children?.props?.disabled;
+  useEffect(() => {
+    if (!text || childDisabled) {
+      cancel();
+      setPos(null);
+      setBox(null);
+    }
+  }, [text, childDisabled]);
+  useEffect(() => {
+    if (!pos) return undefined;
+    const hide = () => { cancel(); setPos(null); setBox(null); };
+    window.addEventListener("blur", hide);
+    return () => window.removeEventListener("blur", hide);
   }, [pos]);
 
   if (!text) return children;
@@ -212,6 +227,7 @@ const Thumb = memo(function Thumb({ src, alt }) {
       draggable={false}
       className={loaded ? "thumb-img loaded" : "thumb-img"}
       onLoad={() => setLoaded(true)}
+      onError={() => setLoaded(true)}
     />
   );
 });

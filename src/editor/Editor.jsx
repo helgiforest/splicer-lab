@@ -142,6 +142,18 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   historyRef.current = historyState;
   const pendingHistRef = useRef(null);
   const histCommitTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const activePhotoIdRef = useRef(photo.id);
+  activePhotoIdRef.current = photo.id;
+  const photoSessionRef = useRef(0);
+  const commitSeqRef = useRef(0);
+  const pointerHeldRef = useRef(false);
+  const draftRef = useRef(null);
+  const maskDraftRef = useRef(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [hoverHistEntry, setHoverHistEntry] = useState(null);
   const [histCtx, setHistCtx] = useState(null);
   // Undo/Redo stack for non-History editor actions (stars & Clear steps above)
@@ -156,6 +168,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   // undo/redo history or `currentEdits()` — only a finished, committed
   // stroke in `stamp` itself is either of those things.
   const [draft, setDraft] = useState(null);
+  draftRef.current = draft;
+  maskDraftRef.current = maskDraft;
   // Before/After: hold to preview the photo with adjust/stamp reverted to
   // their untouched state, crop/rotation left exactly as-is (comparing
   // color+retouch work, not re-flowing the whole framing). State, not a
@@ -311,13 +325,34 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     if (!pendingHistRef.current) return;
     clearTimeout(histCommitTimerRef.current);
     histCommitTimerRef.current = setTimeout(() => {
-      if (drag.current || draft || maskDraft) {
+      if (drag.current || draftRef.current || maskDraftRef.current || pointerHeldRef.current) {
         scheduleHistoryCommit(180);
         return;
       }
       commitPendingHistory();
     }, delay);
-  }, [commitPendingHistory, draft, maskDraft]);
+  }, [commitPendingHistory]);
+
+  useEffect(() => {
+    const onDown = () => { pointerHeldRef.current = true; };
+    const onRelease = () => {
+      pointerHeldRef.current = false;
+      if (pendingHistRef.current && !drag.current && !draftRef.current && !maskDraftRef.current) {
+        scheduleHistoryCommit(0);
+      }
+    };
+    const onBlur = () => { pointerHeldRef.current = false; };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointerup", onRelease, true);
+    window.addEventListener("pointercancel", onRelease, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointerup", onRelease, true);
+      window.removeEventListener("pointercancel", onRelease, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [scheduleHistoryCommit]);
 
   const snapshot = useCallback((hint = null) => {
     const cleanHint = typeof hint === "string" ? hint : null;
@@ -883,6 +918,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   useLayoutEffect(() => {
     if (prevLayoutPhotoIdRef.current === photo.id) return;
     prevLayoutPhotoIdRef.current = photo.id;
+    photoSessionRef.current++;
+    commitSeqRef.current++;
     cancelFlip();
     clearTimeout(autoCommitTimer.current);
     clearTimeout(floatHistTimerRef.current);
@@ -899,7 +936,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     }
     if (panRafRef.current) { cancelAnimationFrame(panRafRef.current); panRafRef.current = 0; }
     if (wheelRafRef.current) { cancelAnimationFrame(wheelRafRef.current); wheelRafRef.current = 0; }
+    if (dragCleanupRef.current) dragCleanupRef.current();
     drag.current = null;
+    setPanDragging(false);
     rebakeArmed.current = false;
     const st = stageRefSize.current;
     if (st.w > 0 && st.h > 0) {
@@ -926,11 +965,16 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stage.w, stage.h, safeInsets.left, safeInsets.right, safeInsets.bottom]);
 
+  const onMoveRef = useRef(null);
+  const onUpRef = useRef(null);
+  const dragCleanupRef = useRef(null);
+
   const startDrag = (mode) => (e) => {
     if (e.button !== undefined && e.button !== 0) return; // left button only
     e.preventDefault(); e.stopPropagation();
     if (!rect || !view) return;
     cancelFlip();
+    if (dragCleanupRef.current) dragCleanupRef.current();
     drag.current = {
       mode,
       sx: e.clientX, sy: e.clientY,
@@ -940,8 +984,18 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     else setPanDragging(true);
     clearTimeout(refitTimer.current);
     setGesturing(true);
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp, { once: true });
+    const move = (ev) => onMoveRef.current?.(ev);
+    const up = (ev) => { cleanup(); onUpRef.current?.(ev); };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      dragCleanupRef.current = null;
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up, { once: true });
+    window.addEventListener("pointercancel", up, { once: true });
   };
 
   /* Crop mode's hand tool: while Space is held, dragging .cropframe or a
@@ -1096,7 +1150,6 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   }, [aspectValue, clampCenter, coverageOK]);
 
   const onUp = useCallback(() => {
-    window.removeEventListener("pointermove", onMove);
     const wasResize = drag.current && drag.current.mode !== "image" && drag.current.mode !== "pan";
     drag.current = null;
     setPanDragging(false);
@@ -1110,17 +1163,19 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     } else if (pendingHistRef.current) {
       scheduleHistoryCommit(0);
     }
-  }, [onMove, refit, scheduleHistoryCommit]);
+  }, [refit, scheduleHistoryCommit]);
+
+  onMoveRef.current = onMove;
+  onUpRef.current = onUp;
 
   useEffect(() => () => {
-    window.removeEventListener("pointermove", onMove);
-    window.removeEventListener("pointerup", onUp);
+    if (dragCleanupRef.current) dragCleanupRef.current();
     if (panRafRef.current) cancelAnimationFrame(panRafRef.current);
     clearTimeout(refitTimer.current);
     clearTimeout(gestTimer.current);
     clearTimeout(tileTimer.current);
     clearTimeout(histCommitTimerRef.current);
-  }, [onMove, onUp]);
+  }, []);
 
   /* --- exact largest rect of a given aspect ratio `v = w/h` that fits
          strictly inside the rotated image, centered on the image itself --- */
@@ -1289,28 +1344,35 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       const sh = clamp(Math.ceil(maxY + padY) - sy, 4, ih - sy);
       const dw = Math.min(4096, Math.round(sw * view.k * (window.devicePixelRatio || 1)));
       if (dw <= 8) return;
-      const data = await window.meridian.renderTile(photo.path, { sx, sy, sw, sh, dw });
-      if (!data || token !== tileToken.current) return;
-      const url = URL.createObjectURL(new Blob([data], { type: "image/jpeg" }));
-      // Pre-decode before swapping: setTile() below flips .tileimg's CSS
-      // position/size to the new tile's bounds immediately, but GLImage's
-      // own texture upload only starts once its `src` prop changes and
-      // loadImage() resolves — a visible frame or two of the OLD texture
-      // stretched into the NEW bounds otherwise (the "stutter" on rapid
-      // zoom). loadImage() is cache-backed, so warming it here means
-      // GLImage's own call resolves instantly once `tile` actually flips.
-      await loadImage(url);
-      if (token !== tileToken.current) { imgCache.delete(url); URL.revokeObjectURL(url); return; }
-      if (tileUrl.current) { imgCache.delete(tileUrl.current); URL.revokeObjectURL(tileUrl.current); }
-      tileUrl.current = url;
-      setTile({ url, sx, sy, sw, sh });
+      let url = null;
+      try {
+        const data = await window.meridian.renderTile(photo.path, { sx, sy, sw, sh, dw });
+        if (!data || token !== tileToken.current) return;
+        url = URL.createObjectURL(new Blob([data], { type: "image/jpeg" }));
+        // Pre-decode before swapping: setTile() below flips .tileimg's CSS
+        // position/size to the new tile's bounds immediately, but GLImage's
+        // own texture upload only starts once its `src` prop changes and
+        // loadImage() resolves — a visible frame or two of the OLD texture
+        // stretched into the NEW bounds otherwise (the "stutter" on rapid
+        // zoom). loadImage() is cache-backed, so warming it here means
+        // GLImage's own call resolves instantly once `tile` actually flips.
+        await loadImage(url);
+        if (token !== tileToken.current) { imgCache.delete(url); URL.revokeObjectURL(url); return; }
+        if (tileUrl.current) { imgCache.delete(tileUrl.current); URL.revokeObjectURL(tileUrl.current); }
+        tileUrl.current = url;
+        url = null;
+        setTile({ url: tileUrl.current, sx, sy, sw, sh });
+      } catch {
+        if (url) { imgCache.delete(url); URL.revokeObjectURL(url); }
+      }
     }, 160);
     return () => clearTimeout(tileTimer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, rect, gesturing, stage, iw, ih, photo.path]);
 
   useEffect(() => () => {
-    if (tileUrl.current) { imgCache.delete(tileUrl.current); URL.revokeObjectURL(tileUrl.current); }
+    tileToken.current++;
+    if (tileUrl.current) { imgCache.delete(tileUrl.current); URL.revokeObjectURL(tileUrl.current); tileUrl.current = null; }
   }, []);
 
   const hasEdits = useMemo(() => {
@@ -1325,6 +1387,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
   }, [rect, view, iw, ih, adjust, stamp, redeye, masks, photo.edits]);
 
   const reset = () => {
+    const targetId = photo.id;
+    commitSeqRef.current++;
     snapshot("Reset All");
     cancelFlip();
     setHoverHistEntry(null);
@@ -1346,11 +1410,13 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     zoomBase.current = k;
     setRect(r);
     setView({ icx: cx, icy: cy, k, theta: 0 });
-    onApply(null, null, photo.id); // reverting is applied immediately
+    onApply(null, null, targetId); // reverting is applied immediately
     cachePreviewToDisk(photo.path, null);
     toast("Restored to original", {
       label: "Undo",
-      fn: () => undo(),
+      fn: () => {
+        if (mountedRef.current && activePhotoIdRef.current === targetId) undo();
+      },
     });
   };
 
@@ -1420,10 +1486,13 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     if (!autoCommitMounted.current) { autoCommitMounted.current = true; autoCommitPhotoRef.current = photo.id; return undefined; }
     if (autoCommitPhotoRef.current !== photo.id) { autoCommitPhotoRef.current = photo.id; return undefined; }
     const targetPhoto = photo;
+    const session = photoSessionRef.current;
+    const seq = ++commitSeqRef.current;
     clearTimeout(autoCommitTimer.current);
     autoCommitTimer.current = setTimeout(() => {
+      if (!mountedRef.current || photoSessionRef.current !== session || commitSeqRef.current !== seq) return;
       const targetSrc = editSrcURL(targetPhoto);
-      if (fillsInProgress() > 0 || glCaptureRef.current?.isPending(targetSrc) || maskDraft) {
+      if (fillsInProgress() > 0 || glCaptureRef.current?.isPending(targetSrc) || maskDraftRef.current) {
         rebakeArmed.current = true;
         return;
       }
@@ -1433,7 +1502,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         onApply(null, null, targetPhoto.id);
         return;
       }
-      const fastPv = glCaptureRef.current?.capturePreview(targetSrc, targetPhoto.w, targetPhoto.h, e, 560) || null;
+      const fastPv = (!compareBefore && !hoverHistEntry)
+        ? (glCaptureRef.current?.capturePreview(targetSrc, targetPhoto.w, targetPhoto.h, e, 560) || null)
+        : null;
       if (fastPv) {
         cachePreviewToDisk(targetPhoto.path, fastPv);
         onApply(e, fastPv, targetPhoto.id);
@@ -1441,23 +1512,27 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       }
       const bg = {};
       bakePreview(targetSrc, targetPhoto.w, targetPhoto.h, e, 560, bg).then((preview) => {
+        if (!mountedRef.current || photoSessionRef.current !== session || commitSeqRef.current !== seq) return;
         cachePreviewToDisk(targetPhoto.path, preview);
         onApply(e, preview, targetPhoto.id);
         if (bg.deferred) rebakeArmed.current = true;
-      });
+      }).catch(() => {});
     }, 500);
     return () => clearTimeout(autoCommitTimer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [photo.id, adjust, stamp, redeye, masks, maskDraft, historyState.cursor, rebakeTick]);
+  }, [photo.id, adjust, stamp, redeye, masks, maskDraft, historyState, rebakeTick]);
 
   /* Done / Enter: apply the crop, hide the crop UI, show the clean result */
   const apply = async () => {
     const h = commitPendingHistory();
     onHistoryChange?.(photo.id, compactHistory(h));
     const targetId = photo.id;
+    const session = photoSessionRef.current;
+    const seq = ++commitSeqRef.current;
     const bg = {};
     const [e, preview] = await buildEdits(bg);
-    onApply(e, preview, targetId);
+    if (!mountedRef.current || photoSessionRef.current !== session) return;
+    if (commitSeqRef.current === seq) onApply(e, preview, targetId);
     if (bg.deferred) rebakeArmed.current = true;
     // Only re-fit after committing a CROP: the frame itself just changed, so
     // normalizing the view to the new crop is expected. Applying from stamp
@@ -1659,13 +1734,13 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         if (next) switchTo(next.id);
         return;
       }
-      if ((ev.code === "BracketLeft" || ev.code === "BracketRight") && mode === "stamp") {
+      if ((ev.code === "BracketLeft" || ev.code === "BracketRight") && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "stamp") {
         ev.preventDefault();
         const min = Math.max(2, Math.round(Math.min(iw, ih) * 0.0012));
         const max = Math.round(Math.min(iw, ih) * 0.15);
         setBrushRadius((r) => Math.round(Math.min(max, Math.max(min, r * (ev.code === "BracketRight" ? 1.15 : 1 / 1.15)))));
       }
-      else if ((ev.code === "BracketLeft" || ev.code === "BracketRight") && mode === "mask" && maskTool === "brush") {
+      else if ((ev.code === "BracketLeft" || ev.code === "BracketRight") && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "mask" && maskTool === "brush") {
         ev.preventDefault();
         const grow = ev.code === "BracketRight";
         if (ev.shiftKey) {
@@ -1685,7 +1760,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
           });
         }
       }
-      else if ((ev.code === "Equal" || ev.code === "Minus") && mode === "mask" && maskTool === "brush") {
+      else if ((ev.code === "Equal" || ev.code === "Minus") && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "mask" && maskTool === "brush") {
         ev.preventDefault();
         const grow = ev.code === "Equal";
         setMaskBrush((b) => {
@@ -1696,14 +1771,14 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
           return { ...b, size: nextPct / 100 };
         });
       }
-      else if ((ev.code === "Equal" || ev.code === "Minus") && mode === "stamp") {
+      else if ((ev.code === "Equal" || ev.code === "Minus") && !ev.ctrlKey && !ev.metaKey && !ev.altKey && mode === "stamp") {
         ev.preventDefault();
         const min = Math.max(2, Math.round(Math.min(iw, ih) * 0.0012));
         const max = Math.round(Math.min(iw, ih) * 0.15);
         const grow = ev.code === "Equal";
         setBrushRadius((r) => Math.round(Math.min(max, Math.max(min, r * (grow ? 1.15 : 1 / 1.15)))));
       }
-      else if (ev.code === "BracketLeft" || ev.code === "BracketRight") {
+      else if ((ev.code === "BracketLeft" || ev.code === "BracketRight") && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         // available in view mode too, not just crop — rotate90 only touches
         // rect/view (the same state view mode already renders from), so it
         // works identically without needing to open the crop UI first; stamp
@@ -1807,7 +1882,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
         setRedEye((prev) => prev.filter((_, i) => i !== selectedEye));
         setSelectedEye(null);
       }
-      else if (/^Digit[0-5]$/.test(ev.code)) {
+      else if (/^Digit[0-5]$/.test(ev.code) && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey) {
         const n = parseInt(ev.code.slice(5), 10);
         rateWithUndo(n);
         toast(n ? `Rated ${"★".repeat(n)}` : "Rating cleared");
@@ -1885,7 +1960,7 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
     };
   }, [histCrop, iw, ih]);
   const origDiag = Math.hypot(iw, ih);
-  const rot90Steps = Math.round(theta / 90);
+  const rot90Steps = Math.trunc(theta / 90 + (theta >= 0 ? 0.499 : -0.499));
   const fineTheta = Math.round((theta - rot90Steps * 90) * 10) / 10;
   const outW = rect && view ? Math.round(Math.min(iw, rect.w / view.k)) : 0;
   const outH = rect && view ? Math.round(Math.min(ih, rect.h / view.k)) : 0;
@@ -1894,9 +1969,11 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
      applied through the same applyRotation as the Straighten slider ---- */
   const autoStraighten = async () => {
     if (straightening) return;
+    const session = photoSessionRef.current;
     setStraightening(true);
     try {
       const angle = await autoStraightenPhoto(proxyURL(photo), rot90Steps, exif?.focal35);
+      if (!mountedRef.current || photoSessionRef.current !== session) return;
       if (angle == null) { toast("Nothing to level by — no clear verticals or horizon"); return; }
       const fine = Math.round(angle * 100) / 100;
       if (Math.abs(fine - (theta - rot90Steps * 90)) < 0.05) {
@@ -1906,9 +1983,9 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
       snapshot("Auto Straighten");
       applyRotation(rot90Steps * 90 + fine);
     } catch {
-      toast("Couldn't analyze the photo");
+      if (mountedRef.current && photoSessionRef.current === session) toast("Couldn't analyze the photo");
     } finally {
-      setStraightening(false);
+      if (mountedRef.current && photoSessionRef.current === session) setStraightening(false);
     }
   };
 
@@ -2239,8 +2316,8 @@ function Editor({ photo, siblings, onClose, onApply, onSwitch, onHistoryChange, 
             <span className={`val ${Math.abs(fineTheta) < 0.05 ? "zero" : ""}`}>{fineTheta > 0 ? "+" : ""}{fineTheta.toFixed(1)}°</span>
           </div>
           <RangeTrack
-            min={-45} max={45} step={0.1} origin={0}
-            value={fineTheta}
+            min={-44.9} max={44.9} step={0.1} origin={0}
+            value={clamp(fineTheta, -44.9, 44.9)}
             onPointerDown={snapshot}
             onChange={(e) => applyRotation(rot90Steps * 90 + parseFloat(e.target.value))}
             onDoubleClick={() => { snapshot(); applyRotation(rot90Steps * 90); }}

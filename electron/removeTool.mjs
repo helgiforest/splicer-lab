@@ -675,12 +675,13 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
     sigma = Math.min(TT_SIGMA_MAX, found);
   }
   const step = Math.max(1, Math.round(sigma * 0.75)), R = TT_GRID * step;
+  const sT = Math.min(14, sigma * 3.0);
+  const stepT = Math.max(1, Math.round(sT * 0.75));
   const L = I.map((p) => gaussBlur(p, bw, bh, sigma));
   // sources: real pixels whose whole sparse patch is real and inside the box
   const dOut = chamfer(bw, bh, (i) => hole[i] >= 0);
   const srcs = [];
-  const sT0 = Math.ceil(Math.min(8, sigma * 2.5) * 0.75) + 1; // the coarse band's patch reach (below)
-  const rim = Math.max(R, sT0) + 1;
+  const rim = Math.max(R, stepT) + 1;
   for (let y = rim; y < bh - rim; y++) for (let x = rim; x < bw - rim; x++) if (!outside[y * bw + x] && dOut[y * bw + x] > R + 1) srcs.push(y * bw + x);
   if (srcs.length < 256) return null;
   const L0 = L[0], L1 = L[1], L2 = L[2];
@@ -861,9 +862,7 @@ function textureFill(buf, width, height, channels, holeKeys, base, key, sigma, b
   // would drag the copied edge a few px off the network's — there only the
   // fine band below σ is copied (F = L + (photo − L)), the edge stays the
   // network's. Edge = gradient of Lt well above the photo's own texture.
-  const sT = Math.min(14, sigma * 3.0);
   const Lt = I.map((pl) => gaussBlur(pl, bw, bh, sT));
-  const stepT = Math.max(1, Math.round(sT * 0.75));
   const liteT = [];
   for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) liteT.push(j * stepT * bw + i * stepT);
   const distT = (p, q) => {
@@ -1295,7 +1294,7 @@ export function hashRegion(buf, width, channels, x0, y0, x1, y1) {
    Web Worker that runs `inpaint`, and putFillResult stores what it
    returns. Export, thumbnails and the histogram stay synchronous. */
 // waiting: crops of this composite's strokes still being filled
-const fill = { async: false, waiting: [], pending: new Map(), inflight: new Map() };
+const fill = { async: false, waiting: [], pending: new Map(), inflight: new Map(), failed: new Set() };
 export function setAsyncFill(on) { fill.async = !!on; if (on) fill.waiting = []; }
 /* after a background-mode composite: did it leave any Remove stroke out? */
 export function fillDeferred() { return fill.waiting.length > 0; }
@@ -1309,7 +1308,12 @@ export function takeFillJobs() {
 export function putFillResult(key, pm) {
   const job = fill.inflight.get(key);
   fill.inflight.delete(key);
-  if (job && pm && pm.length === job.w * job.h * 3) makeEntry(key, job.w, job.h, Uint8ClampedArray.from(pm), job.hole);
+  if (job && pm && pm.length === job.w * job.h * 3) {
+    fill.failed.delete(key);
+    makeEntry(key, job.w, job.h, Uint8ClampedArray.from(pm), job.hole);
+  } else {
+    fill.failed.add(key);
+  }
 }
 
 function seedOf(key) {
@@ -1458,7 +1462,15 @@ export function removeFill(buf, width, height, channels, holeKeys, strokeKey, ba
   const w = Math.max(1, Math.round(fw * s)), h = Math.max(1, Math.round(fh * s));
 
   let entry = cache.get(key);
+  if (entry && fill.async) {
+    const overlaps = fill.waiting.some((r) => cx0 <= r[2] && r[0] <= cx1 && cy0 <= r[3] && r[1] <= cy1);
+    if (overlaps) {
+      fill.waiting.push([cx0, cy0, cx1, cy1]);
+      return null;
+    }
+  }
   if (!entry && fill.async) {
+    if (fill.failed.has(key)) return null;
     // background mode (on-screen composite): never run PatchMatch here —
     // queue it for the worker and leave this stroke unfilled until it
     // lands. A stroke whose crop overlaps one that's still waiting waits

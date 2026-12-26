@@ -164,8 +164,11 @@ async function bakePreview(srcUrl, origW, origH, edits, maxDim = 560, bg = null)
       const id = ctx.getImageData(0, 0, outW, outH);
       if (!isEmptyStamp(stampData)) {
         if (bg) setAsyncFill(true);
-        applyStampToRGBBuffer(id.data, outW, outH, 4, mapStampStrokes(stampData, origW, origH, e, s, outW, outH));
-        if (bg) { setAsyncFill(false); bg.deferred = fillDeferred(); if (onDrainFillJobs) onDrainFillJobs(); }
+        try {
+          applyStampToRGBBuffer(id.data, outW, outH, 4, mapStampStrokes(stampData, origW, origH, e, s, outW, outH));
+        } finally {
+          if (bg) { setAsyncFill(false); bg.deferred = fillDeferred(); if (onDrainFillJobs) onDrainFillJobs(); }
+        }
       }
       if (!isEmptyRedEye(e.redeye)) {
         applyRedEyeToRGBBuffer(id.data, outW, outH, 4, mapRedEyeEdits(e.redeye, origW, origH, e, s, outW, outH));
@@ -199,7 +202,8 @@ function cachePreviewToDisk(path, dataUrl) {
 const isUnder = (p, root) => {
   if (!p || !root) return false;
   const np = p.replace(/\\/g, "/");
-  const nr = root.replace(/\\/g, "/");
+  const nr = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!nr) return np.startsWith("/");
   return np.startsWith(nr) && (np.length === nr.length || np[nr.length] === "/");
 };
 const baseName = (p) => (p || "").split(/[\\/]/).filter(Boolean).pop() || p;
@@ -363,6 +367,7 @@ function makeSizeSolver(canvas, mime) {
     let best = null;
     for (let i = 0; i < 4; i++) {
       const m = await measureFull(q);
+      if (!m.blob) return null;
       if (m.size <= targetBytes) {
         if (!best || m.size > best.size) best = { blob: m.blob, quality: q, over: false };
         break;
@@ -375,6 +380,7 @@ function makeSizeSolver(canvas, mime) {
     }
     if (!best) {
       const m = await measureFull(Q_MIN);
+      if (!m.blob) return null;
       best = { blob: m.blob, quality: Q_MIN, over: m.size > targetBytes };
     }
     return best;
@@ -433,14 +439,20 @@ const isImageFile = (f) => (f.type && f.type.startsWith("image/")) || IMG_RE.tes
 
 async function walkEntry(entry, parentPath, out) {
   if (entry.isFile) {
-    const file = await new Promise((res, rej) => entry.file(res, rej));
-    if (isImageFile(file)) out.push({ file, folder: parentPath });
+    try {
+      const file = await new Promise((res, rej) => entry.file(res, rej));
+      if (isImageFile(file)) out.push({ file, folder: parentPath });
+    } catch { /* skip unreadable entry */ }
   } else if (entry.isDirectory) {
     const childPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
     const reader = entry.createReader();
     let batch;
     do {
-      batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+      try {
+        batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+      } catch {
+        break;
+      }
       for (const e of batch) await walkEntry(e, childPath, out);
     } while (batch.length > 0);
   }

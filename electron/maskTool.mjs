@@ -586,7 +586,7 @@ export function applyMasksToRGBBuffer(buf, width, height, channels, masks, crop 
   if (!prepared.length) return buf;
   const needGuides = prepared.some((p) => p.needGuides);
   const guides = needGuides
-    ? (opts.guides || computeGuides(buf, width, height, channels, { scale: opts.scale || 1, origDiag: opts.origDiag || Math.hypot(iw, ih) }))
+    ? (opts.guides || computeGuides(buf, width, height, channels, { scale: opts.scale || 1, origDiag: opts.origDiag || Math.hypot(iw, ih), maskOnly: true }))
     : null;
   return applyMasksRows(buf, width, height, channels, prepared, crop, 0, height, guides);
 }

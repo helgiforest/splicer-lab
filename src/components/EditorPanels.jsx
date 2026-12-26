@@ -264,6 +264,8 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
       drawPhotomatorHistogram(mirrorCanvasRef.current, r, g, b, l, max, clipLow, clipHigh);
     }
   }, [adjust, mirrorCanvasRef]);
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
 
   const histSrcRef = useRef(null);
   useEffect(() => {
@@ -277,7 +279,7 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
       sampleCroppedRGBBuffer(srcUrl, iw, ih, crop, HIST_SAMPLE_DIM).then((buf) => {
         if (!alive) return;
         bufRef.current = buf;
-        draw();
+        drawRef.current();
       }).catch(() => {});
     }, delay);
     return () => { alive = false; clearTimeout(t); };
@@ -286,7 +288,7 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
 
   useEffect(() => {
     if (rafRef.current) return undefined;
-    rafRef.current = requestAnimationFrame(() => { rafRef.current = 0; draw(); });
+    rafRef.current = requestAnimationFrame(() => { rafRef.current = 0; drawRef.current(); });
     return () => { if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0; } };
   }, [adjust, draw]);
 
@@ -294,11 +296,11 @@ function Histogram({ srcUrl, iw, ih, crop, adjust, showClipping, onToggleClippin
     const el = canvasRef.current;
     const mirror = mirrorCanvasRef?.current;
     if ((!el && !mirror) || typeof ResizeObserver === "undefined") return undefined;
-    const ro = new ResizeObserver(() => draw());
+    const ro = new ResizeObserver(() => drawRef.current());
     if (el) ro.observe(el);
     if (mirror) ro.observe(mirror);
     return () => ro.disconnect();
-  }, [draw, mirrorCanvasRef]);
+  }, [mirrorCanvasRef]);
 
   return (
     <div className={`hist ${showClipping ? "clip-on" : ""}`}>
@@ -384,6 +386,14 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
   const [hueBins, setHueBins] = useState(null);
   const [editingKey, setEditingKey] = useState(null);
   const [editingVal, setEditingVal] = useState("");
+  const adjustRef = useRef(adjust);
+  adjustRef.current = adjust;
+  const photoIdRef = useRef(photo.id);
+  photoIdRef.current = photo.id;
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => { setEditingKey(null); }, [photo.id]);
+  const srcUrl = editSrcURL(photo);
 
   // which sections are folded — a per-viewer convenience, so localStorage
   const [closed, setClosed] = useState(() => {
@@ -399,15 +409,15 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
   const needHueHist = !closed["Selective Color"];
 
   // Compute Curve luma histogram / Selective Color hue histogram only when expanded
-  const devPhotoRef = useRef(null);
+  const devSrcRef = useRef(null);
   useEffect(() => {
-    if (!needCurveHist && !needHueHist) return undefined;
+    if ((!needCurveHist && !needHueHist) || !srcUrl || !iw || !ih) return undefined;
     let alive = true;
-    const photoChanged = devPhotoRef.current !== photo;
-    devPhotoRef.current = photo;
+    const photoChanged = devSrcRef.current !== srcUrl;
+    devSrcRef.current = srcUrl;
     const delay = photoChanged ? 0 : 160;
     const t = setTimeout(() => {
-      sampleCroppedRGBBuffer(editSrcURL(photo), iw, ih, crop, 240).then((sample) => {
+      sampleCroppedRGBBuffer(srcUrl, iw, ih, crop, 240).then((sample) => {
         if (!alive || !sample) return;
         const n = sample.w * sample.h;
         const d = sample.data;
@@ -467,14 +477,19 @@ const DevelopPanel = memo(function DevelopPanel({ photo, iw, ih, crop, adjust, o
       }).catch(() => {});
     }, delay);
     return () => { alive = false; clearTimeout(t); };
-  }, [photo, iw, ih, crop, needCurveHist, needHueHist]);
+  }, [srcUrl, iw, ih, crop, needCurveHist, needHueHist]);
 
   const runAutoWhiteBlack = async (key) => {
-    const sample = await sampleCroppedRGBBuffer(editSrcURL(photo), iw, ih, crop, 480);
-    if (!sample) return;
-    const val = computeAutoWhiteBlack(sample.data, sample.w, sample.h, 4, adjust, key);
-    onSliderStart(key === "whitePoint" ? "Auto Whites" : "Auto Blacks");
-    onAdjustChange({ ...adjust, [key]: val });
+    if (!srcUrl || !iw || !ih) return;
+    const targetId = photoIdRef.current;
+    try {
+      const sample = await sampleCroppedRGBBuffer(srcUrl, iw, ih, crop, 480);
+      if (!sample || !mountedRef.current || photoIdRef.current !== targetId) return;
+      const curAdj = adjustRef.current;
+      const val = computeAutoWhiteBlack(sample.data, sample.w, sample.h, 4, curAdj, key);
+      onSliderStart(key === "whitePoint" ? "Auto Whites" : "Auto Blacks");
+      onAdjustChange({ ...curAdj, [key]: val });
+    } catch {}
   };
 
   const commitInlineVal = (key, minV, maxV) => {
@@ -763,6 +778,24 @@ const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selected
     if (immediate) loadImage(url).catch(() => {});
     else hoverPrefetchRef.current = setTimeout(() => { loadImage(url).catch(() => {}); }, 45);
   };
+  const dockH = height || 78;
+  const thumbH = Math.max(38, dockH - 20); // 12px top pad + 9px bottom pad
+  useLayoutEffect(() => {
+    const anchorInfo = resizeAnchorRef.current;
+    const box = ref.current;
+    if (!anchorInfo || !box) return;
+    const slots = box.querySelectorAll(".strip-slot");
+    const slot = slots[anchorInfo.idx];
+    if (!slot) return;
+    const targetX = slot.offsetLeft + slot.offsetWidth * anchorInfo.frac;
+    let nextScroll = targetX - box.clientWidth * anchorInfo.u;
+    if (anchorInfo.keepVisible) {
+      const minScroll = slot.offsetLeft + slot.offsetWidth + 4 - box.clientWidth;
+      const maxScroll = slot.offsetLeft - 4;
+      if (minScroll <= maxScroll) nextScroll = clamp(nextScroll, minScroll, maxScroll);
+    }
+    box.scrollLeft = nextScroll;
+  }, [dockH]);
   if (!items || items.length < 2) return null;
   const curIdx = items.findIndex((x) => x.id === currentId);
   const click = (p, idx, e) => {
@@ -788,7 +821,7 @@ const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selected
     el.scrollLeft += e.deltaY;
   };
   const startResize = (e) => {
-    if (!onResize) return;
+    if (!onResize || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     if (cleanupResizeRef.current) cleanupResizeRef.current();
@@ -836,33 +869,18 @@ const Filmstrip = memo(function Filmstrip({ items, currentId, onSelect, selected
     };
     const cleanup = () => {
       window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
       cleanupResizeRef.current = null;
       resizeAnchorRef.current = null;
     };
-    const up = () => cleanup();
     cleanupResizeRef.current = cleanup;
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    window.addEventListener("pointerup", cleanup, { once: true });
+    window.addEventListener("pointercancel", cleanup, { once: true });
+    window.addEventListener("blur", cleanup, { once: true });
   };
-  const dockH = height || 78;
-  const thumbH = Math.max(38, dockH - 20); // 11px top pad + 9px bottom pad
-  useLayoutEffect(() => {
-    const anchorInfo = resizeAnchorRef.current;
-    const box = ref.current;
-    if (!anchorInfo || !box) return;
-    const slots = box.querySelectorAll(".strip-slot");
-    const slot = slots[anchorInfo.idx];
-    if (!slot) return;
-    const targetX = slot.offsetLeft + slot.offsetWidth * anchorInfo.frac;
-    let nextScroll = targetX - box.clientWidth * anchorInfo.u;
-    if (anchorInfo.keepVisible) {
-      const minScroll = slot.offsetLeft + slot.offsetWidth + 4 - box.clientWidth;
-      const maxScroll = slot.offsetLeft - 4;
-      if (minScroll <= maxScroll) nextScroll = clamp(nextScroll, minScroll, maxScroll);
-    }
-    box.scrollLeft = nextScroll;
-  }, [dockH]);
   return (
     <div className="filmstrip-dock">
       <div className="filmstrip-shell glass" style={{ height: dockH }}>

@@ -864,6 +864,7 @@ function minFilter(src, w, h, r) {
    callers sample with sampleGuide (CPU) or as a LINEAR-filtered texture
    covering the same extent (GPU). */
 export function computeGuides(buf, width, height, channels, opts = {}) {
+  const maskOnly = !!opts.maskOnly;
   const scale = opts.scale > 0 ? opts.scale : 1;
   const origDiag = opts.origDiag > 0 ? opts.origDiag : Math.hypot(width, height) / scale;
   const maxDim = opts.maxDim > 0 ? opts.maxDim : GUIDE_MAX_DIM;
@@ -893,30 +894,33 @@ export function computeGuides(buf, width, height, channels, opts = {}) {
     D[q] = linearToSrgb(D[q] / k);
   }
   const px = (frac) => Math.max(1, Math.round(frac * origDiag * scale * gs));
-  const fine = guidedFilter(L, L, gw, gh, px(GUIDE_R_FINE), GUIDE_EPS_FINE);
+  const fine = maskOnly ? null : guidedFilter(L, L, gw, gh, px(GUIDE_R_FINE), GUIDE_EPS_FINE);
   const mid = guidedFilter(L, L, gw, gh, px(GUIDE_R_MID), GUIDE_EPS_MID);
-  const coarse = guidedFilter(L, L, gw, gh, px(GUIDE_R_COARSE), GUIDE_EPS_COARSE);
+  const coarse = maskOnly ? null : guidedFilter(L, L, gw, gh, px(GUIDE_R_COARSE), GUIDE_EPS_COARSE);
   const dark = guidedFilter(L, minFilter(D, gw, gh, px(GUIDE_R_DARK_PATCH)), gw, gh, px(GUIDE_R_DARK_SMOOTH), GUIDE_EPS_DARK);
 
   // airlight: mean luminance of the brightest-0.1% dark-channel cells (the
   // haziest, most-distant areas), as a gray linear value
   // (threshold found via a 1024-bin histogram rather than a full sort —
   // the working copy can hold ~4M cells)
-  const hist = new Uint32Array(1024);
-  for (let q = 0; q < n; q++) hist[Math.min(1023, Math.max(0, Math.floor(dark[q] * 1024)))]++;
-  const want = Math.max(1, Math.round(n * 0.001));
-  let bin = 1023, acc = 0;
-  while (bin > 0 && acc + hist[bin] < want) acc += hist[bin--];
-  const thr = bin / 1024;
-  let a = 0, an = 0;
-  for (let q = 0; q < n; q++) if (dark[q] >= thr) { a += L[q]; an++; }
-  const airlight = srgbToLinear(Math.min(1, Math.max(0.6, a / Math.max(1, an))));
+  let airlight = 1;
+  if (!maskOnly) {
+    const hist = new Uint32Array(1024);
+    for (let q = 0; q < n; q++) hist[Math.min(1023, Math.max(0, Math.floor(dark[q] * 1024)))]++;
+    const want = Math.max(1, Math.round(n * 0.001));
+    let bin = 1023, acc = 0;
+    while (bin > 0 && acc + hist[bin] < want) acc += hist[bin--];
+    const thr = bin / 1024;
+    let a = 0, an = 0;
+    for (let q = 0; q < n; q++) if (dark[q] >= thr) { a += L[q]; an++; }
+    airlight = srgbToLinear(Math.min(1, Math.max(0.6, a / Math.max(1, an))));
+  }
 
   const data = new Uint8ClampedArray(n * 4);
   for (let q = 0; q < n; q++) {
-    data[q * 4] = fine[q] * 255 + 0.5;
+    data[q * 4] = fine ? fine[q] * 255 + 0.5 : 0;
     data[q * 4 + 1] = mid[q] * 255 + 0.5;
-    data[q * 4 + 2] = coarse[q] * 255 + 0.5;
+    data[q * 4 + 2] = coarse ? coarse[q] * 255 + 0.5 : 0;
     data[q * 4 + 3] = dark[q] * 255 + 0.5;
   }
   return { width: gw, height: gh, data, airlight };

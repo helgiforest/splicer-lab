@@ -102,6 +102,26 @@ function MaskOverlay({
   const viewRef = useRef(view);
   viewRef.current = view;
   const rafRef = useRef(0);
+  const cleanupDragRef = useRef(null);
+
+  const attachDrag = (move, onEnd) => {
+    if (cleanupDragRef.current) cleanupDragRef.current();
+    const cleanup = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0; }
+      cleanupDragRef.current = null;
+    };
+    const finish = (ev) => {
+      cleanup();
+      onEnd(ev);
+    };
+    cleanupDragRef.current = cleanup;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish, { once: true });
+    window.addEventListener("pointercancel", finish, { once: true });
+  };
 
   useEffect(() => {
     const down = (e) => { if (e.key === "Alt") setAltHeld(true); };
@@ -114,6 +134,7 @@ function MaskOverlay({
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", blur);
+      if (cleanupDragRef.current) cleanupDragRef.current();
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
   }, []);
@@ -189,12 +210,9 @@ function MaskOverlay({
         }));
       });
     };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
+    attachDrag(move, () => {
       setTempOverlay(null);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    });
   };
 
   const startRadialDrag = (mask, part) => (e) => {
@@ -244,12 +262,9 @@ function MaskOverlay({
         }));
       });
     };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
+    attachDrag(move, () => {
       setTempOverlay(null);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    });
   };
 
   const startBrushDrag = (mask) => (e) => {
@@ -286,12 +301,9 @@ function MaskOverlay({
         )));
       });
     };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
+    attachDrag(move, () => {
       setTempOverlay(null);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    });
   };
 
   const onCanvasDown = (e) => {
@@ -325,8 +337,7 @@ function MaskOverlay({
         pts.push([clamp(u, -0.05, 1.05), clamp(v, -0.05, 1.05)]);
         setDraft({ ...strokeDraft, points: pts.slice() });
       };
-      const up = () => {
-        window.removeEventListener("pointermove", move);
+      attachDrag(move, () => {
         const finalStroke = {
           mode: strokeDraft.mode,
           size: strokeDraft.size,
@@ -351,9 +362,7 @@ function MaskOverlay({
         }
         setDraft(null);
         setTempOverlay(null);
-      };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up, { once: true });
+      });
       return;
     }
 
@@ -393,12 +402,9 @@ function MaskOverlay({
         }));
       });
     };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
+    attachDrag(move, () => {
       setTempOverlay(null);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    });
   };
 
   const onHoverMove = (e) => {
@@ -518,6 +524,7 @@ function MaskOverlay({
       onPointerDown={onCanvasDown}
       onPointerMove={onHoverMove}
       onPointerLeave={() => setHoverPos(null)}
+      onDoubleClick={(e) => { if (!spaceRef.current) { e.preventDefault(); e.stopPropagation(); } }}
     >
       <svg className="mask-svg" width={stage?.w || 0} height={stage?.h || 0}>
         {activeMask && activeMask.type === "linear" && renderLinearGuides(activeMask)}

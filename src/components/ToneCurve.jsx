@@ -54,6 +54,7 @@ export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }
   const dragRef = useRef(null);
   const lastClickRef = useRef({ time: 0, idx: -1, x: 0, y: 0 });
   useEffect(() => { dragRef.current = null; setActiveIdx(-1); setHoverIdx(-1); }, [ch]);
+  useEffect(() => () => { dragRef.current = null; }, []);
 
   const c = curve || defaultCurve();
   const pts = Array.isArray(c[ch]) && c[ch].length >= 2 ? c[ch] : [[0, 0], [1, 1]];
@@ -84,16 +85,22 @@ export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }
   const clientToNorm = (clientX, clientY) => {
     const svg = svgRef.current;
     if (!svg) return [0, 0];
-    const ctm = svg.getScreenCTM();
-    let sx, sy;
+    const ctm = svg.getScreenCTM?.();
+    let sx = NaN, sy = NaN;
     if (ctm) {
-      const pt = svg.createSVGPoint();
-      pt.x = clientX;
-      pt.y = clientY;
-      const loc = pt.matrixTransform(ctm.inverse());
-      sx = loc.x;
-      sy = loc.y;
-    } else {
+      try {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = clientY;
+        const loc = pt.matrixTransform(ctm.inverse());
+        sx = loc.x;
+        sy = loc.y;
+      } catch {
+        sx = NaN;
+        sy = NaN;
+      }
+    }
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) {
       const b = svg.getBoundingClientRect();
       sx = ((clientX - b.left) / Math.max(1, b.width)) * SIZE;
       sy = ((clientY - b.top) / Math.max(1, b.height)) * SIZE;
@@ -141,7 +148,7 @@ export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }
   };
 
   const onPointerDown = (e) => {
-    if (e.button === 2) return;
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const [nx, ny] = clientToNorm(e.clientX, e.clientY);
@@ -165,13 +172,18 @@ export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }
     let working = pts.map((p) => [p[0], p[1]]);
     let idx = hit;
     if (idx === -1) {
-      if (working.length >= 16) return;
-      // Lightroom Point Curve: add point directly on the existing curve
-      const cy = evalCurveAt(nx);
-      working.push([nx, cy]);
-      working.sort((a, b) => a[0] - b[0]);
-      idx = working.findIndex((p) => p[0] === nx && p[1] === cy);
-      commitPts(working);
+      const nearX = working.findIndex((p) => Math.abs(p[0] - nx) < 0.02);
+      if (nearX !== -1) {
+        idx = nearX;
+      } else {
+        if (working.length >= 16) return;
+        const px = clamp(nx, 0.02, 0.98);
+        const cy = evalCurveAt(px);
+        working.push([px, cy]);
+        working.sort((a, b) => a[0] - b[0]);
+        idx = working.findIndex((p) => p[0] === px && p[1] === cy);
+        commitPts(working);
+      }
     }
 
     dragRef.current = {
@@ -207,9 +219,12 @@ export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }
       const minX = next.length > 1 ? Math.min(1, next[next.length - 2][0] + 0.02) : 1;
       next[d.idx] = [mx > 0.97 ? 1 : clamp(mx, minX, 1), my];
     } else {
-      const minX = next[d.idx - 1][0] + 0.02;
-      const maxX = next[d.idx + 1][0] - 0.02;
-      next[d.idx] = [clamp(mx, minX, maxX), my];
+      const leftX = next[d.idx - 1][0];
+      const rightX = next[d.idx + 1][0];
+      const minX = leftX + 0.02;
+      const maxX = rightX - 0.02;
+      const safeX = minX <= maxX ? clamp(mx, minX, maxX) : (leftX + rightX) * 0.5;
+      next[d.idx] = [clamp(safeX, 0, 1), my];
     }
     d.working = next;
     commitPts(next, d.channelKey);
@@ -225,6 +240,7 @@ export default function ToneCurve({ curve, onChange, onStart, hist, ch = "rgb" }
 
   const onContextMenu = (e) => {
     e.preventDefault();
+    dragRef.current = null;
     const [nx, ny] = clientToNorm(e.clientX, e.clientY);
     const hit = findHit(nx, ny, 18);
     if (hit !== -1) {

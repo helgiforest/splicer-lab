@@ -91,6 +91,7 @@ async function bakeStamp(nf, msg) {
   return buf;
 }
 
+let bakeQueue = Promise.resolve();
 process.parentPort.on("message", async ({ data }) => {
   const { id, op } = data;
   try {
@@ -99,7 +100,9 @@ process.parentPort.on("message", async ({ data }) => {
       await nf.warm(data.engine);
       process.parentPort.postMessage({ id, ok: true });
     } else if (op === "bakeStamp") {
-      process.parentPort.postMessage({ id, ok: true, out: await bakeStamp(nf, data) });
+      const task = bakeQueue.then(() => bakeStamp(nf, data));
+      bakeQueue = task.catch(() => {});
+      process.parentPort.postMessage({ id, ok: true, out: await task });
     } else {
       const out = await nf.neuralInpaint(data.rgb, data.hole, data.w, data.h, data.engine);
       process.parentPort.postMessage({ id, ok: true, out });

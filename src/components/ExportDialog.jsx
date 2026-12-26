@@ -65,6 +65,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
   const [progress, setProgress] = useState(null);
   const [showPresetForm, setShowPresetForm] = useState(false);
   const [presetName, setPresetName] = useState("");
+  const [savingPreset, setSavingPreset] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [editingField, setEditingField] = useState(null); // null | "limit" | "suffix"
   const [template] = useState("{name}");
@@ -73,6 +74,9 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
   const presetInputRef = useRef(null);
   const limitInputRef = useRef(null);
   const suffixInputRef = useRef(null);
+  const longEdgeInputRef = useRef(null);
+  const skipLongEdgeBlurRef = useRef(false);
+  const savingPresetRef = useRef(false);
   const veilDownOnSelf = useRef(false);
   const canvasCache = useRef({});
   const solverCache = useRef({});
@@ -114,14 +118,14 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
     if (editingField === "suffix") suffixInputRef.current?.focus();
   }, [editingField]);
 
-  const getSolver = useCallback(async (item, sc, mm) => {
-    const cKey = `${sc}`;
+  const getSolver = useCallback(async (item, sc, mm, maxDim = Infinity) => {
+    const cKey = `${sc}|${maxDim}`;
     let canvas = canvasCache.current[cKey];
     if (!canvas) {
-      canvas = await bakeCanvas(item.photo, item.edits, sc);
+      canvas = await bakeCanvas(item.photo, item.edits, sc, maxDim);
       canvasCache.current[cKey] = canvas;
     }
-    const sKey = `${sc}|${mm}`;
+    const sKey = `${sc}|${maxDim}|${mm}`;
     if (!solverCache.current[sKey]) {
       solverCache.current[sKey] = { solve: makeSizeSolver(canvas, mm), canvas };
     }
@@ -147,10 +151,10 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
             setCalculating(false);
           }
         } else {
-          const { solve, canvas } = await getSolver(items[0], scale, mime);
+          const { solve, canvas } = await getSolver(items[0], activeScale, mime, activeLongEdge || Infinity);
           const res = await solve(targetBytes);
           if (alive) {
-            setEstimate(res ? { size: res.blob.size, blob: res.blob, quality: res.quality, over: res.over, w: canvas.width, h: canvas.height } : null);
+            setEstimate(res?.blob ? { size: res.blob.size, blob: res.blob, quality: res.quality, over: res.over, w: canvas.width, h: canvas.height } : null);
             setCalculating(false);
           }
         }
@@ -192,13 +196,17 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
         for (let i = 0; i < items.length; i++) {
           setProgress(items.length > 1 ? `Compressing ${i + 1} / ${items.length}…` : "Compressing…");
           const { photo, edits } = items[i];
-          const canvas = await bakeCanvas(photo, edits, scale);
+          const canvas = await bakeCanvas(photo, edits, activeScale, activeLongEdge || Infinity);
           const solve = makeSizeSolver(canvas, mime);
           const res = await solve(targetBytes);
-          if (!res) continue;
+          if (!res?.blob) continue;
           const base = photo.name.replace(/\.[^.]+$/, "");
           prepared.push({ name: `${base}${edits ? "-edited" : ""}.${ext}`, blob: res.blob });
         }
+      }
+      if (!prepared.length) {
+        toast("Couldn't encode photo in this format");
+        return;
       }
       for (const p of prepared) {
         browserDownload(p.blob, p.name);
@@ -206,20 +214,36 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
       }
       toast(prepared.length > 1 ? `Exported ${prepared.length} photos` : "Photo exported");
       onClose();
+    } catch {
+      toast("Export failed");
     } finally {
       setExporting(false);
       setProgress(null);
     }
   };
 
+  const commitLongEdge = useCallback(() => {
+    const n = parseInt(longEdgeInput, 10);
+    const clamped = Number.isFinite(n) ? Math.min(20000, Math.max(128, n)) : longEdge;
+    setLongEdge(clamped);
+    setLongEdgeInput(String(clamped));
+  }, [longEdgeInput, longEdge]);
+
   const handleSavePreset = async () => {
-    if (!presetName.trim() || exporting) return;
-    const ok = await onSavePreset({
-      name: presetName.trim(), format, targetMB: targetMBn, scale: activeScale, longEdge: activeLongEdge, quality: activeQuality, suffix: cleanSuffix, dir, template, keepExif,
-    });
-    if (ok) {
-      setPresetName("");
-      setShowPresetForm(false);
+    if (!presetName.trim() || exporting || savingPresetRef.current) return;
+    savingPresetRef.current = true;
+    setSavingPreset(true);
+    try {
+      const ok = await onSavePreset({
+        name: presetName.trim(), format, targetMB: targetMBn, scale: activeScale, longEdge: activeLongEdge, quality: activeQuality, suffix: cleanSuffix, dir, template, keepExif,
+      });
+      if (ok) {
+        setPresetName("");
+        setShowPresetForm(false);
+      }
+    } finally {
+      savingPresetRef.current = false;
+      setSavingPreset(false);
     }
   };
 
@@ -237,23 +261,35 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
       if (e.key === "Escape") {
         e.preventDefault();
         if (confirmDelete) setConfirmDelete(null);
+        else if (e.target === longEdgeInputRef.current) {
+          skipLongEdgeBlurRef.current = true;
+          setLongEdgeInput(String(longEdge));
+          longEdgeInputRef.current.blur();
+        }
         else if (editingField) setEditingField(null);
         else if (showPresetForm) setShowPresetForm(false);
         else onClose();
         return;
       }
       if (e.key === "Enter" && !confirmDelete) {
+        const t = e.target;
+        if (t === presetInputRef.current) return;
+        if (t === longEdgeInputRef.current) {
+          e.preventDefault();
+          skipLongEdgeBlurRef.current = true;
+          commitLongEdge();
+          longEdgeInputRef.current.blur();
+          return;
+        }
+        if (t === limitInputRef.current || t === suffixInputRef.current) {
+          e.preventDefault();
+          setEditingField(null);
+          return;
+        }
         const mod = e.metaKey || e.ctrlKey;
         if (mod) {
           e.preventDefault();
           doExportRef.current();
-          return;
-        }
-        const t = e.target;
-        if (t === presetInputRef.current) return;
-        if (t === limitInputRef.current || t === suffixInputRef.current) {
-          e.preventDefault();
-          setEditingField(null);
           return;
         }
         if (t?.tagName === "BUTTON") return;
@@ -263,7 +299,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [exporting, confirmDelete, editingField, showPresetForm, onClose]);
+  }, [exporting, confirmDelete, editingField, showPresetForm, onClose, longEdge, commitLongEdge]);
 
   const thumbSrc = getThumb(items[0]);
   const thumb2 = !single && items[1] ? getThumb(items[1]) : null;
@@ -430,12 +466,12 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                     placeholder={dir ? `Name → ${baseName(dir)}` : "Preset name…"}
                     value={presetName}
                     onChange={(e) => setPresetName(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleSavePreset(); } }}
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); handleSavePreset(); } }}
                   />
                   <button
                     type="button"
                     className="ob-save-confirm"
-                    disabled={!presetName.trim() || exporting}
+                    disabled={!presetName.trim() || exporting || savingPreset}
                     onClick={handleSavePreset}
                   >
                     {dir ? "Save" : "Save…"}
@@ -554,6 +590,7 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                   </div>
                   <div className="ob-px-num">
                     <input
+                      ref={longEdgeInputRef}
                       type="text"
                       inputMode="numeric"
                       value={longEdgeInput}
@@ -565,10 +602,8 @@ function ExportDialog({ items, onClose, onSavePreset, onDeletePreset, presets, o
                         if (Number.isFinite(n) && n >= 128 && n <= 20000) setLongEdge(n);
                       }}
                       onBlur={() => {
-                        const n = parseInt(longEdgeInput, 10);
-                        const clamped = Number.isFinite(n) ? Math.min(20000, Math.max(128, n)) : longEdge;
-                        setLongEdge(clamped);
-                        setLongEdgeInput(String(clamped));
+                        if (skipLongEdgeBlurRef.current) { skipLongEdgeBlurRef.current = false; return; }
+                        commitLongEdge();
                       }}
                     />
                     <span>px</span>

@@ -36,6 +36,7 @@ const COLOR_WORKER_PATH = path.join(__dirname, "colorWorker.cjs");
 const COLOR_POOL_MAX = Math.max(1, Math.min(8, (os.cpus() || []).length || 2));
 let colorPool = [];
 let colorIdleTimer = null;
+let colorActiveJobs = 0;
 let colorSeq = 0;
 
 function ensureColorPool(count) {
@@ -43,6 +44,11 @@ function ensureColorPool(count) {
   while (colorPool.length < count) {
     const w = new Worker(COLOR_WORKER_PATH);
     const pending = new Map();
+    const failAll = (err) => {
+      for (const p of pending.values()) p.reject(err);
+      pending.clear();
+      colorPool = colorPool.filter((entry) => entry.w !== w);
+    };
     w.on("message", (m) => {
       const p = pending.get(m.id);
       if (!p) return;
@@ -50,10 +56,10 @@ function ensureColorPool(count) {
       if (m.ok) p.resolve(m);
       else p.reject(new Error(m.error));
     });
-    w.on("error", (err) => {
-      for (const p of pending.values()) p.reject(err);
-      pending.clear();
-      colorPool = colorPool.filter((entry) => entry.w !== w);
+    w.on("error", (err) => failAll(err));
+    w.on("exit", (code) => {
+      if (code !== 0 || pending.size > 0) failAll(new Error(`color worker exited (${code})`));
+      else colorPool = colorPool.filter((entry) => entry.w !== w);
     });
     colorPool.push({ w, pending });
   }
@@ -61,8 +67,10 @@ function ensureColorPool(count) {
 }
 
 function scheduleColorPoolCleanup() {
+  if (colorActiveJobs > 0) return;
   clearTimeout(colorIdleTimer);
   colorIdleTimer = setTimeout(() => {
+    if (colorActiveJobs > 0) return;
     for (const entry of colorPool) {
       if (entry.pending.size === 0) entry.w.terminate().catch(() => {});
     }
@@ -85,18 +93,20 @@ async function applyAdjustParallel(rawBuf, width, height, channels, adjust, opts
   const pixels = width * height;
   // For tiny images, a single worker is faster than fanning out
   const numWorkers = pixels < 400_000 ? 1 : Math.min(COLOR_POOL_MAX, Math.max(1, Math.floor(height / 64)));
-  const pool = ensureColorPool(numWorkers);
+  colorActiveJobs++;
   const sab = new SharedArrayBuffer(rawBuf.byteLength);
   new Uint8Array(sab).set(rawBuf);
   try {
     let guides = null;
     if (mod.needsGuides(compiled)) {
-      const res = await runColorWorker(pool[0], {
+      const gPool = ensureColorPool(1);
+      const res = await runColorWorker(gPool[0], {
         op: "guides", sab, byteLength: rawBuf.byteLength, width, height, channels, opts,
       });
       guides = res.guides;
       compiled.airlight = guides.airlight;
     }
+    const pool = ensureColorPool(numWorkers);
     const strip = Math.ceil(height / numWorkers);
     const tasks = [];
     for (let i = 0; i < numWorkers; i++) {
@@ -111,6 +121,7 @@ async function applyAdjustParallel(rawBuf, width, height, channels, adjust, opts
     rawBuf.set(new Uint8Array(sab));
     return rawBuf;
   } finally {
+    colorActiveJobs = Math.max(0, colorActiveJobs - 1);
     scheduleColorPoolCleanup();
   }
 }
@@ -128,7 +139,7 @@ async function applyMasksParallel(rawBuf, width, height, channels, masks, crop, 
   if (!prepared.length) return rawBuf;
   const pixels = width * height;
   const numWorkers = pixels < 400_000 ? 1 : Math.min(COLOR_POOL_MAX, Math.max(1, Math.floor(height / 64)));
-  const pool = ensureColorPool(numWorkers);
+  colorActiveJobs++;
   const sab = new SharedArrayBuffer(rawBuf.byteLength);
   new Uint8Array(sab).set(rawBuf);
   const sharedPrepared = prepared.map((pm) => {
@@ -142,11 +153,13 @@ async function applyMasksParallel(rawBuf, width, height, channels, masks, crop, 
   try {
     let guides = null;
     if (prepared.some((pm) => pm.needGuides)) {
-      const res = await runColorWorker(pool[0], {
-        op: "guides", sab, byteLength: rawBuf.byteLength, width, height, channels, opts,
+      const gPool = ensureColorPool(1);
+      const res = await runColorWorker(gPool[0], {
+        op: "guides", sab, byteLength: rawBuf.byteLength, width, height, channels, opts: { ...opts, maskOnly: true },
       });
       guides = res.guides;
     }
+    const pool = ensureColorPool(numWorkers);
     const strip = Math.ceil(height / numWorkers);
     const tasks = [];
     for (let i = 0; i < numWorkers; i++) {
@@ -162,6 +175,7 @@ async function applyMasksParallel(rawBuf, width, height, channels, masks, crop, 
     rawBuf.set(new Uint8Array(sab));
     return rawBuf;
   } finally {
+    colorActiveJobs = Math.max(0, colorActiveJobs - 1);
     scheduleColorPoolCleanup();
   }
 }
@@ -332,24 +346,37 @@ function downloadLama(sender) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const hash = crypto.createHash("sha256");
     const out = fs.createWriteStream(tmp);
+    let streamErr = null;
+    out.on("error", (e) => { streamErr = e; });
     let received = 0, lastPct = -1;
     try {
       for await (const chunk of res.body) {
+        if (streamErr) throw streamErr;
         hash.update(chunk);
         received += chunk.length;
-        if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
+        if (!out.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            const onDrain = () => { out.off("error", onErr); resolve(); };
+            const onErr = (e) => { out.off("drain", onDrain); reject(e); };
+            out.once("drain", onDrain);
+            out.once("error", onErr);
+          });
+        }
         const pct = Math.floor((received / LAMA_MODEL.size) * 100);
         if (pct !== lastPct && !sender.isDestroyed()) { lastPct = pct; sender.send("lama-download-progress", { received, total: LAMA_MODEL.size }); }
       }
-    } finally {
       await new Promise((r) => out.end(r));
+      if (streamErr) throw streamErr;
+      if (received !== LAMA_MODEL.size || hash.digest("hex") !== LAMA_MODEL.sha256) {
+        throw new Error("the downloaded model failed its checksum");
+      }
+      await fsp.rename(tmp, dest);
+      return true;
+    } catch (err) {
+      await new Promise((r) => out.end(r)).catch(() => {});
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw err;
     }
-    if (received !== LAMA_MODEL.size || hash.digest("hex") !== LAMA_MODEL.sha256) {
-      await fsp.rm(tmp, { force: true });
-      throw new Error("the downloaded model failed its checksum");
-    }
-    await fsp.rename(tmp, dest);
-    return true;
   })().finally(() => { lamaDownloadP = null; });
   return lamaDownloadP;
 }
@@ -483,6 +510,7 @@ async function proxyFor(p) {
   if (proxyInflight.has(out)) return proxyInflight.get(out);
   const job = (async () => {
     const src = needsConvert(p) ? await convertOnce(p) : p;
+    const tmp = `${out}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.part`;
     await hiPool.acquire();
     try {
       const sharp = require("sharp");
@@ -492,10 +520,12 @@ async function proxyFor(p) {
         .resize(PROXY_LONG, PROXY_LONG, { fit: "inside", withoutEnlargement: true })
         .jpeg({ quality: 90, chromaSubsampling: "4:4:4" })
         .withMetadata()
-        .toFile(out);
+        .toFile(tmp);
+      await fsp.rename(tmp, out);
       if (++proxyWrites % 25 === 0) pruneDirLRU(proxyCacheDir(), PROXY_CACHE_MAX);
       return out;
     } finally {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
       hiPool.release();
     }
   })().finally(() => proxyInflight.delete(out));
@@ -530,12 +560,18 @@ async function thumbFor(p) {
             const sharp = require("sharp");
             const meta = await sharp(eb).metadata();
             if (meta.width >= 320 || meta.height >= 320) {
-              await sharp(eb)
-                .rotate()
-                .toColourspace("srgb")
-                .resize(512, 512, { fit: "inside", withoutEnlargement: true })
-                .jpeg({ quality: 80, mozjpeg: true })
-                .toFile(out);
+              const tmp = `${out}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.part`;
+              try {
+                await sharp(eb)
+                  .rotate()
+                  .toColourspace("srgb")
+                  .resize(512, 512, { fit: "inside", withoutEnlargement: true })
+                  .jpeg({ quality: 80, mozjpeg: true })
+                  .toFile(tmp);
+                await fsp.rename(tmp, out);
+              } finally {
+                await fsp.rm(tmp, { force: true }).catch(() => {});
+              }
               if (++thumbWrites % 80 === 0) pruneDirLRU(thumbCacheDir(), THUMB_CACHE_MAX);
               return out;
             }
@@ -553,6 +589,7 @@ async function thumbFor(p) {
           const sharp = require("sharp");
           const meta = await sharp(emb).metadata();
           if (meta.width >= 320 || meta.height >= 320) {
+            const tmp = `${out}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.part`;
             await thumbPool.acquire();
             try {
               await sharp(emb)
@@ -560,10 +597,12 @@ async function thumbFor(p) {
                 .toColourspace("srgb")
                 .resize(512, 512, { fit: "inside", withoutEnlargement: true })
                 .jpeg({ quality: 80, mozjpeg: true })
-                .toFile(out);
+                .toFile(tmp);
+              await fsp.rename(tmp, out);
               if (++thumbWrites % 80 === 0) pruneDirLRU(thumbCacheDir(), THUMB_CACHE_MAX);
               return out;
             } finally {
+              await fsp.rm(tmp, { force: true }).catch(() => {});
               thumbPool.release();
             }
           }
@@ -573,6 +612,7 @@ async function thumbFor(p) {
     // convertOnce has its own queue slot — resolve it first to avoid
     // thumb jobs holding slots while waiting for conversion
     const src = needsConvert(p) ? await convertOnce(p) : p;
+    const tmp = `${out}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.part`;
     await thumbPool.acquire();
     try {
       const sharp = require("sharp");
@@ -581,10 +621,12 @@ async function thumbFor(p) {
         .toColourspace("srgb")
         .resize(512, 512, { fit: "inside", withoutEnlargement: true })
         .jpeg({ quality: 80, mozjpeg: true })
-        .toFile(out);
+        .toFile(tmp);
+      await fsp.rename(tmp, out);
       if (++thumbWrites % 80 === 0) pruneDirLRU(thumbCacheDir(), THUMB_CACHE_MAX);
       return out;
     } finally {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
       thumbPool.release();
     }
   })().finally(() => thumbInflight.delete(out));
@@ -613,21 +655,40 @@ function previewCacheKey(p, st) {
 const crypto = require("crypto");
 
 /* dcraw worker (see raw-worker.cjs): keeps the main process responsive */
-let rawWorker = null, rawSeq = 0;
+let rawWorker = null, rawSeq = 0, rawIdleTimer = null;
 const rawPending = new Map();
+function scheduleRawWorkerCleanup() {
+  clearTimeout(rawIdleTimer);
+  if (rawPending.size > 0 || !rawWorker) return;
+  rawIdleTimer = setTimeout(() => {
+    if (rawPending.size === 0 && rawWorker) {
+      const w = rawWorker;
+      rawWorker = null;
+      w.terminate().catch(() => {});
+    }
+  }, 60000);
+}
 function dcrawInWorker(op, filePath) {
+  clearTimeout(rawIdleTimer);
   if (!rawWorker) {
-    rawWorker = new Worker(path.join(__dirname, "raw-worker.cjs"));
-    rawWorker.on("message", (m) => {
+    const w = new Worker(path.join(__dirname, "raw-worker.cjs"));
+    rawWorker = w;
+    const failAll = (err) => {
+      for (const pend of rawPending.values()) pend.reject(err);
+      rawPending.clear();
+      if (rawWorker === w) rawWorker = null;
+    };
+    w.on("message", (m) => {
       const pend = rawPending.get(m.id);
       if (!pend) return;
       rawPending.delete(m.id);
       m.error ? pend.reject(new Error(m.error)) : pend.resolve(m.data ? Buffer.from(m.data) : null);
+      scheduleRawWorkerCleanup();
     });
-    rawWorker.on("error", () => {
-      for (const pend of rawPending.values()) pend.reject(new Error("raw worker crashed"));
-      rawPending.clear();
-      rawWorker = null;
+    w.on("error", () => failAll(new Error("raw worker crashed")));
+    w.on("exit", (code) => {
+      if (code !== 0 || rawPending.size > 0) failAll(new Error(`raw worker exited (${code})`));
+      else if (rawWorker === w) rawWorker = null;
     });
   }
   const id = ++rawSeq;
@@ -987,6 +1048,7 @@ async function rescanAndNotify(root) {
   const records = [];
   await scanDir(root, path.basename(root), records);
   await readDimsBatch(records);
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
   mainWindow.webContents.send("folder-scan", { root, records });
 }
 
@@ -1135,6 +1197,17 @@ app.whenReady().then(() => {
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
+});
+
+app.on("before-quit", () => {
+  clearTimeout(colorIdleTimer);
+  clearTimeout(rawIdleTimer);
+  clearTimeout(bakeIdleTimer);
+  for (const root of [...watchers.keys()]) unwatchRoot(root);
+  for (const entry of colorPool) entry.w.terminate().catch(() => {});
+  colorPool = [];
+  if (rawWorker) { rawWorker.terminate().catch(() => {}); rawWorker = null; }
+  if (neuralProc) { try { neuralProc.kill(); } catch {} neuralProc = null; }
 });
 
 /* ---------------- IPC: importing ---------------- */
@@ -1389,21 +1462,24 @@ async function bakeRaw(item, scalePct, longEdge = 0) {
   let base = oriented;
   let cw = base.info.width, ch = base.info.height, cx = cw / 2, cy = ch / 2;
   if (e) {
-    if (Math.abs(e.theta) > 0.01) {
+    const theta = Number.isFinite(e.theta) ? e.theta : 0;
+    const qcx = Number.isFinite(e.qcx) ? e.qcx : 0;
+    const qcy = Number.isFinite(e.qcy) ? e.qcy : 0;
+    if (Math.abs(theta) > 0.01) {
       base = await sharp(oriented.data, {
         raw: { width: oriented.info.width, height: oriented.info.height, channels: oriented.info.channels },
         limitInputPixels: false,
       })
-        .rotate(e.theta, { background: { r: 0, g: 0, b: 0 } })
+        .rotate(theta, { background: { r: 0, g: 0, b: 0 } })
         .raw()
         .toBuffer({ resolveWithObject: true });
       oriented = null; // free unrotated buffer before cropping/resizing
     }
-    const t = (e.theta * Math.PI) / 180;
-    cx = base.info.width / 2 + (e.qcx * Math.cos(t) - e.qcy * Math.sin(t));
-    cy = base.info.height / 2 + (e.qcx * Math.sin(t) + e.qcy * Math.cos(t));
-    cw = Math.round(e.cw);
-    ch = Math.round(e.ch);
+    const t = (theta * Math.PI) / 180;
+    cx = base.info.width / 2 + (qcx * Math.cos(t) - qcy * Math.sin(t));
+    cy = base.info.height / 2 + (qcx * Math.sin(t) + qcy * Math.cos(t));
+    cw = Number.isFinite(e.cw) ? Math.round(e.cw) : base.info.width;
+    ch = Number.isFinite(e.ch) ? Math.round(e.ch) : base.info.height;
   }
   let left = Math.round(cx - cw / 2), top = Math.round(cy - ch / 2);
   cw = clampN(cw, 1, base.info.width);
@@ -1453,7 +1529,7 @@ async function bakeRaw(item, scalePct, longEdge = 0) {
 
 function encoderFor(rawObj, format, meta, fast = false) {
   const sharp = require("sharp");
-  const opts = { raw: { width: rawObj.info.width, height: rawObj.info.height, channels: rawObj.info.channels } };
+  const opts = { raw: { width: rawObj.info.width, height: rawObj.info.height, channels: rawObj.info.channels }, limitInputPixels: false };
   // withMetadata() always attaches an sRGB ICC profile (correct colors on
   // wide-gamut displays); meta.exif optionally carries key camera fields
   const md = meta && meta.exif ? { exif: meta.exif } : {};
@@ -1586,7 +1662,7 @@ function scheduleBakeCacheClear() {
 }
 function bakeCached(item, scalePct, longEdge = 0) {
   scheduleBakeCacheClear();
-  const key = `${item.path}|${item.mtime || 0}|${JSON.stringify(item.edits)}|${scalePct || 100}|${longEdge || 0}`;
+  const key = `${item.path}|${item.mtime || 0}|${JSON.stringify(item.edits)}|${scalePct || 100}|${longEdge || 0}|${aiMode || ""}|${lamaReady() ? 1 : 0}`;
   if (bakeCache.has(key)) {
     const entry = bakeCache.get(key);
     bakeCache.delete(key);
@@ -1769,7 +1845,7 @@ async function ghFetch(url, opts) {
 }
 function sendUpdateStatus(payload) {
   for (const w of BrowserWindow.getAllWindows()) {
-    if (!w.isDestroyed()) w.webContents.send("update-status", payload);
+    if (!w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.send("update-status", payload);
   }
 }
 async function checkForUpdates() {
@@ -1868,7 +1944,14 @@ ipcMain.handle("download-update", async () => {
       for await (const chunk of res.body) {
         if (streamErr) throw streamErr;
         received += chunk.length;
-        if (!out.write(chunk)) await new Promise((r, rej) => { out.once("drain", r); out.once("error", rej); });
+        if (!out.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            const onDrain = () => { out.off("error", onErr); resolve(); };
+            const onErr = (e) => { out.off("drain", onDrain); reject(e); };
+            out.once("drain", onDrain);
+            out.once("error", onErr);
+          });
+        }
         const pct = Math.min(99, Math.floor((received / total) * 100));
         if (pct !== lastPct) { lastPct = pct; sendUpdateStatus({ state: "downloading", version: updateInfo.version, pct }); }
       }
@@ -2028,7 +2111,11 @@ ipcMain.handle("read-exif", async (_e, p) => {
       focal: d.FocalLength || null,
       // 35 mm equivalent — Auto Straighten's camera model (electron/autoStraighten.mjs)
       focal35: d.FocalLengthIn35mmFormat || null,
-      taken: d.DateTimeOriginal ? new Date(d.DateTimeOriginal).getTime() : null,
+      taken: (() => {
+        if (!d.DateTimeOriginal) return null;
+        const ms = new Date(d.DateTimeOriginal).getTime();
+        return Number.isFinite(ms) ? ms : null;
+      })(),
     };
   } catch {
     return null;
@@ -2048,8 +2135,10 @@ async function exifMetaFor(p) {
     const exifIFD = {};
     if (d.DateTimeOriginal) {
       const dt = new Date(d.DateTimeOriginal);
-      const pad = (n) => String(n).padStart(2, "0");
-      exifIFD.DateTimeOriginal = `${dt.getFullYear()}:${pad(dt.getMonth() + 1)}:${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+      if (Number.isFinite(dt.getTime())) {
+        const pad = (n) => String(n).padStart(2, "0");
+        exifIFD.DateTimeOriginal = `${dt.getFullYear()}:${pad(dt.getMonth() + 1)}:${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+      }
     }
     if (d.LensModel) exifIFD.LensModel = String(d.LensModel);
     const exif = {};
@@ -2154,7 +2243,7 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
   let exported = 0, failed = 0, lastFilePath = null;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
-    event.sender.send("export-progress", { done: i, total: items.length, name: it.name });
+    if (!event.sender.isDestroyed()) event.sender.send("export-progress", { done: i, total: items.length, name: it.name });
     try {
       const raw = await bakeCached(it, opts.scale, longEdge);
       const meta = opts.keepExif ? await exifMetaFor(it.path) : null;
@@ -2167,6 +2256,6 @@ ipcMain.handle("export-photos", async (event, items, opts) => {
       failed++;
     }
   }
-  event.sender.send("export-progress", { done: items.length, total: items.length });
+  if (!event.sender.isDestroyed()) event.sender.send("export-progress", { done: items.length, total: items.length });
   return { ok: true, dir, filePath: exported === 1 ? lastFilePath : null, exported, failed };
 });

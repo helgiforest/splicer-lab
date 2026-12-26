@@ -285,7 +285,8 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
   viewRef.current = view;
   const screenToImage = useCallback((clientX, clientY) => {
     const v = viewRef.current;
-    const box = stageRef.current.getBoundingClientRect();
+    const box = stageRef.current?.getBoundingClientRect();
+    if (!box) return null;
     const sx = clientX - box.left, sy = clientY - box.top;
     const [ux, uy] = irot(sx - v.icx, sy - v.icy, rad(v.theta));
     return { x: ux / v.k + iw / 2, y: uy / v.k + ih / 2 };
@@ -342,8 +343,10 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     const el = cursorRef.current;
     if (!el) return;
     if (spaceRef.current || (hideWhileGesturing && gesturing)) { el.style.opacity = "0"; return; }
-    const box = stageRef.current.getBoundingClientRect();
+    const box = stageRef.current?.getBoundingClientRect();
+    if (!box) return;
     const p = screenToImage(clientX, clientY);
+    if (!p) return;
     // hovering an existing stroke would grab+move it on click, not paint —
     // show a grab cursor and hide the brush-size circle there instead
     const overStroke = stamp.some((s) => nearestPointDist(s, p.x, p.y) <= s.radius);
@@ -367,7 +370,12 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     const d = dragRef.current;
     if (d && d.ev) d.onMove(d.ev);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, rect, stamp]);
+  }, [view, rect]);
+  useLayoutEffect(() => {
+    const p = pointerRef.current;
+    if (p && !dragRef.current) placeCursor(p.x, p.y, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stamp]);
   const showCursor = () => { if (cursorRef.current && !spaceRef.current && !gesturing) cursorRef.current.style.opacity = "1"; };
   const hideCursor = () => { pointerRef.current = null; if (cursorRef.current) cursorRef.current.style.opacity = "0"; };
 
@@ -421,6 +429,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
       if (dragRef.current === drag) dragRef.current = null;
       cleanupDragRef.current = null;
     };
@@ -431,6 +440,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     cleanupDragRef.current = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up, { once: true });
+    window.addEventListener("pointercancel", up, { once: true });
   };
 
   const removeStroke = (i) => {
@@ -440,26 +450,31 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
   };
 
   const onHandleDown = (e, index, part) => {
+    if ((e.button !== undefined && e.button !== 0) || spaceRef.current) return;
     e.preventDefault(); e.stopPropagation();
     setSelectedStroke(index);
     snapshot();
     const startStroke = stamp[index];
     const anchor = startStroke.points[0];
     const startPt = screenToImage(e.clientX, e.clientY);
+    if (!startPt) return;
     if (part === "move") {
       beginWindowDrag((ev) => {
         const cur = screenToImage(ev.clientX, ev.clientY);
+        if (!cur) return;
         const ddx = cur.x - startPt.x, ddy = cur.y - startPt.y;
         updateStroke(index, { points: startStroke.points.map((p) => ({ x: p.x + ddx, y: p.y + ddy })) });
       });
     } else if (part === "src") {
       beginWindowDrag((ev) => {
         const cur = screenToImage(ev.clientX, ev.clientY);
+        if (!cur) return;
         updateStroke(index, { dx: startStroke.dx + (cur.x - startPt.x), dy: startStroke.dy + (cur.y - startPt.y) });
       });
     } else if (part === "resize") {
       beginWindowDrag((ev) => {
         const cur = screenToImage(ev.clientX, ev.clientY);
+        if (!cur) return;
         const radius = Math.max(STAMP_MIN_RADIUS, Math.hypot(cur.x - anchor.x, cur.y - anchor.y));
         updateStroke(index, { radius });
       });
@@ -488,6 +503,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     // clicking an existing stroke's path selects + drags it, rather than
     // starting a new stroke on top of it
     const p0 = screenToImage(e.clientX, e.clientY);
+    if (!p0) return;
     const hitIndex = stamp.findIndex((s) => nearestPointDist(s, p0.x, p0.y) <= s.radius);
     if (hitIndex !== -1) {
       onHandleDown(e, hitIndex, "move");
@@ -565,13 +581,24 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
       setDraft({ index, isNew: true, points: newPoints, radius: brushRadius, dx: strokeMeta.dx, dy: strokeMeta.dy, feather: strokeFeather, opacity, mode: strokeMode });
     }
 
+    let dabLimitWarned = false;
     beginWindowDrag((ev) => {
       const cur = screenToImage(ev.clientX, ev.clientY);
+      if (!cur) return;
       const [cx, cy] = clampToImage(cur.x, cur.y);
       const spacing = brushRadius * STAMP_DAB_SPACING;
       const dist = Math.hypot(cx - last.x, cy - last.y);
-      const steps = Math.floor(dist / spacing);
-      if (steps < 1) return;
+      const rawSteps = Math.floor(dist / spacing);
+      if (rawSteps < 1) return;
+      const remaining = Math.max(0, MAX_STAMP_DABS - totalDabs - newPoints.length);
+      if (remaining <= 0) {
+        if (!dabLimitWarned) {
+          dabLimitWarned = true;
+          if (toast) toast(`Clone stamp is limited to ${MAX_STAMP_DABS} dabs per photo`);
+        }
+        return;
+      }
+      const steps = Math.min(rawSteps, remaining);
       const interpolated = [];
       for (let i = 1; i <= steps; i++) {
         const t = (i * spacing) / dist;
@@ -594,6 +621,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
         if (toAdd.length === 0) { setDraft(null); return; }
         setStamp((prev) => [...prev, { points: toAdd, radius: strokeMeta.radius, dx: strokeMeta.dx, dy: strokeMeta.dy, feather: strokeFeather, opacity, ...(strokeMode ? { mode: strokeMode } : null), ...(strokeMode === "remove" ? { aiMode: aiMode || "off" } : null) }]);
       } else {
+        snapshot();
         setStamp((prev) => {
           const dabCount = prev.reduce((n, s) => n + s.points.length, 0);
           const room = MAX_STAMP_DABS - dabCount;
@@ -611,6 +639,7 @@ function StampOverlay({ stamp, setStamp, draft, setDraft, selectedStroke, setSel
     if (spaceRef.current) return; // hand tool: let it bubble to .stage's own zoom-to-fit
     e.preventDefault(); e.stopPropagation();
     const p0 = screenToImage(e.clientX, e.clientY);
+    if (!p0) return;
     const hitIndex = stamp.findIndex((s) => nearestPointDist(s, p0.x, p0.y) <= s.radius);
     if (hitIndex !== -1) removeStroke(hitIndex);
   };
@@ -780,7 +809,8 @@ function WBPickOverlay({ view, iw, ih, stageRef, editPixelsRef, spaceRef, onPick
     if (spaceRef.current) return;
     e.preventDefault();
     e.stopPropagation();
-    const b = stageRef.current.getBoundingClientRect();
+    const b = stageRef.current?.getBoundingClientRect();
+    if (!b) return;
     const [ux, uy] = irot(e.clientX - b.left - view.icx, e.clientY - b.top - view.icy, rad(view.theta));
     const x = ux / view.k + iw / 2, y = uy / view.k + ih / 2;
     if (x < 0 || y < 0 || x >= iw || y >= ih) return;
@@ -843,7 +873,8 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
   }, [view]);
   const screenToImage = useCallback((clientX, clientY) => {
     const v = viewRef.current;
-    const b = stageRef.current.getBoundingClientRect();
+    const b = stageRef.current?.getBoundingClientRect();
+    if (!b) return null;
     const [ux, uy] = irot(clientX - b.left - v.icx, clientY - b.top - v.icy, rad(v.theta));
     return { x: ux / v.k + iw / 2, y: uy / v.k + ih / 2 };
   }, [iw, ih, stageRef]);
@@ -891,7 +922,9 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
 
   const onHover = (e) => {
     if (spaceRef.current) { setHoverCursor("grab"); return; }
-    const h = hitEyeDetail(screenToImage(e.clientX, e.clientY));
+    const p = screenToImage(e.clientX, e.clientY);
+    if (!p) return;
+    const h = hitEyeDetail(p);
     setHoverCursor(!h ? "crosshair" : h.part === "resize" ? "nesw-resize" : "move");
   };
 
@@ -901,6 +934,8 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
     e.preventDefault();
     e.stopPropagation();
     const p0 = screenToImage(e.clientX, e.clientY);
+    if (!p0) return;
+    if (cleanupRef.current) cleanupRef.current();
     const hit = hitEyeDetail(p0);
     if (hit) {
       const { idx, part } = hit;
@@ -912,6 +947,7 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
         if (!dragging && Math.hypot(ev.clientX - sx0, ev.clientY - sy0) < REDEYE_DRAG_MIN_PX) return;
         if (!dragging) { dragging = true; snapshot(); }
         const p = screenToImage(ev.clientX, ev.clientY);
+        if (!p) return;
         if (part === "move") {
           const nx = clamp(orig.x + (p.x - p0.x), 0, iw);
           const ny = clamp(orig.y + (p.y - p0.y), 0, ih);
@@ -927,11 +963,13 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
       const up = () => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
         cleanupRef.current = null;
       };
       cleanupRef.current = up;
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", up);
       return;
     }
     setSelectedEye(null);
@@ -942,11 +980,13 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
       dragging = true;
       boxDragRef.current = { move, ev };
       const p = screenToImage(ev.clientX, ev.clientY);
+      if (!p) return;
       setBox({ x0: p0.x, y0: p0.y, x1: p.x, y1: p.y });
     };
     const cleanup = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
       boxDragRef.current = null;
       cleanupRef.current = null;
     };
@@ -955,6 +995,7 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
       setBox(null);
       if (dragging) {
         const p = screenToImage(ev.clientX, ev.clientY);
+        if (!p) return;
         addFromBox({ x0: Math.min(p0.x, p.x), y0: Math.min(p0.y, p.y), x1: Math.max(p0.x, p.x), y1: Math.max(p0.y, p.y) });
       } else {
         const h = (Math.min(iw, ih) * REDEYE_CLICK_BOX) / 2;
@@ -964,12 +1005,17 @@ function RedEyeOverlay({ redeye, setRedEye, selectedEye, setSelectedEye, snapsho
     cleanupRef.current = cleanup;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   };
 
   const onDouble = (e) => {
-    const hit = hitEye(screenToImage(e.clientX, e.clientY));
-    if (hit === -1) return;
+    if (spaceRef.current) return;
+    e.preventDefault();
     e.stopPropagation(); // not a zoom-to-fit
+    const p = screenToImage(e.clientX, e.clientY);
+    if (!p) return;
+    const hit = hitEye(p);
+    if (hit === -1) return;
     snapshot();
     setRedEye((prev) => prev.filter((_, i) => i !== hit));
     setSelectedEye(null);

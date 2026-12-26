@@ -19,7 +19,7 @@ parentPort.on("message", ({ id, op, path }) => {
         useEmbeddedColorMatrix: true,
       });
     }
-    parentPort.postMessage({ id, data: out ? Buffer.from(out) : null });
+    parentPort.postMessage({ id, data: out instanceof Uint8Array ? Buffer.from(out) : null });
   } catch (e) {
     parentPort.postMessage({ id, error: String(e) });
   }

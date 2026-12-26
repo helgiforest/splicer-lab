@@ -238,6 +238,7 @@ function sampleNearest(buf, width, height, channels, x, y) {
 }
 
 function smoothstep(edge0, edge1, x) {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
   const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
   return t * t * (3 - 2 * t);
 }
@@ -595,6 +596,7 @@ function applyStrokeToBuffer(buf, width, height, channels, stroke, precomputedKe
     const i = y * rw + x;
     if (bestD[i] !== Infinity) best.set((y + ry0) * width + x + rx0, { dist: bestD[i], dx: bestDx[i], dy: bestDy[i] });
   }
+  if (!best.size) return;
 
   const healed = heal ? healSource(best, snap, rx0, ry0, rw, rh, width, outer, ringR) : null;
   // Remove: content-aware fill of the whole footprint, no source at all
@@ -773,8 +775,18 @@ export function applyStampToRGBBuffer(buf, width, height, channels, stamp) {
   if (isEmptyStamp(stamp)) return buf;
   const list = normalizeStamp(stamp);
   const keys = strokeCanonicalKeys(list, width, height);
+  const pendingBoxes = [];
   for (let i = 0; i < list.length; i++) {
-    applyStrokeToBuffer(buf, width, height, channels, list[i], keys[i]);
+    const stroke = list[i];
+    const bi = strokeFootprintBox(stroke);
+    if (pendingBoxes.some((bj) => bi[0] <= bj[2] && bj[0] <= bi[2] && bi[1] <= bj[3] && bj[1] <= bi[3])) {
+      pendingStrokes++;
+      pendingBoxes.push(bi);
+      continue;
+    }
+    const before = pendingStrokes;
+    applyStrokeToBuffer(buf, width, height, channels, stroke, keys[i]);
+    if (stroke.mode === "remove" && pendingStrokes > before) pendingBoxes.push(bi);
   }
   return buf;
 }

@@ -317,7 +317,7 @@ export function lsd(gray, w0, h0) {
             sum += d; s2 += d * d; cnt++;
           }
         }
-        const mean = sum / cnt, tau = 2 * Math.sqrt((s2 - 2 * mean * sum) / cnt + mean * mean);
+        const mean = sum / cnt, tau = 2 * Math.sqrt(Math.max(0, (s2 - 2 * mean * sum) / cnt + mean * mean));
         ({ n, angle } = regionGrow(xc, yc, tau));
         if (n < 2) continue;
         rec = regionToRect(n, angle, prec, p);
@@ -762,7 +762,7 @@ export function horizonRoll(gray, w, h, contrastImg = null, lineScale = 1) {
   const ref = best[top].line;
   let A = 0, B = 0;
   for (let i = 0; i < n; i++) {
-    if (!best[i].line || best[i].rank < 0.9 * best[top].rank) continue;
+    if (!best[i].line || !(best[i].rank >= 0.9 * best[top].rank)) continue;
     const l = best[i].line;
     const sgn = l.a * ref.a + l.b * ref.b < 0 ? -1 : 1;
     if (Math.abs(sgn * (l.a * ref.b - l.b * ref.a)) > Math.sin(Math.PI / 180)) continue;

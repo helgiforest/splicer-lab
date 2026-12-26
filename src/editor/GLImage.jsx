@@ -1,6 +1,6 @@
 import { memo, useRef, useEffect, useLayoutEffect, useCallback, useSyncExternalStore } from "react";
 import {
-  compileAdjust, needsGuides, computeGuides, DEHAZE_T_MIN, DEHAZE_OMEGA,
+  compileAdjust, isDefaultAdjust, needsGuides, computeGuides, DEHAZE_T_MIN, DEHAZE_OMEGA,
 } from "../../electron/colorAdjust.mjs";
 import { autoStraightenAngle } from "../../electron/autoStraighten.mjs";
 import {
@@ -102,11 +102,11 @@ vec3 srgbToLinear(vec3 c) {
 }
 vec3 linearToSrgb(vec3 c) {
   vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055;
+  vec3 hi = 1.055 * pow(max(c, 1e-7), vec3(1.0 / 2.4)) - 0.055;
   return mix(lo, hi, step(0.0031308, c));
 }
 float srgbToLinear1(float c) { return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4); }
-float linearToSrgb1(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055; }
+float linearToSrgb1(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 1e-7), 1.0 / 2.4) - 0.055; }
 
 // texture + clarity luminance shift (colorAdjust.mjs detailShift)
 float detailShift(vec3 c, vec4 gd, float lumIn) {
@@ -346,7 +346,7 @@ vec3 srgbToLinear(vec3 c) {
 }
 vec3 linearToSrgb(vec3 c) {
   vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055;
+  vec3 hi = 1.055 * pow(max(c, 1e-7), vec3(1.0 / 2.4)) - 0.055;
   return mix(lo, hi, step(0.0031308, c));
 }
 float srgbToLinear1(float c) { return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4); }
@@ -418,6 +418,16 @@ void main() {
   gl_FragColor = vec4(c, 1.0);
 }`;
 
+const BLIT_FRAG = `
+precision mediump float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+  gl_FragColor = texture2D(u_tex, v_uv);
+}`;
+
+const MASK_GUIDE_MAX_DIM = 512;
+const MASK_GUIDE_THROTTLE_MS = 45;
 const MASK_CACHE_MAX = 24;
 const maskAlphaCache = new Map();
 function getCachedMaskRGBA(mask, iw, ih, maxDim = 512) {
@@ -550,6 +560,7 @@ function redrawFills() {
 }
 
 let fillWorker;
+const inflightFillKeys = new Set();
 function getFillWorker() {
   if (fillWorker === undefined) {
     try {
@@ -559,8 +570,13 @@ function getFillWorker() {
         finishFill(data.key, data.pm, true);
       };
       fillWorker.onerror = () => {
+        try { fillWorker?.terminate(); } catch {}
+        fillWorker = null;
         for (const resolve of straightenCalls.values()) resolve(null);
         straightenCalls.clear();
+        for (const k of inflightFillKeys) putFillResult(k, null);
+        inflightFillKeys.clear();
+        redrawFills();
       };
     } catch {
       fillWorker = null; // no worker: same fill, on this thread
@@ -569,11 +585,13 @@ function getFillWorker() {
   return fillWorker;
 }
 function finishFill(key, pm, fresh) {
+  inflightFillKeys.delete(key);
   putFillResult(key, pm);
   if (fresh && pm && NATIVE) window.meridian.fillCachePut(`pm|${key}`, pm).catch(() => {});
   redrawFills();
 }
 function runFill(job) {
+  inflightFillKeys.add(job.key);
   const worker = getFillWorker();
   if (worker) { worker.postMessage(job, [job.img.buffer]); return; }
   setTimeout(() => {
@@ -584,9 +602,10 @@ function runFill(job) {
 }
 function drainFillJobs() {
   for (const j of takeFillJobs()) {
+    const expectedLen = j.w * j.h * 3;
     if (!NATIVE) { runFill(j); continue; }
-    window.meridian.fillCacheGet(`pm|${j.key}`, j.w * j.h * 3)
-      .then((hit) => (hit ? finishFill(j.key, new Uint8Array(hit), false) : runFill(j)))
+    window.meridian.fillCacheGet(`pm|${j.key}`, expectedLen)
+      .then((hit) => (hit && hit.byteLength === expectedLen ? finishFill(j.key, new Uint8Array(hit), false) : runFill(j)))
       .catch(() => runFill(j));
   }
   updateFillBusy();
@@ -737,6 +756,12 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   // uploaded to guideTexRef; `compositeRef` is what they get computed from
   const guideTexRef = useRef(null);
   const guideRef = useRef(null);
+  const maskGuideTexRef = useRef(null);
+  const maskGuideFboRef = useRef(null);
+  const maskGuideRef = useRef(null);
+  const maskGuideTimerRef = useRef(0);
+  const maskGuideLastAtRef = useRef(0);
+  const maskGuideForceRef = useRef(false);
   const compositeRef = useRef(null); // { version, data, width, height, scale }
   const guideTimerRef = useRef(0);
   const texRegionRef = useRef(texRegion);
@@ -783,7 +808,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
   }, [uploadGuideTexture]);
   const redrawRef = useRef(null);
 
-  const draw = useCallback(() => {
+  const draw = useCallback((syncMaskGuides = false) => {
     const g = glRef.current;
     const canvas = canvasRef.current;
     const comp = compositeRef.current;
@@ -806,9 +831,16 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     }
     const useMaskPipeline = renderPasses.length > 0 && !!g.maskProg && !!maskTexRef.current;
     const maskWantsGuides = renderPasses.some((rp) => rp.hasAdj && maskNeedsGuides(compileMaskAdjust(rp.mask.adjust)));
+    const isGlobalDefault = isDefaultAdjust(adjustRef.current);
+    const needPostMaskGuide = useMaskPipeline && maskWantsGuides && !isGlobalDefault && !!g.blitProg && !!maskGuideTexRef.current;
+    if (!needPostMaskGuide) {
+      clearTimeout(maskGuideTimerRef.current);
+      maskGuideTimerRef.current = 0;
+      maskGuideForceRef.current = false;
+    }
 
     let gr = guideRef.current;
-    const wantGuides = needsGuides(c) || maskWantsGuides;
+    const wantGuides = needsGuides(c) || (maskWantsGuides && !needPostMaskGuide);
     let useGuide = wantGuides && gr && comp && gr.src === comp.src;
     if (wantGuides && comp && !useGuide) {
       // First frame for this photo with guide-dependent edits (Shadows/Highlights/
@@ -939,6 +971,102 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     if (useMaskPipeline) {
+      let maskGuideTex = guideTexRef.current;
+      let maskUseGuide = useGuide;
+      if (needPostMaskGuide) {
+        const vigKey = c.vignetteAmt !== 0 ? vigCropRef.current : null;
+        const preGuideVer = useGuide ? (gr?.version || 0) : 0;
+        const mg = maskGuideRef.current;
+        const mgMatches = !!(
+          mg &&
+          mg.src === comp.src &&
+          mg.compVersion === comp.version &&
+          mg.guideVersion === preGuideVer &&
+          mg.adjust === adjustRef.current &&
+          mg.vigCrop === vigKey &&
+          mg.texRect === texRectRef.current
+        );
+        const sameSrc = !!(mg && mg.src === comp.src);
+        const now = performance.now();
+        const shouldComputeNow = !mgMatches && (
+          syncMaskGuides ||
+          !sameSrc ||
+          maskGuideForceRef.current ||
+          now - maskGuideLastAtRef.current >= MASK_GUIDE_THROTTLE_MS
+        );
+        if (shouldComputeNow) {
+          clearTimeout(maskGuideTimerRef.current);
+          maskGuideTimerRef.current = 0;
+          maskGuideForceRef.current = false;
+          const ds = Math.min(1, MASK_GUIDE_MAX_DIM / Math.max(1, bw, bh));
+          const dw = Math.max(1, Math.round(bw * ds));
+          const dh = Math.max(1, Math.round(bh * ds));
+          let mgFbo = maskGuideFboRef.current;
+          if (!mgFbo || mgFbo.w !== dw || mgFbo.h !== dh) {
+            if (mgFbo) {
+              gl.deleteFramebuffer(mgFbo.fbo);
+              gl.deleteTexture(mgFbo.tex);
+            }
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dw, dh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            const f = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+            mgFbo = maskGuideFboRef.current = { w: dw, h: dh, fbo: f, tex: t, buf: new Uint8Array(dw * dh * 4) };
+          }
+          // Downsample post-global-adjust fboState.tex[0] into mgFbo and read back
+          gl.bindFramebuffer(gl.FRAMEBUFFER, mgFbo.fbo);
+          gl.viewport(0, 0, dw, dh);
+          gl.useProgram(g.blitProg.prog);
+          gl.bindBuffer(gl.ARRAY_BUFFER, g.quadBuf);
+          gl.enableVertexAttribArray(g.blitProg.posLoc);
+          gl.vertexAttribPointer(g.blitProg.posLoc, 2, gl.FLOAT, false, 0, 0);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, fboState.tex[0]);
+          gl.uniform1i(g.blitProg.uTex, 0);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          gl.readPixels(0, 0, dw, dh, gl.RGBA, gl.UNSIGNED_BYTE, mgFbo.buf);
+
+          const postGuides = computeGuides(mgFbo.buf, dw, dh, 4, {
+            scale: comp.scale * (dw / Math.max(1, bw)),
+            origDiag: origDiagRef.current,
+            maxDim: MASK_GUIDE_MAX_DIM,
+            maskOnly: true,
+          });
+          // gl.readPixels returns row 0 = bottom (v_uv.y = 0). Upload with FLIP_Y=false
+          // so row 0 stays at v_uv.y = 0, then immediately restore FLIP_Y=true.
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, maskGuideTexRef.current);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, postGuides.width, postGuides.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, postGuides.data);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.activeTexture(gl.TEXTURE0);
+
+          maskGuideRef.current = {
+            src: comp.src,
+            compVersion: comp.version,
+            guideVersion: preGuideVer,
+            adjust: adjustRef.current,
+            vigCrop: vigKey,
+            texRect: texRectRef.current,
+          };
+          maskGuideLastAtRef.current = performance.now();
+        } else if (!mgMatches && !maskGuideTimerRef.current) {
+          maskGuideTimerRef.current = setTimeout(() => {
+            maskGuideTimerRef.current = 0;
+            maskGuideForceRef.current = true;
+            if (redrawRef.current) redrawRef.current();
+          }, MASK_GUIDE_THROTTLE_MS);
+        }
+        maskGuideTex = maskGuideTexRef.current;
+        maskUseGuide = true;
+      }
+
       const os = origSizeRef.current;
       const miw = os?.w || comp.width;
       const mih = os?.h || comp.height;
@@ -948,9 +1076,9 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       gl.enableVertexAttribArray(mp.posLoc);
       gl.vertexAttribPointer(mp.posLoc, 2, gl.FLOAT, false, 0, 0);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, guideTexRef.current);
+      gl.bindTexture(gl.TEXTURE_2D, maskGuideTex);
       gl.uniform1i(mp.uGuide, 1);
-      gl.uniform1f(mp.uUseGuide, useGuide ? 1 : 0);
+      gl.uniform1f(mp.uUseGuide, maskUseGuide ? 1 : 0);
       if (tr) gl.uniform4f(mp.uTexRect, tr[0], tr[1], tr[2], tr[3]);
       else gl.uniform4f(mp.uTexRect, 0, 0, 1, 1);
 
@@ -1028,6 +1156,11 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     const comp = compositeRef.current;
     if (!g || !canvas || !comp || comp.src !== targetSrc || !canvas.width || !canvas.height) return null;
     if (unfinishedRef.current && unfinishedRef.current.src === targetSrc) return null;
+    const upStamp = lastUploadRef.current?.stamp?.length ? lastUploadRef.current.stamp : null;
+    const wantStamp = edits?.stamp?.length ? edits.stamp : null;
+    const upEye = lastUploadRef.current?.redeye?.length ? lastUploadRef.current.redeye : null;
+    const wantEye = edits?.redeye?.length ? edits.redeye : null;
+    if (upStamp !== wantStamp || upEye !== wantEye) return null;
     const prevAdj = adjustRef.current;
     const prevClip = showClipRef.current;
     const prevMasks = masksRef.current;
@@ -1041,7 +1174,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       maskOverlayIdRef.current = null;
       showClipRef.current = false;
     }
-    draw();
+    draw(true);
     let dataUrl = null;
     try {
       const s0 = canvas.width / origW;
@@ -1161,6 +1294,35 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     gl.activeTexture(gl.TEXTURE0);
     maskTexRef.current = maskTex;
 
+    // Post-global-adjust guide planes texture for local masks (unit 1)
+    const maskGuideTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, maskGuideTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    gl.activeTexture(gl.TEXTURE0);
+    maskGuideTexRef.current = maskGuideTex;
+
+    // Passthrough shader for downsampling post-global-adjust FBO
+    const bFs = compileGLShader(gl, gl.FRAGMENT_SHADER, BLIT_FRAG);
+    const bProg = gl.createProgram();
+    gl.attachShader(bProg, vs);
+    gl.attachShader(bProg, bFs);
+    gl.linkProgram(bProg);
+    if (!gl.getProgramParameter(bProg, gl.LINK_STATUS)) {
+      const msg = `GLImage blit program link error: ${gl.getProgramInfoLog(bProg)}`;
+      console.error(msg);
+      if (typeof window !== "undefined" && window.meridian?.logError) window.meridian.logError(msg);
+    }
+    const blitProg = {
+      prog: bProg,
+      posLoc: gl.getAttribLocation(bProg, "a_pos"),
+      uTex: gl.getUniformLocation(bProg, "u_tex"),
+    };
+
     // Compile Local Adjustment Mask shader program
     const mFs = compileGLShader(gl, gl.FRAGMENT_SHADER, MASK_FRAG);
     const mProg = gl.createProgram();
@@ -1196,7 +1358,7 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     };
 
     glRef.current = {
-      gl, prog, maskProg, quadBuf: buf, posLoc,
+      gl, prog, maskProg, blitProg, quadBuf: buf, posLoc,
       uTex: gl.getUniformLocation(prog, "u_tex"),
       uGuide: gl.getUniformLocation(prog, "u_guide"),
       uUseGuide: gl.getUniformLocation(prog, "u_useGuide"),
@@ -1243,10 +1405,16 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
       glRef.current = null;
       texRef.current = null;
       guideTexRef.current = null;
+      maskGuideTexRef.current = null;
+      maskGuideFboRef.current = null;
+      maskGuideRef.current = null;
+      maskGuideForceRef.current = false;
       curveTexRef.current = null;
       maskTexRef.current = null;
       fboRef.current = null;
       clearTimeout(guideTimerRef.current);
+      clearTimeout(maskGuideTimerRef.current);
+      maskGuideTimerRef.current = 0;
     };
   }, []);
 
@@ -1409,6 +1577,9 @@ const GLImage = memo(function GLImage({ className, style, src, draggable, adjust
     let alive = true;
     if (!src) return undefined;
     const token = ++uploadTokenRef.current;
+    clearTimeout(maskGuideTimerRef.current);
+    maskGuideTimerRef.current = 0;
+    maskGuideForceRef.current = false;
     if (uploadRafRef.current) {
       cancelAnimationFrame(uploadRafRef.current);
       uploadRafRef.current = 0;

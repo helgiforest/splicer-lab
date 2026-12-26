@@ -156,32 +156,31 @@ export default function App() {
   const toastTimer = useRef(null);
   const busyExportTimer = useRef(null);
   const loadedOnce = useRef(false);
+  const libLoadedRef = useRef(false);
+  const globalUndoBusyRef = useRef(false);
+  const watchedRootsRef = useRef([]);
+  const sidebarResizeCleanupRef = useRef(null);
   const photosRef = useRef([]);
   const presetsRef = useRef([]);
   const undoStackRef = useRef([]);
   const redoStackRef = useRef([]);
   const MAX_GLOBAL_UNDO = 50;
-  const saveMetaRef = useRef({ presets: [], filmstripHeight: FILMSTRIP_MIN_H, sidebarWidth: SIDEBAR_MIN_W, metaWidth: 268, aiMode: null });
+  const saveMetaRef = useRef({ exportPresets: [], filmstripHeight: FILMSTRIP_MIN_H, sidebarWidth: SIDEBAR_MIN_W, metaWidth: 268, aiMode: null });
   useEffect(() => { photosRef.current = photos; }, [photos]);
   useEffect(() => { presetsRef.current = presets; }, [presets]);
+  useEffect(() => { watchedRootsRef.current = watchedRoots; }, [watchedRoots]);
+  useEffect(() => () => { if (sidebarResizeCleanupRef.current) sidebarResizeCleanupRef.current(); }, []);
   useEffect(() => {
     saveMetaRef.current = { exportPresets: presets, filmstripHeight, sidebarWidth, metaWidth, aiMode };
   }, [presets, filmstripHeight, sidebarWidth, metaWidth, aiMode]);
 
-  /* A <button> clicked with a mouse otherwise keeps DOM focus afterward —
-     visually a distracting ring around whatever was last clicked (Reset,
-     a library sidebar folder, ...), and functionally worse: a focused
-     button intercepts Space/Enter and re-fires its own click, so an
-     unrelated later keypress (e.g. Space, used elsewhere as a shortcut)
-     can silently re-trigger it. preventDefault on mousedown stops a
-     button from ever taking focus on a mouse click in the first place —
-     the click itself still fires normally, and Tab-based keyboard
-     navigation is untouched (this only intercepts mouse-originated
-     mousedown). One listener here covers every button in the app, rather
-     than needing this on each one individually. */
   useEffect(() => {
     const onMouseDown = (e) => {
-      if (e.target.closest("button")) e.preventDefault();
+      if (e.target?.closest?.("button")) {
+        const ae = document.activeElement;
+        if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) ae.blur();
+        e.preventDefault();
+      }
     };
     window.addEventListener("mousedown", onMouseDown);
     return () => window.removeEventListener("mousedown", onMouseDown);
@@ -211,27 +210,47 @@ export default function App() {
   }, []);
 
   const runGlobalUndo = useCallback(async (scopeFilter = null) => {
+    if (globalUndoBusyRef.current) return false;
     const stack = undoStackRef.current;
     if (!stack.length) return false;
     const top = stack[stack.length - 1];
     if (scopeFilter && top.scope !== scopeFilter) return false;
+    globalUndoBusyRef.current = true;
     stack.pop();
-    redoStackRef.current.push(top);
-    await top.undo();
-    toast(`Undid: ${top.label}`);
-    return true;
+    try {
+      await top.undo();
+      redoStackRef.current.push(top);
+      toast(`Undid: ${top.label}`);
+      return true;
+    } catch {
+      stack.push(top);
+      toast(`Couldn't undo: ${top.label}`);
+      return false;
+    } finally {
+      globalUndoBusyRef.current = false;
+    }
   }, [toast]);
 
   const runGlobalRedo = useCallback(async (scopeFilter = null) => {
+    if (globalUndoBusyRef.current) return false;
     const stack = redoStackRef.current;
     if (!stack.length) return false;
     const top = stack[stack.length - 1];
     if (scopeFilter && top.scope !== scopeFilter) return false;
+    globalUndoBusyRef.current = true;
     stack.pop();
-    undoStackRef.current.push(top);
-    await top.redo();
-    toast(`Redid: ${top.label}`);
-    return true;
+    try {
+      await top.redo();
+      undoStackRef.current.push(top);
+      toast(`Redid: ${top.label}`);
+      return true;
+    } catch {
+      stack.push(top);
+      toast(`Couldn't redo: ${top.label}`);
+      return false;
+    } finally {
+      globalUndoBusyRef.current = false;
+    }
   }, [toast]);
 
   const undoRemoval = useCallback(async (removedPhotos, roots, silent = false) => {
@@ -241,6 +260,7 @@ export default function App() {
     });
     if (NATIVE && roots.length) {
       const updated = await window.meridian.watchRoots(roots);
+      watchedRootsRef.current = updated;
       setWatchedRoots(updated);
     }
     if (!silent) toast("Restored");
@@ -253,27 +273,35 @@ export default function App() {
     loadedOnce.current = true;
     (async () => {
       const { items, missing, watchedRoots: roots, settings } = await window.meridian.loadLibrary();
-      setPhotos(items.map((rec) => ({
+      const loadedItems = items.map((rec) => ({
         ...rec,
         sizeBytes: rec.sizeBytes ?? rec.size ?? 0,
         mtime: rec.mtime ?? 0,
         rating: rec.rating ?? 0,
         url: photoURL(rec.path),
-      })));
-      if (Array.isArray(settings?.exportPresets)) {
-        setPresets(settings.exportPresets.filter((pr) => !(pr?.name === "Max Quality" && pr?.targetMB === 0.05)));
-      }
-      if (typeof settings?.filmstripHeight === "number") setFilmstripHeight(clamp(settings.filmstripHeight, FILMSTRIP_MIN_H, FILMSTRIP_MAX_H));
-      if (typeof settings?.sidebarWidth === "number") setSidebarWidth(clamp(settings.sidebarWidth, SIDEBAR_MIN_W, SIDEBAR_MAX_W));
-      if (typeof settings?.metaWidth === "number") setMetaWidth(clamp(settings.metaWidth, META_MIN_W, META_MAX_W));
-      if (AI_MODES.some((m) => m.key === settings?.aiMode)) setAiMode(settings.aiMode);
-      setWatchedRoots(roots || []);
+      }));
+      photosRef.current = loadedItems;
+      setPhotos(loadedItems);
+      const nextPresets = Array.isArray(settings?.exportPresets)
+        ? settings.exportPresets.filter((pr) => !(pr?.name === "Max Quality" && pr?.targetMB === 0.05))
+        : [];
+      if (Array.isArray(settings?.exportPresets)) setPresets(nextPresets);
+      const nextStrip = typeof settings?.filmstripHeight === "number" ? clamp(settings.filmstripHeight, FILMSTRIP_MIN_H, FILMSTRIP_MAX_H) : FILMSTRIP_MIN_H;
+      const nextSide = typeof settings?.sidebarWidth === "number" ? clamp(settings.sidebarWidth, SIDEBAR_MIN_W, SIDEBAR_MAX_W) : SIDEBAR_MIN_W;
+      const nextMeta = typeof settings?.metaWidth === "number" ? clamp(settings.metaWidth, META_MIN_W, META_MAX_W) : 268;
+      const nextAi = AI_MODES.some((m) => m.key === settings?.aiMode) ? settings.aiMode : null;
+      if (typeof settings?.filmstripHeight === "number") setFilmstripHeight(nextStrip);
+      if (typeof settings?.sidebarWidth === "number") setSidebarWidth(nextSide);
+      if (typeof settings?.metaWidth === "number") setMetaWidth(nextMeta);
+      if (nextAi) setAiMode(nextAi);
+      saveMetaRef.current = { exportPresets: nextPresets, filmstripHeight: nextStrip, sidebarWidth: nextSide, metaWidth: nextMeta, aiMode: nextAi };
+      const nextRoots = roots || [];
+      watchedRootsRef.current = nextRoots;
+      setWatchedRoots(nextRoots);
+      libLoadedRef.current = true;
       setLibLoaded(true);
-      // pick up what changed on disk while the app was closed — only now,
-      // with the library in place, so the scan merges into it
       window.meridian.rescanRoots?.();
       if (missing > 0) toast(`${missing} photo${missing > 1 ? "s" : ""} removed — files no longer on disk`);
-      // Quietly backfill missing cached previews for already-edited photos
       const needPv = items.filter((it) => it.edits && !it.previewUrl && it.path && it.w && it.h);
       if (needPv.length) {
         (async () => {
@@ -281,8 +309,11 @@ export default function App() {
             try {
               const url = await bakePreview(editSrcURL(it), it.w, it.h, it.edits, 560, null);
               if (url) {
-                cachePreviewToDisk(it.path, url);
-                setPhotos((prev) => prev.map((x) => (x.id === it.id && !x.previewUrl ? { ...x, previewUrl: url } : x)));
+                const cur = photosRef.current.find((x) => x.id === it.id);
+                if (cur && cur.edits === it.edits && !cur.previewUrl) {
+                  cachePreviewToDisk(it.path, url);
+                  setPhotos((prev) => prev.map((x) => (x.id === it.id && x.edits === it.edits && !x.previewUrl ? { ...x, previewUrl: url } : x)));
+                }
               }
             } catch {}
             await new Promise((r) => setTimeout(r, 16));
@@ -327,14 +358,16 @@ export default function App() {
   useEffect(() => {
     if (!NATIVE) return;
     const off = window.meridian.onFolderScan(async ({ root, records }) => {
+      if (!watchedRootsRef.current.includes(root)) return;
       const present = new Set(records.map((r) => r.path));
-      const current = photosRef.current;
-      const currentPaths = new Set(current.map((p) => p.path));
+      const currentPaths = new Set(photosRef.current.map((p) => p.path));
       const fresh = records.filter((r) => !currentPaths.has(r.path));
       const loaded = await loadRecords(fresh);
+      if (!watchedRootsRef.current.includes(root)) return;
 
+      const latest = photosRef.current;
       const removedIds = new Set(
-        current
+        latest
           .filter((p) => p.path && isUnder(p.path, root) && !present.has(p.path))
           .map((p) => p.id)
       );
@@ -355,6 +388,7 @@ export default function App() {
         return add.length ? [...kept, ...add] : kept;
       });
       if (removed > 0) {
+        if (editingIdRef.current && removedIds.has(editingIdRef.current)) setEditingId(null);
         setSelected((prev) => {
           let changed = false;
           const next = new Set(prev);
@@ -387,7 +421,7 @@ export default function App() {
   useEffect(() => {
     if (!NATIVE) return;
     const flush = () => {
-      if (!loadedOnce.current) return;
+      if (!libLoadedRef.current) return;
       clearTimeout(saveTimerRef.current);
       const serializable = photosRef.current.map(({ url, previewUrl, ...rest }) => rest);
       window.meridian.saveLibrary(serializable, saveMetaRef.current);
@@ -444,7 +478,11 @@ export default function App() {
     if (!fresh.length) { toast("These photos are already in the library"); return; }
     const loaded = await loadRecords(fresh);
     if (!loaded.length) { toast("Couldn't decode those files"); return; }
-    setPhotos((prev) => [...prev, ...loaded]);
+    setPhotos((prev) => {
+      const havePaths = new Set(prev.map((p) => p.path));
+      const add = loaded.filter((p) => !havePaths.has(p.path));
+      return add.length ? [...prev, ...add] : prev;
+    });
     if (loaded.every((p) => !p.folder)) setActiveFolder("__imported__");
     toast(`Imported ${loaded.length} photo${loaded.length > 1 ? "s" : ""}`);
   }, [loadRecords, toast]);
@@ -482,7 +520,9 @@ export default function App() {
       if (!paths?.length) return;
       const { records, roots } = await window.meridian.importPaths(paths);
       if (roots?.length) {
-        setWatchedRoots((prev) => [...prev, ...roots.filter((r) => !prev.includes(r))]);
+        const merged = [...watchedRootsRef.current, ...roots.filter((r) => !watchedRootsRef.current.includes(r))];
+        watchedRootsRef.current = merged;
+        setWatchedRoots(merged);
       }
       await addNativeRecords(records);
     } else {
@@ -514,7 +554,9 @@ export default function App() {
         .filter(Boolean);
       const { records, roots } = await window.meridian.importPaths(paths);
       if (roots?.length) {
-        setWatchedRoots((prev) => [...prev, ...roots.filter((r) => !prev.includes(r))]);
+        const merged = [...watchedRootsRef.current, ...roots.filter((r) => !watchedRootsRef.current.includes(r))];
+        watchedRootsRef.current = merged;
+        setWatchedRoots(merged);
       }
       addNativeRecords(records);
     } else {
@@ -634,17 +676,40 @@ export default function App() {
       return nxt ? { ...p, edits: nxt.edits, history: nxt.history } : p;
     }));
     const label = `Paste edits (${targets.length} ${targets.length === 1 ? "photo" : "photos"})`;
+    const restorePrevPreviews = (list) => {
+      for (const s of list) {
+        if (!s.edits) {
+          cachePreviewToDisk(s.path, null);
+        } else if (typeof s.previewUrl === "string" && s.previewUrl.startsWith("data:")) {
+          cachePreviewToDisk(s.path, s.previewUrl);
+        } else if (s.path && s.w && s.h) {
+          bakePreview(editSrcURL(s), s.w, s.h, s.edits, 560, null).then((url) => {
+            if (!url) return;
+            const cur = photosRef.current.find((x) => x.id === s.id);
+            if (cur && cur.edits === s.edits) {
+              cachePreviewToDisk(s.path, url);
+              setPhotos((prev) => prev.map((x) => (x.id === s.id && x.edits === s.edits ? { ...x, previewUrl: url } : x)));
+            }
+          }).catch(() => {});
+        }
+      }
+    };
+    const prevWithDims = targets.map((p) => ({
+      id: p.id, path: p.path, w: p.w, h: p.h, url: p.url, edits: p.edits, previewUrl: p.previewUrl, history: p.history,
+    }));
     pushGlobalUndo({
       label,
       scope: "library",
       undo: () => {
         undone = true;
-        const byId = new Map(prevState.map((s) => [s.id, s]));
+        const byId = new Map(prevWithDims.map((s) => [s.id, s]));
         setPhotos((prev) => prev.map((p) => {
           const s = byId.get(p.id);
-          return s ? { ...p, edits: s.edits, previewUrl: s.previewUrl, history: s.history } : p;
+          if (!s) return p;
+          const pv = s.edits && !(typeof s.previewUrl === "string" && s.previewUrl.startsWith("data:")) ? null : s.previewUrl;
+          return { ...p, edits: s.edits, previewUrl: pv, history: s.history };
         }));
-        for (const s of prevState) cachePreviewToDisk(s.path, s.previewUrl ?? null);
+        restorePrevPreviews(prevWithDims);
       },
       redo: () => {
         undone = false;
@@ -652,7 +717,9 @@ export default function App() {
           const nxt = nextMap.get(p.id);
           return nxt ? { ...p, edits: nxt.edits, previewUrl: nxt.previewUrl, history: nxt.history } : p;
         }));
-        for (const nxt of nextMap.values()) cachePreviewToDisk(nxt.path, nxt.previewUrl ?? null);
+        for (const nxt of nextMap.values()) {
+          if (typeof nxt.previewUrl === "string" && nxt.previewUrl.startsWith("data:")) cachePreviewToDisk(nxt.path, nxt.previewUrl);
+        }
       },
     });
     toast(`Pasted edits to ${targets.length} ${targets.length === 1 ? "photo" : "photos"}`);
@@ -665,8 +732,11 @@ export default function App() {
           if (url) {
             nxt.previewUrl = url;
             if (!undone) {
-              if (p.path) cachePreviewToDisk(p.path, url);
-              setPhotos((prev) => prev.map((x) => (x.id === p.id ? { ...x, previewUrl: url } : x)));
+              const cur = photosRef.current.find((x) => x.id === p.id);
+              if (cur && cur.edits === nxt.edits) {
+                if (p.path) cachePreviewToDisk(p.path, url);
+                setPhotos((prev) => prev.map((x) => (x.id === p.id && x.edits === nxt.edits ? { ...x, previewUrl: url } : x)));
+              }
             }
           }
         } catch {}
@@ -721,20 +791,32 @@ export default function App() {
     const byId = new Map(prevState.map((x) => [x.id, x]));
     setPhotos((prev) => prev.map((p) => {
       const found = byId.get(p.id);
-      return found ? { ...p, edits: found.edits, previewUrl: found.previewUrl, history: found.history } : p;
+      if (!found) return p;
+      const pv = found.edits && !(typeof found.previewUrl === "string" && found.previewUrl.startsWith("data:")) ? null : found.previewUrl;
+      return { ...p, edits: found.edits, previewUrl: pv, history: found.history };
     }));
-    for (const p of prevState) cachePreviewToDisk(p.path, p.previewUrl ?? null);
+    for (const p of prevState) {
+      if (!p.edits) continue;
+      if (typeof p.previewUrl === "string" && p.previewUrl.startsWith("data:")) {
+        cachePreviewToDisk(p.path, p.previewUrl);
+      } else if (p.path && p.w && p.h) {
+        bakePreview(editSrcURL(p), p.w, p.h, p.edits, 560, null).then((url) => {
+          if (!url) return;
+          const cur = photosRef.current.find((x) => x.id === p.id);
+          if (cur && cur.edits === p.edits) {
+            cachePreviewToDisk(p.path, url);
+            setPhotos((prev) => prev.map((x) => (x.id === p.id && x.edits === p.edits ? { ...x, previewUrl: url } : x)));
+          }
+        }).catch(() => {});
+      }
+    }
     if (!silent) toast("Restored edits");
   }, [toast]);
 
-  /* Bulk equivalent of the Editor's own per-photo "Reset" button (onApply
-     (null, null) there) — clears crop/adjust/stamp for every selected
-     photo at once. Captures each photo's previous edits/previewUrl first
-     so both the toast's Undo button and Cmd+Z restore them exactly. */
   const resetSelected = () => {
-    const targets = photosRef.current.filter((p) => selected.has(p.id));
+    const targets = photosRef.current.filter((p) => selected.has(p.id) && p.edits);
     if (!targets.length) return;
-    const prevState = targets.map((p) => ({ id: p.id, path: p.path, edits: p.edits, previewUrl: p.previewUrl, history: p.history }));
+    const prevState = targets.map((p) => ({ id: p.id, path: p.path, w: p.w, h: p.h, url: p.url, edits: p.edits, previewUrl: p.previewUrl, history: p.history }));
     const nextHistMap = new Map();
     for (const p of targets) {
       nextHistMap.set(p.id, appendExternalHistory(p, null, "Reset All", "reset:all") || undefined);
@@ -774,6 +856,7 @@ export default function App() {
       }
       if (roots.size) {
         const updated = await window.meridian.watchRoots([...roots]);
+        watchedRootsRef.current = updated;
         setWatchedRoots(updated);
       }
     })();
@@ -786,11 +869,23 @@ export default function App() {
 
   /* ---- remove a whole folder from the library ---- */
   const removeFolder = useCallback(async (folderLabel) => {
+    const pruneSelectionAndEditor = (idSet) => {
+      if (editingIdRef.current && idSet.has(editingIdRef.current)) setEditingId(null);
+      setSelected((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const id of idSet) if (next.delete(id)) changed = true;
+        return changed ? next : prev;
+      });
+    };
     if (folderLabel === "__imported__") {
       const targets = photosRef.current.filter((p) => !p.folder);
       if (!targets.length) return;
       const idSet = new Set(targets.map((p) => p.id));
-      const doRemove = () => setPhotos((prev) => prev.filter((p) => !idSet.has(p.id)));
+      const doRemove = () => {
+        setPhotos((prev) => prev.filter((p) => !idSet.has(p.id)));
+        pruneSelectionAndEditor(idSet);
+      };
       doRemove();
       pushGlobalUndo({
         label: `Remove "Imported" (${targets.length})`,
@@ -814,20 +909,26 @@ export default function App() {
     if (NATIVE && isRoot) {
       const watched = rootForGroup(group);
       if (watched) {
+        const nextRoots = watchedRootsRef.current.filter((r) => r !== watched);
+        watchedRootsRef.current = nextRoots;
+        setWatchedRoots(nextRoots);
         await window.meridian.unwatchRoot(watched);
-        setWatchedRoots((prev) => prev.filter((r) => r !== watched));
         unwatched.push(watched);
       }
     }
     const idSet = new Set(targets.map((p) => p.id));
     const doRemove = async () => {
       if (NATIVE && unwatched.length) {
+        const nextRoots = watchedRootsRef.current.filter((r) => !unwatched.includes(r));
+        watchedRootsRef.current = nextRoots;
+        setWatchedRoots(nextRoots);
         for (const w of unwatched) await window.meridian.unwatchRoot(w);
-        setWatchedRoots((prev) => prev.filter((r) => !unwatched.includes(r)));
       }
       setPhotos((prev) => prev.filter((p) => !idSet.has(p.id)));
+      pruneSelectionAndEditor(idSet);
     };
     setPhotos((prev) => prev.filter((p) => !idSet.has(p.id)));
+    pruneSelectionAndEditor(idSet);
     pushGlobalUndo({
       label: `Remove "${folderLabel.split("/").pop()}"`,
       scope: "library",
@@ -872,6 +973,7 @@ export default function App() {
   useEffect(() => {
     if (!NATIVE || !window.meridian.onExportProgress) return;
     const off = window.meridian.onExportProgress(({ done, total, name }) => {
+      clearTimeout(busyExportTimer.current);
       if (done < total) setBusyExport(`Exporting ${done + 1} / ${total}${name ? ` — ${name}` : ""}…`);
       else setBusyExport(null);
     });
@@ -903,6 +1005,7 @@ export default function App() {
     const targets = photosRef.current.filter((p) => idSet.has(p.id));
     if (!targets.length) return;
     const doRemove = () => {
+      if (editingIdRef.current && idSet.has(editingIdRef.current)) setEditingId(null);
       setPhotos((prev) => prev.filter((p) => !idSet.has(p.id)));
       setSelected((prev) => {
         let changed = false;
@@ -928,7 +1031,7 @@ export default function App() {
     const idSet = new Set(ids);
     const targets = photosRef.current.filter((p) => idSet.has(p.id) && p.edits);
     if (!targets.length) return;
-    const prevState = targets.map((p) => ({ id: p.id, path: p.path, edits: p.edits, previewUrl: p.previewUrl, history: p.history }));
+    const prevState = targets.map((p) => ({ id: p.id, path: p.path, w: p.w, h: p.h, url: p.url, edits: p.edits, previewUrl: p.previewUrl, history: p.history }));
     const nextHistMap = new Map();
     for (const p of targets) {
       nextHistMap.set(p.id, appendExternalHistory(p, null, "Reset All", "reset:all") || undefined);
@@ -957,6 +1060,7 @@ export default function App() {
     setCtxMenu(null);
     const items = serializeItems(ids);
     if (!items.length) return;
+    clearTimeout(busyExportTimer.current);
     setBusyExport(`Exporting ${items.length}…`);
     try {
       const res = await window.meridian.exportPhotos(items, {
@@ -984,6 +1088,7 @@ export default function App() {
      the (by-then-unmounted) dialog, with progress surfaced through the same
      persistent busyExport indicator runPreset above already uses */
   const runExport = useCallback(async (serial, opts) => {
+    clearTimeout(busyExportTimer.current);
     setBusyExport(serial.length > 1 ? `Exporting ${serial.length}…` : "Exporting…");
     try {
       const res = await window.meridian.exportPhotos(serial, {
@@ -1036,6 +1141,9 @@ export default function App() {
 
   /* ---- editor plumbing ---- */
   const editingPhoto = photos.find((p) => p.id === editingId) || null;
+  useEffect(() => {
+    if (libLoaded && editingId && !editingPhoto) setEditingId(null);
+  }, [libLoaded, editingId, editingPhoto]);
 
   const editorSiblings = useMemo(() => {
     if (!editingPhoto) return [];
@@ -1421,19 +1529,27 @@ export default function App() {
         <div
           className="sidebar-resize"
           onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
+            if (sidebarResizeCleanupRef.current) sidebarResizeCleanupRef.current();
             const startX = e.clientX;
             const startW = sidebarWidth;
             const move = (ev) => {
               const dx = ev.clientX - startX; // dragging right grows the sidebar
               setSidebarWidth(clamp(startW + dx, SIDEBAR_MIN_W, SIDEBAR_MAX_W));
             };
-            const up = () => {
+            const cleanup = () => {
               window.removeEventListener("pointermove", move);
-              window.removeEventListener("pointerup", up);
+              window.removeEventListener("pointerup", cleanup);
+              window.removeEventListener("pointercancel", cleanup);
+              window.removeEventListener("blur", cleanup);
+              sidebarResizeCleanupRef.current = null;
             };
+            sidebarResizeCleanupRef.current = cleanup;
             window.addEventListener("pointermove", move);
-            window.addEventListener("pointerup", up, { once: true });
+            window.addEventListener("pointerup", cleanup, { once: true });
+            window.addEventListener("pointercancel", cleanup, { once: true });
+            window.addEventListener("blur", cleanup, { once: true });
           }}
         />
 
@@ -1668,14 +1784,14 @@ export default function App() {
               </div>
             ) : null;
           })()}
-          {copiedAdjust && (
+          {copiedAdjust && !(editingId && ctxMenu.ids.includes(editingId)) && (
             <div className="cm-item" onClick={() => { const ids = ctxMenu.ids; setCtxMenu(null); pasteAdjustToIds(ids); }}>
               <div className="cm-main">
                 <span className="cm-name">Paste Develop settings{ctxMenu.ids.length > 1 ? ` (${ctxMenu.ids.length})` : ""}</span>
               </div>
             </div>
           )}
-          {ctxMenu.ids.some((id) => photosRef.current.find((x) => x.id === id)?.edits) && (
+          {!(editingId && ctxMenu.ids.includes(editingId)) && ctxMenu.ids.some((id) => photosRef.current.find((x) => x.id === id)?.edits) && (
             <div className="cm-item" onClick={() => { const ids = ctxMenu.ids; setCtxMenu(null); resetPhotosByIds(ids); }}>
               <div className="cm-main"><span className="cm-name">Reset edits</span></div>
             </div>

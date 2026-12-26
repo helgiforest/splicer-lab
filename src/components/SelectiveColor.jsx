@@ -97,7 +97,7 @@ export default function SelectiveColor({ hsl, onChange, onStart, hueBins }) {
                 role="tab"
                 aria-selected={active}
                 className={`sc-sw ${active ? "on" : ""} ${mod ? "mod" : ""}`}
-                onClick={() => setBandIdx(bi)}
+                onClick={() => { setEditField(null); setBandIdx(bi); }}
                 onDoubleClick={() => resetBand(bi)}
               >
                 <span className="sc-chip" style={{ background: band.color }} />
